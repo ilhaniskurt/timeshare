@@ -1587,6 +1587,61 @@ fn wait_on_join_fails_when_the_joined_service_crashes() -> TestResult {
     crashed.check()
 }
 
+/// A joined instance that goes down while the wait is on ends the launch at once.
+#[track_caller]
+fn joined_instance_goes_down_during_the_wait(events: Vec<InstanceEvent>) -> TestResult {
+    let (api, web) = api_and_web();
+    let world = world(&[api, web], &[]);
+    let api = relaunching_api(&world)?;
+    let begin = world.deps().clock.now();
+    let observer = Recorder::new(&world);
+    let down = after_polls(&world, &observer.polls, 2, &api.id, events);
+
+    let err = expect_err(up_with(
+        &world.deps(),
+        &req(MAIN, &["web"], Mode::Auto),
+        &watched(&observer, true),
+    ))?;
+
+    assert!(
+        matches!(
+            err,
+            AppError::Readiness {
+                ref service,
+                outcome: ReadinessOutcome::Exited { .. },
+                ..
+            } if *service == name("api")
+        ),
+        "{err:?}"
+    );
+    assert!(
+        world.deps().clock.now() < begin.plus(Duration::from_secs(5)),
+        "the wait ended long before its deadline"
+    );
+    assert_eq!(world.store().instance(&new_id("web", MAIN))?, None);
+    down.check()
+}
+
+#[test]
+fn wait_on_join_ends_at_once_when_the_joined_service_is_stopping() -> TestResult {
+    joined_instance_goes_down_during_the_wait(vec![InstanceEvent::StopRequested(
+        StopReason::Requested,
+    )])
+}
+
+#[test]
+fn wait_on_join_ends_at_once_when_the_joined_service_is_stopped() -> TestResult {
+    joined_instance_goes_down_during_the_wait(vec![
+        InstanceEvent::StopRequested(StopReason::Requested),
+        InstanceEvent::GroupEmpty,
+    ])
+}
+
+#[test]
+fn wait_on_join_ends_at_once_when_the_joined_service_crashes_from_ready() -> TestResult {
+    joined_instance_goes_down_during_the_wait(vec![InstanceEvent::ChildExited { code: Some(9) }])
+}
+
 #[test]
 fn plain_up_does_not_wait_for_a_joined_starting_instance() -> TestResult {
     let (api, web) = api_and_web();

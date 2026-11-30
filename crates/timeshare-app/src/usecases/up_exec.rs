@@ -609,7 +609,8 @@ fn start(
 
 /// Polls until every instance with a wait has a readiness outcome or its deadline
 /// (timeout + 5 s) passes. Fails with `Cancelled` on a turn where the observer cancels. Fails on the first `TimedOut` or Exited, in layer order.
-/// An instance that is deleted during the wait counts as Exited with no log tail.
+/// An instance that is deleted during the wait counts as Exited with no log tail. A joined
+/// instance that is stopping, stopped or crashed with no outcome counts as Exited at once.
 pub(super) fn wait_ready(
     ex: &Exec<'_>,
     committed: &[Committed],
@@ -643,7 +644,20 @@ pub(super) fn wait_ready(
                         ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. }
                     )
             });
+            // A joined instance that goes down while it settles will not become ready.
+            let went_down = c.action == UpAction::Joined
+                && matches!(
+                    inst.state,
+                    InstanceState::Stopping { .. }
+                        | InstanceState::Stopped { .. }
+                        | InstanceState::Crashed
+                );
             if let Some(outcome) = settled {
+                settle(ex, &mut outcomes, c, outcome)?;
+            } else if went_down {
+                let outcome = ReadinessOutcome::Exited {
+                    code: inst.exit_code,
+                };
                 settle(ex, &mut outcomes, c, outcome)?;
             } else if now >= begin.plus(wait + GRACE) {
                 settle(ex, &mut outcomes, c, ReadinessOutcome::TimedOut)?;
