@@ -733,8 +733,8 @@ fn a_gone_instance_keeps_its_log_and_a_grey_state() -> TestResult {
     let shot = render(&model, 124, 32)?;
     assert!(shot.has("line 4"), "{}", shot.text());
     let y = shot.row_of("state")?;
-    assert!(shot.row(y).contains("ready · gone"), "{}", shot.row(y));
-    let (x, _) = shot.find("ready · gone").ok_or("no state")?;
+    assert!(shot.row(y).contains("stopped · gone"), "{}", shot.row(y));
+    let (x, _) = shot.find("stopped · gone").ok_or("no state")?;
     assert_eq!(
         shot.style_at(x, y).fg,
         Some(Color::DarkGray),
@@ -743,6 +743,29 @@ fn a_gone_instance_keeps_its_log_and_a_grey_state() -> TestResult {
     );
     Ok(())
 }
+#[test]
+fn a_gone_instance_shows_no_countdown() -> TestResult {
+    let v = api_with(|r| {
+        r.holders.clear();
+        r.linger_left = Some(std::time::Duration::from_mins(3));
+    });
+    for (w, h) in [(80, 24), (124, 32)] {
+        let mut model = opened(v.clone(), (w, h), &FakeLog::numbered(5));
+        let mut without = v.clone();
+        without.worktrees[0].instances.remove(0);
+        model.update(Msg::View(Ok(snapshot(without))));
+        let shot = render(&model, w, h)?;
+        assert!(shot.has("stopped"), "{w}x{h}\n{}", shot.text());
+        assert!(
+            !shot.has("ends in") && !shot.has("stops in"),
+            "{w}x{h}\n{}",
+            shot.text()
+        );
+        assert!(!shot.has("ready"), "{w}x{h}\n{}", shot.text());
+    }
+    Ok(())
+}
+
 #[test]
 fn the_bottom_panel_shows_how_long_an_instance_without_holders_lingers() -> TestResult {
     let v = api_with(|r| {
@@ -922,6 +945,24 @@ fn the_full_bottom_panel_leaves_half_of_a_small_body_to_the_log() -> TestResult 
         .filter(|r| r.starts_with("line "))
         .count();
     assert_eq!(log_rows, 4, "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn a_failure_older_than_the_ready_instance_takes_no_rows_from_the_log() -> TestResult {
+    let mut v = failed_view();
+    v.worktrees[0].instances[0].instance.started_at = at(5);
+    let model = opened(v, (124, 32), &FakeLog::numbered(100));
+    let shot = render(&model, 124, 32)?;
+    assert!(
+        !shot.has("running instances differ") && !shot.has("timeshare up web"),
+        "{}",
+        shot.text()
+    );
+    assert_eq!(
+        model.pane_size(),
+        super::super::pane_size((124, 32), true, None)
+    );
     Ok(())
 }
 

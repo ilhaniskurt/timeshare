@@ -107,10 +107,10 @@ fn launches(model: &Model, view: &ProjectView, limit: u16) -> Vec<Line<'static>>
         .rev()
         .filter(|r| r.state != RunState::Ended)
     {
-        out.push(run_line(run));
+        out.push(run_line(view, run));
     }
     for (run, failure) in model.failed_runs().into_iter().take(FAILED_SHOWN) {
-        out.extend(failed_lines(run, failure, limit));
+        out.extend(failed_lines(view, run, failure, limit));
     }
     if !out.is_empty() {
         out.insert(0, heading("LAUNCHES"));
@@ -118,17 +118,36 @@ fn launches(model: &Model, view: &ProjectView, limit: u16) -> Vec<Line<'static>>
     out
 }
 
-fn run_prefix(run: &RunRow, word: &str, color: Color) -> Vec<Piece> {
-    vec![
-        plain("   "),
-        piece(run.record.profile.clone(), bold()),
-        plain("  "),
-        piece(word, colored(color)),
-        plain("  "),
-    ]
+/// `@branch` for a run of another checkout than the viewer's: the branch of its worktree, else
+/// the last part of its path.
+fn checkout_mark(view: &ProjectView, run: &RunRow) -> Option<String> {
+    let checkout = &run.record.checkout;
+    if *checkout == view.here {
+        return None;
+    }
+    let branch = view
+        .worktrees
+        .iter()
+        .find(|w| w.root == *checkout)
+        .and_then(|w| w.branch.clone());
+    let name = branch.or_else(|| {
+        checkout
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    })?;
+    Some(format!("@{}", text::clean(&name)))
 }
 
-fn run_line(run: &RunRow) -> Line<'static> {
+fn run_prefix(view: &ProjectView, run: &RunRow, word: &str, color: Color) -> Vec<Piece> {
+    let mut pieces = vec![plain("   "), piece(run.record.profile.clone(), bold())];
+    if let Some(mark) = checkout_mark(view, run) {
+        pieces.push(piece(mark, dim()));
+    }
+    pieces.extend([plain("  "), piece(word, colored(color)), plain("  ")]);
+    pieces
+}
+
+fn run_line(view: &ProjectView, run: &RunRow) -> Line<'static> {
     let (word, color) = match run.state {
         RunState::Running => ("running", Color::Yellow),
         RunState::Dead | RunState::Ended => ("lost its starter", Color::Red),
@@ -148,13 +167,18 @@ fn run_line(run: &RunRow) -> Line<'static> {
             format!("{} {step}", service.0)
         })
         .collect();
-    let mut pieces = run_prefix(run, word, color);
+    let mut pieces = run_prefix(view, run, word, color);
     pieces.push(piece(steps.join(" · "), dim()));
     line_of(pieces)
 }
 
-fn failed_lines(run: &RunRow, failure: &DevRunFailure, limit: u16) -> Vec<Line<'static>> {
-    let prefix = run_prefix(run, "failed", Color::Red);
+fn failed_lines(
+    view: &ProjectView,
+    run: &RunRow,
+    failure: &DevRunFailure,
+    limit: u16,
+) -> Vec<Line<'static>> {
+    let prefix = run_prefix(view, run, "failed", Color::Red);
     let mut out = hanging(&prefix, &[plain(failure.message.clone())], limit);
     for command in &failure.hint_commands {
         out.push(line_of(vec![plain("     "), piece(command.clone(), dim())]));

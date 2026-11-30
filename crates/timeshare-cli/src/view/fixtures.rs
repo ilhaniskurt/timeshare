@@ -133,6 +133,21 @@ pub(super) fn committed(service: &str, instance: &InstanceId) -> DevRunLine {
     }
 }
 
+pub(super) fn settled(
+    service: &str,
+    instance: &InstanceId,
+    outcome: ReadinessOutcome,
+) -> DevRunLine {
+    DevRunLine {
+        service: svc(service),
+        step: DevRunStep::Ready {
+            instance: instance.clone(),
+            outcome,
+            after_ms: 10,
+        },
+    }
+}
+
 /// A failed end as `dev up` stores it: the message, the text of `up_error_text` and the
 /// hints of the error.
 pub(super) fn failed_end(e: &AppError) -> DevRunEnd {

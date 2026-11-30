@@ -2,6 +2,7 @@
 //! instances of other worktrees. A tab keeps its number and its place while the viewer is
 //! open, and a stopped instance keeps its tab (grey) and its last row.
 
+use crate::view::model::newest_run;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use timeshare_app::usecases::project_view::{
@@ -504,11 +505,7 @@ fn from_runs<'a, 'v>(
     service: &ServiceName,
     running_only: bool,
 ) -> Option<&'a Live<'v>> {
-    let newest = view
-        .runs
-        .iter()
-        .rev()
-        .find(|r| r.record.checkout == view.here && r.record.covers(service))?;
+    let newest = newest_run(view, service)?;
     if running_only && newest.state != RunState::Running {
         return None;
     }

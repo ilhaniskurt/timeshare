@@ -11,9 +11,6 @@
 //! waits for a thread at the end of the viewer: a restart in flight completes on its own,
 //! through its supervisor.
 
-/// How long a leave waits for the launches and joins in flight.
-const LEAVE_WAIT: Duration = Duration::from_secs(10);
-
 mod pages;
 #[cfg(test)]
 mod tests;
@@ -44,6 +41,9 @@ use timeshare_app::usecases::restart::{RestartRequest, restart};
 use timeshare_app::usecases::take::Take;
 use timeshare_domain::ids::{InstanceId, ProjectId};
 use tokio::sync::mpsc::UnboundedSender;
+
+/// How long a leave waits for the launches and joins in flight.
+const LEAVE_WAIT: Duration = Duration::from_secs(10);
 
 /// What the threads send to the loop of the edge.
 #[derive(Debug)]

@@ -13,7 +13,7 @@ use timeshare_app::usecases::project_view::InstanceRow;
 use timeshare_app::usecases::project_view::{ProjectView, Relation, RunState};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunId};
 use timeshare_domain::ids::InstanceId;
-use timeshare_domain::instance::InstanceState;
+use timeshare_domain::instance::{InstanceState, ReadinessOutcome};
 use timeshare_domain::resolution::Mode as ResolveMode;
 use timeshare_domain::session::{HolderKind, Liveness};
 
@@ -951,6 +951,126 @@ fn a_failed_run_gives_its_text_to_its_tab() -> TestResult {
     assert_eq!(failure.message, "web did not answer");
     assert!(h.model.failure_of(1).is_none());
     assert!(h.model.failure_of(0).is_none());
+    Ok(())
+}
+
+/// The index of the tab of `service` in this checkout.
+fn tab_of(h: &H, service: &str) -> TestResult<usize> {
+    h.model
+        .tabs()
+        .tabs()
+        .iter()
+        .position(|t| t.service.as_ref().is_some_and(|s| s.0 == service))
+        .ok_or_else(|| format!("no tab for {service}").into())
+}
+
+/// Shows `ended` as the run was seen while it ran, so that its services have their tabs,
+/// then as it ended.
+fn show_ended(h: &mut H, ended: ProjectView) {
+    let mut running = ended.clone();
+    for r in &mut running.runs {
+        r.state = RunState::Running;
+        r.record.end = None;
+    }
+    h.show(running);
+    h.show(ended);
+}
+
+/// A worktree dev up that failed with a mismatch on api at 5 ms, with web asked for too.
+fn mismatch_on_api(web: InstanceRow) -> ProjectView {
+    let mut ended = run(
+        HERE,
+        &["api", "web"],
+        RunState::Ended,
+        vec![plan("api"), plan("web")],
+    );
+    ended.record.end = Some((at(5), unresolved_end("api", 1)));
+    view(HERE, &["api", "web"], vec![web], vec![ended])
+}
+
+fn web_row(state: InstanceState, started_ms: u64, ready_ms: Option<u64>) -> InstanceRow {
+    let mut web = row("web", HERE, Relation::Started, state);
+    web.instance.started_at = at(started_ms);
+    web.instance.last_ready_at = ready_ms.map(at);
+    web
+}
+
+#[test]
+fn a_failure_is_hidden_on_a_tab_whose_instance_became_ready_after_the_run_ended() -> TestResult {
+    let mut h = H::new();
+    show_ended(
+        &mut h,
+        mismatch_on_api(web_row(InstanceState::Starting, 2, None)),
+    );
+    let (api, web) = (tab_of(&h, "api")?, tab_of(&h, "web")?);
+    assert!(h.model.failure_of(api).is_some());
+    assert!(h.model.failure_of(web).is_some(), "not ready yet");
+
+    h.show(mismatch_on_api(web_row(InstanceState::Ready, 2, Some(9))));
+    assert!(h.model.failure_of(web).is_none(), "ready after the end");
+    assert!(h.model.failure_of(api).is_some(), "api has no instance");
+    assert_eq!(h.model.failed_runs().len(), 1, "Home keeps its row");
+
+    h.show(mismatch_on_api(web_row(InstanceState::Ready, 7, None)));
+    assert!(h.model.failure_of(web).is_none(), "started after the end");
+
+    h.show(mismatch_on_api(web_row(InstanceState::Ready, 2, Some(4))));
+    assert!(h.model.failure_of(web).is_some(), "ready before the end");
+    Ok(())
+}
+
+fn readiness_run(end: DevRunEnd, api: &InstanceRow, web: &InstanceRow) -> ProjectView {
+    let mut ended = run(
+        HERE,
+        &["api", "web"],
+        RunState::Ended,
+        vec![
+            plan("api"),
+            plan("web"),
+            committed("api", &id_of(api)),
+            settled("api", &id_of(api), ReadinessOutcome::Answered),
+            committed("web", &id_of(web)),
+            settled("web", &id_of(web), ReadinessOutcome::TimedOut),
+        ],
+    );
+    ended.record.end = Some((at(5), end));
+    view(
+        HERE,
+        &["api", "web"],
+        vec![api.clone(), web.clone()],
+        vec![ended],
+    )
+}
+
+#[test]
+fn a_readiness_failure_shows_only_on_the_tab_of_the_service_that_failed() -> TestResult {
+    let api = ready("api", HERE, Relation::Started);
+    let web = row("web", HERE, Relation::Started, InstanceState::Starting);
+    let mut h = H::new();
+    show_ended(&mut h, readiness_run(readiness_end("web", 1), &api, &web));
+    let (api_tab, web_tab) = (tab_of(&h, "api")?, tab_of(&h, "web")?);
+    assert!(h.model.failure_of(web_tab).is_some());
+    assert!(h.model.failure_of(api_tab).is_none());
+    assert_eq!(h.model.failed_runs().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_readiness_failure_without_the_service_in_its_message_goes_to_the_last_one_not_ready()
+-> TestResult {
+    let api = ready("api", HERE, Relation::Started);
+    let web = row("web", HERE, Relation::Started, InstanceState::Starting);
+    let DevRunEnd::Failed(mut failure) = readiness_end("web", 0) else {
+        return Err("not a failure".into());
+    };
+    failure.message = "something else".into();
+    let mut h = H::new();
+    show_ended(
+        &mut h,
+        readiness_run(DevRunEnd::Failed(failure), &api, &web),
+    );
+    assert!(h.model.failure_of(tab_of(&h, "web")?).is_some());
+    assert!(h.model.failure_of(tab_of(&h, "api")?).is_none());
     Ok(())
 }
 

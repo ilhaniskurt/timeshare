@@ -687,3 +687,45 @@ fn newlines_in_labels_notes_and_messages_become_spaces_on_home() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_launch_of_another_checkout_names_its_branch_or_its_directory() -> TestResult {
+    let mut v = spec_view();
+    let mut elsewhere = run(
+        "/work/other",
+        &["web"],
+        RunState::Running,
+        vec![plan("web")],
+    );
+    elsewhere.record.profile = "solo".into();
+    let mut failed = run(
+        "/work/app/.worktrees/fix-auth",
+        &["api"],
+        RunState::Ended,
+        vec![],
+    );
+    failed.record.id = timeshare_domain::dev_run::DevRunId("run-2".into());
+    failed.record.profile = "front".into();
+    failed.record.end = Some((at(1), unresolved_end("api", 0)));
+    let mut here = run(HERE, &["api"], RunState::Running, vec![plan("api")]);
+    here.record.profile = "mine".into();
+    v.runs = vec![failed, elsewhere, here];
+    let model = model_of(v, (124, 40));
+    let shot = render(&model, 124, 40)?;
+    let line = |profile: &str| -> TestResult<String> {
+        let at = shot.row_of(profile)?;
+        Ok(shot.row(at))
+    };
+    assert!(
+        line("front")?.contains("front@fix-auth  failed"),
+        "{}",
+        shot.text()
+    );
+    assert!(
+        line("solo")?.contains("solo@other  running"),
+        "{}",
+        shot.text()
+    );
+    assert!(!line("mine")?.contains('@'), "{}", shot.text());
+    Ok(())
+}

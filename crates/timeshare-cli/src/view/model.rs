@@ -23,8 +23,9 @@ use std::ops::Range;
 use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::project_view::{ProjectView, Relation, RunRow};
-use timeshare_domain::dev_run::{DevRunEnd, DevRunFailure};
+use timeshare_domain::dev_run::{DevRunEnd, DevRunFailure, DevRunRecord, DevRunStep};
 use timeshare_domain::ids::{InstanceId, ServiceName};
+use timeshare_domain::instance::{InstanceState, ReadinessOutcome};
 use timeshare_domain::session::{HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
 
@@ -34,6 +35,8 @@ const REFRESH_EVERY: Duration = Duration::from_millis(500);
 const RENEW_EVERY: Duration = Duration::from_mins(1);
 /// How long a status line stays.
 const STATUS_FOR: Duration = Duration::from_secs(5);
+/// The `code` of a failure when a service did not come up.
+const READINESS_FAILED: &str = "readiness_failed";
 /// The rows of one wheel step.
 const WHEEL_ROWS: i64 = 3;
 
@@ -234,13 +237,34 @@ impl Model {
 
     /// The failure of the newest dev run of this checkout that asked for the service of
     /// tab `index`, when that run failed.
+    ///
+    /// A tab whose instance is ready, and became so after the run ended, shows none: the
+    /// failure is old news there. A readiness failure belongs to the tab of the service that
+    /// did not come up, not to the other tabs of the run.
     pub(crate) fn failure_of(&self, index: usize) -> Option<&DevRunFailure> {
         let service = self.tabs.get(index)?.service.as_ref()?;
         let run = newest_run(self.view.as_ref()?, service)?;
-        match &run.record.end {
-            Some((_, DevRunEnd::Failed(failure))) => Some(failure),
-            Some((_, DevRunEnd::Succeeded | DevRunEnd::Cancelled)) | None => None,
+        let Some((ended_at, DevRunEnd::Failed(failure))) = &run.record.end else {
+            return None;
+        };
+        if self.came_up_after(index, *ended_at) {
+            return None;
         }
+        if failure.code == READINESS_FAILED
+            && failed_service(&run.record, failure).is_some_and(|failed| failed != *service)
+        {
+            return None;
+        }
+        Some(failure)
+    }
+
+    /// Whether the instance of tab `index` is ready and was started or got ready after `end`.
+    fn came_up_after(&self, index: usize, end: Timestamp) -> bool {
+        self.tabs.row(index).is_some_and(|row| {
+            let inst = &row.instance;
+            inst.state == InstanceState::Ready
+                && (inst.started_at > end || inst.last_ready_at.is_some_and(|at| at > end))
+        })
     }
 
     /// The dev runs of the project that failed, newest first, for Home.
@@ -670,6 +694,38 @@ pub(crate) fn newest_run<'a>(view: &'a ProjectView, service: &ServiceName) -> Op
         .iter()
         .rev()
         .find(|r| r.record.checkout == view.here && r.record.covers(service))
+}
+
+/// The service a readiness failure is about: the one the message names, else the last one in
+/// the history that was committed and did not become ready.
+fn failed_service(record: &DevRunRecord, failure: &DevRunFailure) -> Option<ServiceName> {
+    let named = record
+        .requested
+        .iter()
+        .chain(record.history.iter().map(|line| &line.service))
+        .find(|s| {
+            failure
+                .message
+                .starts_with(&format!("{} did not become ready", s.0))
+        });
+    if let Some(named) = named {
+        return Some(named.clone());
+    }
+    let latest = record.latest();
+    record
+        .history
+        .iter()
+        .rev()
+        .map(|line| &line.service)
+        .find(|s| match latest.get(*s) {
+            Some(DevRunStep::Committed { .. }) => true,
+            Some(DevRunStep::Ready { outcome, .. }) => !matches!(
+                outcome,
+                ReadinessOutcome::Answered | ReadinessOutcome::Listening
+            ),
+            Some(DevRunStep::Planned { .. }) | None => false,
+        })
+        .cloned()
 }
 
 fn due(last: Option<Timestamp>, now: Timestamp, every: Duration) -> bool {

@@ -2,14 +2,13 @@
 //! cursor. Every way out restores it, in reverse order: `Drop`, the panic hook (before the
 //! message prints) and the end of the loop after a signal. The restore runs once.
 
+use crate::output::say;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::cell::Cell;
 use std::io::{self, Write};
 use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
-
-use crate::output::say;
 use std::thread::{self, ThreadId};
 
 /// Alternate screen, mouse reports (normal tracking, SGR coordinates), cursor hidden.

@@ -21,7 +21,7 @@ use timeshare_app::usecases::project_view::{
 };
 use timeshare_domain::dev_run::{DevRunFailure, DevRunStep};
 use timeshare_domain::ids::ServiceName;
-use timeshare_domain::instance::InstanceState;
+use timeshare_domain::instance::{InstanceState, StopReason};
 
 /// The width of the side panel with its rule.
 const SIDE_WIDTH: u16 = 38;
@@ -212,12 +212,31 @@ pub(crate) fn draw(frame: &mut Frame<'_>, body: Rect, screen_height: u16, model:
     let (Some(row), Some(view)) = (row, model.view()) else {
         return;
     };
+    let after_gone;
+    let row = if tab.gone {
+        after_gone = gone_row(row);
+        &after_gone
+    } else {
+        row
+    };
     let shown = Shown { view, tab, row };
     match a.panel {
         Panel::None => {}
         Panel::Side(area) => side_panel(buf, area, &shown),
         Panel::Bottom { area, rows } => bottom_panel(buf, area, rows, &shown),
     }
+}
+
+/// The last row of an instance that is gone: stopped, with no holders and no countdown. The
+/// row itself is from before it went.
+fn gone_row(row: &InstanceRow) -> InstanceRow {
+    let mut gone = row.clone();
+    gone.instance.state = InstanceState::Stopped {
+        reason: StopReason::Swept,
+    };
+    gone.holders.clear();
+    gone.linger_left = None;
+    gone
 }
 
 /// The instance of a tab with what the panel needs to say about it.
@@ -288,11 +307,10 @@ fn relation_text(relation: Relation) -> Vec<Piece> {
 fn state_pieces(tab: &Tab, row: &InstanceRow) -> Vec<Piece> {
     let state = row.instance.state;
     let color = colored(state_color(state, tab.gone));
-    let mut out = vec![piece(state_word(state, row.instance.exit_code), color)];
     if tab.gone {
-        out.push(piece(" · gone", dim()));
+        return vec![piece("stopped", color), piece(" · gone", dim())];
     }
-    out
+    vec![piece(state_word(state, row.instance.exit_code), color)]
 }
 
 fn branch_pieces(row: &InstanceRow) -> Vec<Piece> {
