@@ -9,7 +9,7 @@ use crate::usecases::up_plan::project_of;
 use std::path::Path;
 use timeshare_domain::claim::{Claim, Note};
 use timeshare_domain::event::{EventKind, NewEvent};
-use timeshare_domain::ids::{ProjectId, ServiceName};
+use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName};
 use timeshare_domain::instance::{Instance, StopReason};
 use timeshare_domain::session::{Activity, Session, SessionKey};
 use timeshare_domain::telemetry::Fact;
@@ -216,6 +216,20 @@ pub(crate) fn project_instances(
     let mut instances = deps.store.instances()?;
     instances.retain(|i| i.key.project == *project);
     Ok(instances)
+}
+
+/// The stored instance `id` of `project`, as the commands that name one exact instance
+/// (`join_instance`, `restart`) read it without the lock. A missing one, one of another
+/// project and a Stopped one are `NotFound`.
+pub(crate) fn project_instance(
+    deps: &Deps,
+    project: &ProjectId,
+    id: &InstanceId,
+) -> Result<Instance, AppError> {
+    deps.store
+        .instance(id)?
+        .filter(|i| i.key.project == *project && !i.state.is_stopped())
+        .ok_or_else(|| AppError::NotFound(format!("instance '{}'", id.0)))
 }
 
 /// The project config for `cwd`, with the project id.

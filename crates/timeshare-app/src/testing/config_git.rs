@@ -57,16 +57,26 @@ impl GitInfo for FakeGit {
     }
 }
 
+/// Runs at the start of each fingerprint call, with the checkout.
+type FingerprintHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
 /// Fingerprints by checkout. Unset checkouts get `"fp-<checkout>"` in `full` and group `other`.
 #[derive(Default)]
 pub struct FakeFingerprinter {
     prints: Mutex<BTreeMap<PathBuf, Fingerprint>>,
     failing: Mutex<BTreeSet<PathBuf>>,
+    on_fingerprint: Mutex<Option<FingerprintHook>>,
 }
 
 impl FakeFingerprinter {
     pub fn set(&self, checkout: impl Into<PathBuf>, fp: Fingerprint) {
         lock_of(&self.prints).insert(checkout.into(), fp);
+    }
+
+    /// Runs `hook` at the start of every fingerprint call, so a test can change the state
+    /// between a command's read and its lock.
+    pub fn on_fingerprint(&self, hook: impl Fn(&Path) + Send + Sync + 'static) {
+        *lock_of(&self.on_fingerprint) = Some(std::sync::Arc::new(hook));
     }
 
     /// From now on, fingerprinting `checkout` fails.
@@ -77,6 +87,10 @@ impl FakeFingerprinter {
 
 impl Fingerprinter for FakeFingerprinter {
     fn fingerprint(&self, checkout: &Path, _: &InputSpec) -> Result<Fingerprint, FingerprintError> {
+        let hook = lock_of(&self.on_fingerprint).clone();
+        if let Some(hook) = hook {
+            hook(checkout);
+        }
         if lock_of(&self.failing).contains(checkout) {
             return Err(FingerprintError::Io(format!(
                 "cannot read {}",

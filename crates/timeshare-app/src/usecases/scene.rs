@@ -1,5 +1,6 @@
-//! What `up` and `restart` see under the project lock: the project's instances after the
-//! dead supervisors are reaped, and the capability grant views built from them.
+//! What `up`, `restart` and `join_instance` see under the project lock: the project's
+//! instances after the dead supervisors are reaped, and the capability grant views built
+//! from them.
 
 use crate::deps::Deps;
 use crate::error::AppError;

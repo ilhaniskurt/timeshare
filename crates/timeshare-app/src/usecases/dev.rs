@@ -182,8 +182,10 @@ fn down_one(
     request_stop(deps, &mut inst, StopReason::Requested).map(Down::Stopped)
 }
 
-/// The caller of a `dev` command. An agent session, or a caller that is not a human, is
-/// refused. The environment check comes first, so nothing else is read.
+/// The caller of a command that only a human may run (`dev` commands, `join_instance`).
+/// An agent session, or a caller that is not a human, is refused with `AgentSession` and
+/// `instead`, the command an agent uses. The environment check comes first, so nothing else
+/// is read.
 pub(super) fn human_caller(deps: &Deps, instead: &'static str) -> Result<CallerIdentity, AppError> {
     if deps.sessions.agent_session_detected() {
         return Err(AppError::AgentSession { instead });

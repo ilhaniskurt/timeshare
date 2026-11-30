@@ -5,7 +5,9 @@ use crate::deps::Deps;
 use crate::error::AppError;
 use crate::ports::config::LoadedConfig;
 use crate::ports::session::CallerHint;
-use crate::usecases::caller::{check_services, emit, load_project, pick_instance, touch_session};
+use crate::usecases::caller::{
+    check_services, emit, load_project, pick_instance, project_instance, touch_session,
+};
 use crate::usecases::claims_view::busy_unsettled;
 use crate::usecases::launch::launch_plan;
 use crate::usecases::requests::Requests;
@@ -67,7 +69,7 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
     let force = req.take.force;
     let caller = deps.sessions.resolve(&req.hint)?;
     let key = caller.key();
-    let (loaded, project) = restart_project(deps, req)?;
+    let (loaded, project, here) = restart_project(deps, req)?;
     check_services(&loaded, std::slice::from_ref(service))?;
     let svc = &loaded.config.services[service];
     if req.take.from.is_some() && req.take.is_empty() {
@@ -81,7 +83,7 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
     let inst = restart_target(&scene, req, &key)?;
     if scene.unsettled.contains(&inst.id) {
         let pending = scene.pending.contains(&inst.id);
-        return Err(busy_unsettled(inst, &loaded.checkout.root, pending));
+        return Err(busy_unsettled(inst, &here, pending));
     }
     let claim = inst.holders.iter().find(|c| c.session == key);
     if claim.is_none() && !force {
@@ -118,21 +120,19 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
     report(&ex, committed, &outcomes)
 }
 
-/// The config that decides the restart and the project to lock. With `instance`, the
-/// config is that of the instance's checkout.
+/// The config that decides the restart, the project to lock, and the checkout of `cwd`.
+/// With `instance`, the config is that of the instance's checkout, and the checkout of
+/// `cwd` is still the one that "this checkout" in a refusal means.
 fn restart_project(
     deps: &Deps,
     req: &RestartRequest,
-) -> Result<(LoadedConfig, ProjectId), AppError> {
+) -> Result<(LoadedConfig, ProjectId, PathBuf), AppError> {
     let (loaded, project) = load_project(deps, &req.cwd)?;
+    let here = loaded.checkout.root.clone();
     let Some(id) = &req.instance else {
-        return Ok((loaded, project));
+        return Ok((loaded, project, here));
     };
-    let inst = deps
-        .store
-        .instance(id)?
-        .filter(|i| i.key.project == project && !i.state.is_stopped())
-        .ok_or_else(|| AppError::NotFound(format!("instance '{}'", id.0)))?;
+    let inst = project_instance(deps, &project, id)?;
     if inst.key.service != req.service {
         return Err(AppError::Usage(format!(
             "{} is an instance of {}, not of {}",
@@ -146,7 +146,7 @@ fn restart_project(
             id.0
         )));
     }
-    Ok((own, project))
+    Ok((own, project, here))
 }
 
 /// The instance to restart: the exact `instance`, else the one `pick_instance` chooses.

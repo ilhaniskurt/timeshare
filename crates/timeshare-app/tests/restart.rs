@@ -815,3 +815,60 @@ fn restart_targets_a_second_instance_of_the_same_checkout() -> TestResult {
     assert_eq!(world.store().take_request(&first.id)?, None);
     Ok(())
 }
+
+#[test]
+fn restart_of_an_unsettled_exact_instance_names_the_caller_checkout() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (_, wt) = held_in_both(&world)?;
+    world.processes().kill(200);
+    world.processes().kill(201);
+    world.processes().keep_group(201);
+
+    // The request comes from MAIN, so the instance in WT is not "in this checkout".
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &wt.id))?;
+
+    assert_eq!(
+        err,
+        AppError::Busy("web is waiting for process group 201 to exit; see timeshare doctor".into())
+    );
+    Ok(())
+}
+
+#[test]
+fn restart_of_an_instance_whose_checkout_is_another_project_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (main, wt) = held_in_both(&world)?;
+    let deps = world.deps();
+    let mut loaded = deps
+        .config
+        .load(WT.as_ref(), &deps.runtimes)?
+        .ok_or("no config for WT")?;
+    loaded.config.name = "renamed".into();
+    world.config().set(WT, loaded);
+
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &wt.id))?;
+
+    let AppError::NotFound(text) = &err else {
+        return Err(format!("expected NotFound, got {err:?}").into());
+    };
+    assert!(text.contains("another project"), "{text}");
+    assert_eq!(world.store().take_request(&wt.id)?, None);
+    assert_eq!(world.store().take_request(&main.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn restart_of_a_stopped_instance_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (_, mut wt) = held_in_both(&world)?;
+    wt.state = InstanceState::Stopped {
+        reason: StopReason::Requested,
+    };
+    world.store().put_instance(&wt)?;
+
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &wt.id))?;
+
+    assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    assert_eq!(world.store().take_request(&wt.id)?, None);
+    Ok(())
+}
