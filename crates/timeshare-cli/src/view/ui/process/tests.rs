@@ -565,6 +565,24 @@ fn a_failed_run_with_no_instance_shows_the_failure_alone() -> TestResult {
 }
 
 #[test]
+fn a_bare_message_of_a_plain_failure_shows_once() -> TestResult {
+    // The text that `plain_failure` stores for a failed spawn has no `timeshare: ` prefix.
+    let message = "cannot start the dev run: no such file";
+    let end = DevRunEnd::Failed(DevRunFailure {
+        code: "spawn".into(),
+        exit_code: 1,
+        message: message.into(),
+        text: message.into(),
+        hint_commands: Vec::new(),
+    });
+    let mut model = planned_then_failed(end, (124, 32));
+    press(&mut model, KeyCode::Char('1'));
+    let shot = render(&model, 124, 32)?;
+    assert_eq!(shot.count(message), 1, "{}", shot.text());
+    Ok(())
+}
+
+#[test]
 fn long_lines_wrap() -> TestResult {
     let text: String = (0..200_u8).map(|i| char::from(b'a' + i % 26)).collect();
     let model = opened(spec_view(), (80, 24), &lines(&["short", &text]));

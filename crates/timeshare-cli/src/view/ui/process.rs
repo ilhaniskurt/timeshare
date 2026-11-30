@@ -112,9 +112,14 @@ fn split_panel(body: Rect, screen_height: u16, has_instance: bool) -> (Panel, Re
 /// the `try:` lines (the hints are listed once) and, when the log shows below, without the
 /// log tail.
 fn detail_lines(failure: &DevRunFailure, with_log: bool) -> Vec<String> {
-    // The text starts with `timeshare: ` and the message, which can have several lines.
+    // The text starts with the message (which can have several lines), and `up` puts
+    // `timeshare: ` before it; a failure that the app wrote itself has no prefix.
     let head = format!("timeshare: {}", failure.message);
-    let body = failure.text.strip_prefix(&head).unwrap_or(&failure.text);
+    let body = failure
+        .text
+        .strip_prefix(&head)
+        .or_else(|| failure.text.strip_prefix(failure.message.as_str()))
+        .unwrap_or(&failure.text);
     let mut out = Vec::new();
     for line in body.lines() {
         if line.starts_with("  try: ") {
