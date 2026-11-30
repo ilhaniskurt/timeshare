@@ -150,8 +150,10 @@ pub(crate) fn run_view(record: &DevRunRecord) -> RunView {
 /// `dev down` as JSON.
 #[derive(Serialize)]
 pub(crate) struct DownView {
+    cancelled: Vec<String>,
     stopped: Vec<StoppedView>,
     kept: Vec<KeptView>,
+    still_held: Vec<String>,
     warnings: Vec<String>,
 }
 
@@ -171,6 +173,7 @@ struct KeptView {
 /// The view of a `dev down` report.
 pub(crate) fn down_view(r: &DownReport) -> DownView {
     DownView {
+        cancelled: r.cancelled.iter().map(|id| id.0.clone()).collect(),
         stopped: r
             .stopped
             .iter()
@@ -188,12 +191,14 @@ pub(crate) fn down_view(r: &DownReport) -> DownView {
                 holders: holders.iter().map(HolderView::from).collect(),
             })
             .collect(),
+        still_held: r.still_held.iter().map(|s| s.0.clone()).collect(),
         warnings: r.warnings.clone(),
     }
 }
 
-/// One line for each service: `api  stopped`, or `web  kept       for s-ab12 "note"`. Then
-/// one `  warning: …` line for each warning.
+/// `cancelled 1 launch` when dev runs were cancelled; then one line for each service:
+/// `api  stopped`, or `web  kept       for s-ab12 "note"`; then `api is still held by you; …`
+/// for each dependency left up; then one `  warning: …` line for each warning.
 pub(crate) fn down_text(v: &DownView) -> String {
     let names = v
         .stopped
@@ -203,18 +208,30 @@ pub(crate) fn down_text(v: &DownView) -> String {
         .map(|service| service.chars().count())
         .max()
         .unwrap_or(0);
-    let mut out: Vec<String> = v
-        .stopped
-        .iter()
-        .map(|s| format!("{:<names$}  stopped", s.service))
-        .collect();
+    let mut out: Vec<String> = Vec::new();
+    match v.cancelled.len() {
+        0 => {}
+        1 => out.push("cancelled 1 launch".into()),
+        n => out.push(format!("cancelled {n} launches")),
+    }
+    let cancelled = !out.is_empty();
+    out.extend(
+        v.stopped
+            .iter()
+            .map(|s| format!("{:<names$}  stopped", s.service)),
+    );
     out.extend(v.kept.iter().map(|k| {
         let holders = holders_text(&k.holders);
         format!("{:<names$}  {:<VERB$}  for {holders}", k.service, "kept")
     }));
-    if out.is_empty() {
+    if !cancelled && v.stopped.is_empty() && v.kept.is_empty() {
         out.push("nothing to stop".into());
     }
+    out.extend(
+        v.still_held
+            .iter()
+            .map(|s| format!("{s} is still held by you; timeshare dev down --all")),
+    );
     let mut warnings = Vec::new();
     warning_lines(&mut warnings, &v.warnings);
     out.extend(warnings.into_iter().map(|w| format!("  {w}")));
@@ -228,7 +245,7 @@ mod tests {
     use timeshare_app::usecases::claims_view::HolderLine;
     use timeshare_app::usecases::dev::DownTarget;
     use timeshare_app::usecases::up_observer::LISTENING_WARNING;
-    use timeshare_domain::dev_run::{DevRunStep, DevRunVerb};
+    use timeshare_domain::dev_run::{DevRunId, DevRunStep, DevRunVerb};
     use timeshare_domain::ids::{InstanceId, ServiceName};
     use timeshare_domain::instance::ReadinessOutcome;
     use timeshare_domain::session::{HolderKind, Liveness};
@@ -544,7 +561,7 @@ mod tests {
         let report = DownReport {
             stopped: vec![target("api")],
             kept: vec![(target("web"), vec![holder("s-cb87", None)])],
-            warnings: Vec::new(),
+            ..DownReport::default()
         };
         assert_eq!(
             down_text(&down_view(&report)),
@@ -563,7 +580,7 @@ mod tests {
                     holder("s-cb87", None),
                 ],
             )],
-            warnings: Vec::new(),
+            ..DownReport::default()
         };
         assert_eq!(
             down_text(&down_view(&report)),
@@ -577,6 +594,7 @@ mod tests {
             stopped: vec![target("database")],
             kept: vec![(target("web"), vec![holder("s-cb87", None)])],
             warnings: vec!["demo.web.1.0: boom".into()],
+            ..DownReport::default()
         };
         assert_eq!(
             down_text(&down_view(&report)),
@@ -595,11 +613,44 @@ mod tests {
     }
 
     #[test]
+    fn down_says_how_many_launches_it_cancelled() {
+        let one = DownReport {
+            cancelled: vec![DevRunId("a".into())],
+            stopped: vec![target("api")],
+            ..DownReport::default()
+        };
+        assert_eq!(
+            down_text(&down_view(&one)),
+            "cancelled 1 launch\napi  stopped"
+        );
+        let two = DownReport {
+            cancelled: vec![DevRunId("a".into()), DevRunId("b".into())],
+            ..DownReport::default()
+        };
+        assert_eq!(down_text(&down_view(&two)), "cancelled 2 launches");
+    }
+
+    #[test]
+    fn down_names_a_dependency_that_stays_up() {
+        let report = DownReport {
+            stopped: vec![target("web")],
+            still_held: vec![name("api")],
+            ..DownReport::default()
+        };
+        assert_eq!(
+            down_text(&down_view(&report)),
+            "web  stopped\napi is still held by you; timeshare dev down --all"
+        );
+    }
+
+    #[test]
     fn down_json_keeps_its_shape() -> TestResult {
         let report = DownReport {
             stopped: vec![target("api")],
             kept: vec![(target("web"), vec![holder("s-cb87", None)])],
             warnings: vec!["w".into()],
+            cancelled: vec![DevRunId("run-1".into())],
+            still_held: vec![name("db")],
         };
         let json = serde_json::to_value(down_view(&report))?;
         assert_eq!(json["stopped"][0]["service"], "api");
@@ -607,7 +658,9 @@ mod tests {
         assert_eq!(json["kept"][0]["service"], "web");
         assert_eq!(json["kept"][0]["holders"][0]["label"], "s-cb87");
         assert_eq!(json["warnings"][0], "w");
-        assert_eq!(json.as_object().map(serde_json::Map::len), Some(3));
+        assert_eq!(json["cancelled"][0], "run-1");
+        assert_eq!(json["still_held"][0], "db");
+        assert_eq!(json.as_object().map(serde_json::Map::len), Some(5));
         Ok(())
     }
 }

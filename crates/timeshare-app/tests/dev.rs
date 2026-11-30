@@ -17,7 +17,7 @@ use timeshare_app::usecases::dev_run::begin_dev_run;
 use timeshare_domain::claim::Claim;
 use timeshare_domain::dev_run::DevRunId;
 use timeshare_domain::event::EventKind;
-use timeshare_domain::ids::{InstanceId, SessionId};
+use timeshare_domain::ids::{InstanceId, ServiceName, SessionId};
 use timeshare_domain::instance::{Instance, InstanceState, StopReason};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
@@ -525,5 +525,69 @@ fn dev_down_fails_when_the_dev_run_store_fails_and_drops_no_claim() -> TestResul
     let after = world.stored(&web.id)?;
     assert!(after.held_by(&human_key()));
     assert_eq!(world.store().pending_request(&web.id), None);
+    Ok(())
+}
+
+#[test]
+fn dev_down_reports_the_runs_it_cancelled() -> TestResult {
+    let world = world(&[svc("web"), svc("docs")], &[]);
+    as_human(&world);
+    let now = world.deps().clock.now();
+    let run = |id: &str, requested: &[&str]| {
+        let mut record = testing::dev_run(id, &project().0, now);
+        record.requested = requested.iter().map(|s| name(s)).collect();
+        world.deps().dev_runs.put(&record)
+    };
+    run("in-scope", &["web"])?;
+    run("out-of-scope", &["docs"])?;
+    with_profile(&world, "front", &["web"], Mode::Here)?;
+
+    let report = dev_down(&world.deps(), Path::new(MAIN), Some("front"), false)?;
+
+    assert_eq!(report.cancelled, vec![DevRunId("in-scope".into())]);
+    Ok(())
+}
+
+#[test]
+fn dev_down_names_a_dependency_out_of_scope_that_the_human_still_holds() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![name("api")];
+    let mut docs = svc("docs");
+    docs.depends_on = vec![name("api")];
+    let world = world(&[svc("api"), web, docs], &[]);
+    with_profile(&world, "front", &["web"], Mode::Here)?;
+    as_human(&world);
+    let mut web_inst = running(&world, "web", MAIN, 1000)?;
+    human_claims(&world, &mut web_inst)?;
+    let mut api = running(&world, "api", MAIN, 1010)?;
+    human_claims(&world, &mut api)?;
+
+    let report = dev_down(&world.deps(), Path::new(MAIN), Some("front"), false)?;
+
+    assert_eq!(report.still_held, vec![name("api")]);
+    // With `all` every service is in scope: nothing is left behind.
+    let report = dev_down(&world.deps(), Path::new(MAIN), None, true)?;
+    assert_eq!(report.still_held, Vec::<ServiceName>::new());
+    Ok(())
+}
+
+#[test]
+fn dev_down_names_no_dependency_that_is_in_scope_or_not_held_by_the_human() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![name("api"), name("db")];
+    let world = world(&[svc("api"), svc("db"), web], &[]);
+    with_profile(&world, "both", &["web", "api"], Mode::Here)?;
+    as_human(&world);
+    let mut web_inst = running(&world, "web", MAIN, 1000)?;
+    human_claims(&world, &mut web_inst)?;
+    let mut api = running(&world, "api", MAIN, 1010)?;
+    human_claims(&world, &mut api)?;
+    // db runs for an agent only.
+    let mut db = running(&world, "db", MAIN, 1020)?;
+    hold(&world, &mut db, "sess-agent", HolderKind::Agent)?;
+
+    let report = dev_down(&world.deps(), Path::new(MAIN), Some("both"), false)?;
+
+    assert_eq!(report.still_held, Vec::<ServiceName>::new());
     Ok(())
 }

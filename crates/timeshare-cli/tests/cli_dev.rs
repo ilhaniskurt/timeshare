@@ -406,6 +406,11 @@ fn dev_down_cancels_a_running_dev_up() -> TestResult {
     let down = world.run(None, &["dev", "down"])?;
 
     assert_code(&down, 0);
+    assert!(
+        text(&down.stdout).starts_with("cancelled 1 launch\n"),
+        "{}",
+        support::show(&down)
+    );
     let out = finished(&up)?;
     assert_code(&out, 1);
     assert!(
@@ -425,7 +430,15 @@ fn a_cancelled_dev_up_has_the_code_cancelled_in_json() -> TestResult {
         "api never started"
     );
 
-    assert_code(&world.run(None, &["dev", "down"])?, 0);
+    let down = world.run(None, &["--json", "dev", "down"])?;
+    assert_code(&down, 0);
+    let down_env: Value = serde_json::from_str(&text(&down.stdout))?;
+    let cancelled = down_env["data"]["cancelled"]
+        .as_array()
+        .ok_or("no cancelled array")?;
+    assert_eq!(cancelled.len(), 1, "{down_env}");
+    assert!(cancelled[0].is_string());
+    assert!(down_env["data"]["still_held"].is_array());
 
     let out = finished(&up)?;
     assert_code(&out, 1);

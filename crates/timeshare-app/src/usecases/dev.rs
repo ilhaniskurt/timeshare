@@ -13,10 +13,11 @@ use crate::usecases::dev_run::cancel_dev_runs;
 use crate::usecases::stop::request_stop;
 use std::collections::BTreeSet;
 use std::path::Path;
-use timeshare_domain::ids::{InstanceId, ServiceName};
+use timeshare_domain::dev_run::DevRunId;
+use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName};
 use timeshare_domain::instance::{InstanceState, StopReason};
 use timeshare_domain::resolution::Mode;
-use timeshare_domain::session::HolderKind;
+use timeshare_domain::session::{HolderKind, SessionKey};
 use timeshare_domain::time::Timestamp;
 
 /// The profile `dev` uses when none is named.
@@ -76,7 +77,7 @@ pub fn dev_down(
     };
 
     // The mark comes first: a run that has not committed a layer yet stops before it claims.
-    cancel_dev_runs(deps, &project, wanted.as_ref())?;
+    let cancelled = cancel_dev_runs(deps, &project, wanted.as_ref())?;
 
     let _lock = deps.lock.project(&project)?;
     let now = deps.clock.now();
@@ -94,7 +95,10 @@ pub fn dev_down(
 
     // An instance whose supervisor is gone cannot act on a request; reap it instead.
     let reaped = reap_dead_supervisors(deps, &project)?;
-    let mut report = DownReport::default();
+    let mut report = DownReport {
+        cancelled,
+        ..DownReport::default()
+    };
     let mut processed = 0;
     let mut first_error = None;
     for target in held {
@@ -117,10 +121,42 @@ pub fn dev_down(
             Down::Gone => {}
         }
     }
+    if let Some(wanted) = &wanted {
+        report.still_held = still_held(deps, &loaded, &project, wanted, &key)?;
+    }
     match first_error {
         Some(e) if processed == 0 => Err(e),
         _ => Ok(report),
     }
+}
+
+/// The dependencies, direct or indirect, of `wanted` that are out of scope and that `key`
+/// still holds on a live instance.
+fn still_held(
+    deps: &Deps,
+    loaded: &LoadedConfig,
+    project: &ProjectId,
+    wanted: &BTreeSet<ServiceName>,
+    key: &SessionKey,
+) -> Result<Vec<ServiceName>, AppError> {
+    let mut outside = BTreeSet::new();
+    let mut pending: Vec<&ServiceName> = wanted.iter().collect();
+    while let Some(service) = pending.pop() {
+        let Some(config) = loaded.config.services.get(service) else {
+            continue;
+        };
+        for dep in &config.depends_on {
+            if !wanted.contains(dep) && outside.insert(dep.clone()) {
+                pending.push(dep);
+            }
+        }
+    }
+    let held: BTreeSet<ServiceName> = project_instances(deps, project)?
+        .into_iter()
+        .filter(|i| !i.state.is_stopped() && i.held_by(key))
+        .map(|i| i.key.service)
+        .collect();
+    Ok(outside.intersection(&held).cloned().collect())
 }
 
 /// One instance that `dev down` handled, with the name of its service.
@@ -133,10 +169,15 @@ pub struct DownTarget {
 /// What `dev down` did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DownReport {
+    /// Ids of the dev runs that were asked to stop.
+    pub cancelled: Vec<DevRunId>,
     /// Instances whose supervisor was asked to stop them, or that were reaped.
     pub stopped: Vec<DownTarget>,
     /// Instances that stay up, with the holders that remain.
     pub kept: Vec<(DownTarget, Vec<HolderLine>)>,
+    /// Dependencies of the services in scope that are out of scope and that the caller
+    /// still holds.
+    pub still_held: Vec<ServiceName>,
     /// Problems that did not fail the command.
     pub warnings: Vec<String>,
 }
