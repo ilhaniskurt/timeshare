@@ -28,8 +28,11 @@ pub fn styled(line: &[u8]) -> Vec<Piece> {
             }]
         };
     }
+    // Valid UTF-8 first: `vte` runs a lone byte 0x80..=0x9f as a C1 control, which would
+    // drop it, and it drops a sequence that the line cuts off.
+    let text = String::from_utf8_lossy(line);
     let mut filter = Filter::default();
-    Parser::new().advance(&mut filter, line);
+    Parser::new().advance(&mut filter, text.as_bytes());
     filter.pieces
 }
 
@@ -158,12 +161,12 @@ impl Filter {
     fn set_one(&mut self, rest: &[&[u16]]) -> usize {
         match rest[0] {
             // The colon form: `38:5:n`, with the values in the same parameter.
-            [code @ (38 | 48), values @ ..] if !values.is_empty() => {
+            [code @ (38 | 48 | 58), values @ ..] if !values.is_empty() => {
                 self.set_extended(*code, values);
                 1
             }
             // The semicolon form: the values are the next parameters.
-            [code @ (38 | 48)] => {
+            [code @ (38 | 48 | 58)] => {
                 let wanted = match rest.get(1) {
                     Some([5]) => 2,
                     Some([2]) => 4,
@@ -189,13 +192,15 @@ impl Filter {
         }
     }
 
+    /// Sets the color of 38 (text) or 48 (background). 58 (underline) is read and dropped.
     fn set_extended(&mut self, code: u16, values: &[u16]) {
         let Some(color) = extended_color(values) else {
             return;
         };
         match code {
             38 => self.sgr.fg = Some(color),
-            _ => self.sgr.bg = Some(color),
+            48 => self.sgr.bg = Some(color),
+            _ => {}
         }
     }
 }
@@ -231,6 +236,18 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use ratatui::style::{Color, Modifier, Style};
+
+    /// The pieces of the parser run directly, without the fast path of `styled`.
+    fn parsed(line: &[u8]) -> Vec<Piece> {
+        let text = String::from_utf8_lossy(line);
+        let mut filter = Filter::default();
+        Parser::new().advance(&mut filter, text.as_bytes());
+        filter.pieces
+    }
+
+    fn text_of(pieces: &[Piece]) -> String {
+        pieces.iter().map(|p| p.text.as_str()).collect()
+    }
 
     fn piece(text: &str, style: Style) -> Piece {
         Piece {
@@ -324,6 +341,11 @@ mod tests {
             b"\x1b[38;5;999mx",
             b"\x1b[38;2;1;2mx",
             b"\x1b[99mx",
+            // The underline color is not kept, and its values are not codes.
+            b"\x1b[58;5;1mx",
+            b"\x1b[58;2;1;2;3mx",
+            b"\x1b[58:5:1mx",
+            b"\x1b[58:2::1:2:3mx",
         ] {
             assert_eq!(styled(code), vec![piece("x", Style::default())], "{code:?}");
         }
@@ -403,6 +425,23 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_sequence_at_the_line_end_is_replaced() {
+        assert_eq!(plain(b"ab\xc3"), "ab\u{fffd}");
+        assert_eq!(plain(b"ab\xe4\xb8"), "ab\u{fffd}");
+        assert_eq!(plain(b"\xf0\x9f\x98"), "\u{fffd}");
+        assert_eq!(plain(b"\x1b[31mab\xe4"), "ab\u{fffd}");
+    }
+
+    #[test]
+    fn a_lone_byte_that_looks_like_a_c1_control_is_replaced_and_the_real_one_is_dropped() {
+        // The byte 0x85 alone is not UTF-8. The character U+0085 (the bytes c2 85) is a
+        // C1 control. `vte` calls `execute` for both, so the filter makes the text valid
+        // first: the first is a replacement, the second is dropped.
+        assert_eq!(plain(b"a\x85b\x9bc"), "a\u{fffd}b\u{fffd}c");
+        assert_eq!(plain("a\u{85}b\u{9b}c".as_bytes()), "abc");
+    }
+
+    #[test]
     fn tab_is_expanded_to_eight() {
         assert_eq!(plain(b"a\tb"), "a       b");
         assert_eq!(plain(b"\tx"), "        x");
@@ -442,9 +481,26 @@ mod tests {
         }
 
         #[test]
-        fn plain_equals_the_text_of_styled(line in proptest::collection::vec(any::<u8>(), 0..300)) {
-            let joined: String = styled(&line).into_iter().map(|p| p.text).collect();
-            prop_assert_eq!(plain(&line), joined);
+        fn styled_and_plain_equal_the_parser_on_any_bytes(
+            line in proptest::collection::vec(any::<u8>(), 0..300)
+        ) {
+            prop_assert_eq!(styled(&line), parsed(&line));
+            prop_assert_eq!(plain(&line), text_of(&parsed(&line)));
+        }
+
+        // The fast path takes only printable ASCII: its text is the parser's.
+        #[test]
+        fn styled_and_plain_equal_the_parser_on_printable_ascii(line in "[ -~]{0,200}") {
+            prop_assert_eq!(styled(line.as_bytes()), parsed(line.as_bytes()));
+            prop_assert_eq!(plain(line.as_bytes()), text_of(&parsed(line.as_bytes())));
+        }
+
+        #[test]
+        fn styled_and_plain_equal_the_parser_on_text_with_escapes(
+            line in "[ -~\t]{0,20}(\x1b\\[[0-9;]{0,6}[mJ][ -~]{0,20}){0,4}"
+        ) {
+            prop_assert_eq!(styled(line.as_bytes()), parsed(line.as_bytes()));
+            prop_assert_eq!(plain(line.as_bytes()), text_of(&parsed(line.as_bytes())));
         }
 
         #[test]
