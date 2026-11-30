@@ -9,6 +9,7 @@ use crate::usecases::caller::{drop_claim, load_project, project_instances, touch
 use crate::usecases::claims_view::{
     HolderLine, Reaped, has_live_holder, holder_lines, reap_dead_supervisors,
 };
+use crate::usecases::dev_run::cancel_dev_runs;
 use crate::usecases::stop::request_stop;
 use crate::usecases::take::Take;
 use crate::usecases::up::{UpRequest, up};
@@ -131,6 +132,9 @@ pub fn dev_down(
         Some(profile_services(&loaded, chosen).into_iter().collect())
     };
 
+    // The mark comes first: a run that has not committed a layer yet stops before it claims.
+    cancel_dev_runs(deps, &project, wanted.as_ref())?;
+
     let _lock = deps.lock.project(&project)?;
     let now = deps.clock.now();
     touch_session(deps, &caller, now)?;
@@ -237,7 +241,7 @@ fn down_one(
 
 /// The caller of a `dev` command. An agent session, or a caller that is not a human, is
 /// refused. The environment check comes first, so nothing else is read.
-fn human_caller(deps: &Deps) -> Result<CallerIdentity, AppError> {
+pub(super) fn human_caller(deps: &Deps) -> Result<CallerIdentity, AppError> {
     if deps.sessions.agent_session_detected() {
         return Err(AppError::AgentSession);
     }
@@ -250,7 +254,7 @@ fn human_caller(deps: &Deps) -> Result<CallerIdentity, AppError> {
 
 /// The profile `name`. A config without any profile still has `"default"`: all enabled
 /// services, mode `Here` (an empty service list means all enabled services in `up`).
-fn find_profile(loaded: &LoadedConfig, name: &str) -> Result<Profile, AppError> {
+pub(super) fn find_profile(loaded: &LoadedConfig, name: &str) -> Result<Profile, AppError> {
     let profiles = &loaded.config.profiles;
     match profiles.get(name) {
         Some(p) => Ok(p.clone()),
@@ -263,7 +267,7 @@ fn find_profile(loaded: &LoadedConfig, name: &str) -> Result<Profile, AppError> 
 }
 
 /// The services of `profile`; all enabled ones when it names none.
-fn profile_services(loaded: &LoadedConfig, profile: Profile) -> Vec<ServiceName> {
+pub(super) fn profile_services(loaded: &LoadedConfig, profile: Profile) -> Vec<ServiceName> {
     if !profile.services.is_empty() {
         return profile.services;
     }

@@ -29,7 +29,8 @@ use timeshare_app::ports::process::{
 };
 use timeshare_app::ports::session::env;
 use timeshare_app::runtime::ChildStdin;
-use timeshare_domain::ids::InstanceId;
+use timeshare_domain::dev_run::DevRunId;
+use timeshare_domain::ids::{InstanceId, ProjectId};
 use timeshare_domain::process::ProcessIdentity;
 
 /// Whether `name` belongs to the caller's Claude Code session or to a test of it: every
@@ -319,6 +320,15 @@ impl ProcessSpawner for LinuxSpawner {
                 let _ = child.wait();
             });
         Ok(identity)
+    }
+
+    /// Not built yet: the detached starter arrives with the `__dev-run` command.
+    fn spawn_dev_run(
+        &self,
+        _project: &ProjectId,
+        _id: &DevRunId,
+    ) -> Result<ProcessIdentity, SpawnError> {
+        Err(SpawnError::Io("not implemented yet".into()))
     }
 
     fn spawn_child(&self, l: &ResolvedLaunch, log: &Path) -> Result<ChildHandle, SpawnError> {

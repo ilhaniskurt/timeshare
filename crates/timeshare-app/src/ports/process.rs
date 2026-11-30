@@ -2,7 +2,8 @@ use crate::runtime::{ChildStdin, StopSignal};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use timeshare_domain::ids::InstanceId;
+use timeshare_domain::dev_run::DevRunId;
+use timeshare_domain::ids::{InstanceId, ProjectId};
 use timeshare_domain::process::{ProbeResult, ProcessIdentity};
 
 /// A launch with every template rendered.
@@ -40,6 +41,13 @@ pub struct ExitUsage {
 /// Starts supervisors and service children.
 pub trait ProcessSpawner: Send + Sync {
     fn spawn_supervisor(&self, id: &InstanceId) -> Result<ProcessIdentity, SpawnError>;
+    /// Starts the detached starter of the dev run `id`. It writes its own identity into the
+    /// record; the returned identity lets the caller tell that it died before that.
+    fn spawn_dev_run(
+        &self,
+        project: &ProjectId,
+        id: &DevRunId,
+    ) -> Result<ProcessIdentity, SpawnError>;
     fn spawn_child(&self, l: &ResolvedLaunch, log: &Path) -> Result<ChildHandle, SpawnError>;
     /// Blocks until the child exits.
     fn wait_child(&self, c: &ChildHandle) -> Result<ExitInfo, SpawnError>;

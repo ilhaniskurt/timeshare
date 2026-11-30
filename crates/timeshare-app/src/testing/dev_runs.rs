@@ -24,6 +24,7 @@ pub struct MemDevRuns {
     fail_get: Mutex<BTreeMap<DevRunId, StoreError>>,
     fail_delete: Mutex<BTreeMap<DevRunId, StoreError>>,
     after_list_all: Mutex<Option<Hook>>,
+    after_get: Mutex<Option<Hook>>,
 }
 
 impl MemDevRuns {
@@ -46,6 +47,12 @@ impl MemDevRuns {
     /// thread.
     pub fn on_next_list_all(&self, f: Box<dyn FnOnce() + Send>) {
         *lock_of(&self.after_list_all) = Some(f);
+    }
+
+    /// Runs `f` once, right after the next `get` has read its record, on the reading thread.
+    /// That `get` still returns what it read.
+    pub fn on_next_get(&self, f: Box<dyn FnOnce() + Send>) {
+        *lock_of(&self.after_get) = Some(f);
     }
 
     fn check(&self) -> Result<(), StoreError> {
@@ -75,7 +82,12 @@ impl DevRunStore for MemDevRuns {
         if let Some(e) = lock_of(&self.fail_get).get(id) {
             return Err(e.clone());
         }
-        Ok(lock_of(&self.state).records.get(&key).cloned())
+        let found = lock_of(&self.state).records.get(&key).cloned();
+        let hook = lock_of(&self.after_get).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(found)
     }
 
     fn list(&self, p: &ProjectId) -> Result<Vec<DevRunRecord>, StoreError> {

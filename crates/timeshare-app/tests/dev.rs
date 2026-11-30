@@ -3,113 +3,25 @@
 
 mod common;
 
-use common::{MAIN, WT, hold, identity, name, project, running, svc, world};
-use std::path::Path;
+use common::{
+    MAIN, WT, answer, as_human, hold, human_claims, human_key, identity, name, project, running,
+    svc, with_profile, world,
+};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use timeshare_app::config::Profile;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::process::SignalError;
-use timeshare_app::ports::session::{CallerIdentity, IdSourceKind};
 use timeshare_app::ports::store::{StateStore, StoreError, SupervisorRequest};
-use timeshare_app::testing::{self, CallbackLog, TestResult, World, expect_err};
+use timeshare_app::testing::{self, TestResult, World, expect_err};
 use timeshare_app::usecases::dev::{DevSession, DownReport, TailLog, dev_attach, dev_down};
 use timeshare_domain::claim::Claim;
+use timeshare_domain::dev_run::DevRunId;
 use timeshare_domain::event::EventKind;
 use timeshare_domain::ids::{InstanceId, SessionId};
-use timeshare_domain::instance::{
-    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
-};
+use timeshare_domain::instance::{Instance, InstanceState, StopReason};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
-
-fn human_key() -> SessionKey {
-    SessionKey::Human { uid: 1000 }
-}
-
-/// Makes the world's caller the human `user:1000:pts/0`.
-fn as_human(world: &World) {
-    world.sessions().set_caller(Ok(CallerIdentity {
-        session_id: SessionId("user:1000:pts/0".into()),
-        label: "you@pts/0".into(),
-        kind: HolderKind::Human,
-        anchor: None,
-        source: IdSourceKind::Human,
-    }));
-}
-
-/// Gives the human a stored session and a claim on `inst`.
-#[track_caller]
-fn human_claims(world: &World, inst: &mut Instance) -> TestResult {
-    let now = world.deps().clock.now();
-    world.store().put_session(&Session {
-        session_id: SessionId("user:1000:pts/0".into()),
-        label: "you@pts/0".into(),
-        ..testing::session(human_key(), now)
-    })?;
-    inst.holders.push(Claim {
-        session: human_key(),
-        since: now,
-        note: None,
-        mismatch: None,
-        event_cursor: 0,
-        rss_at_join: None,
-    });
-    world.store().put_instance(inst)?;
-    Ok(())
-}
-
-/// Declares profile `profile` in both checkouts' configs.
-#[track_caller]
-fn with_profile(world: &World, profile: &str, services: &[&str], mode: Mode) -> TestResult {
-    let deps = world.deps();
-    for root in [MAIN, WT] {
-        let mut loaded = deps
-            .config
-            .load(Path::new(root), &deps.runtimes)?
-            .ok_or("no config for the checkout")?;
-        loaded.config.profiles.insert(
-            profile.into(),
-            Profile {
-                services: services.iter().map(|s| name(s)).collect(),
-                mode,
-            },
-        );
-        world.config().set(root, loaded);
-    }
-    Ok(())
-}
-
-/// Plays the supervisor of every spawned instance: it reports the child answering.
-#[must_use]
-fn answer(world: &World) -> CallbackLog {
-    let deps = world.deps();
-    let clock = world.clock().clone();
-    let played = CallbackLog::default();
-    let log = played.clone();
-    world
-        .spawner()
-        .on_spawn_supervisor(Box::new(move |id: &InstanceId| {
-            clock.hold_sleeps();
-            let (deps, clock, id) = (deps.clone(), clock.clone(), id.clone());
-            let log = log.clone();
-            std::thread::spawn(move || {
-                log.record(|| {
-                    let _lock = deps.lock.project(&project())?;
-                    let mut inst = deps
-                        .store
-                        .instance(&id)?
-                        .ok_or("the spawned instance is not stored")?;
-                    let event = InstanceEvent::Readiness(ReadinessOutcome::Answered);
-                    inst.apply(event, deps.clock.now())?;
-                    deps.store.put_instance(&inst)?;
-                    Ok(())
-                });
-                clock.release_sleeps();
-            });
-        }));
-    played
-}
 
 fn attach(world: &World, profile: Option<&str>) -> Result<DevSession, AppError> {
     dev_attach(&world.deps(), Path::new(MAIN), profile)
@@ -607,5 +519,69 @@ fn dev_down_notify_failure_is_a_warning() -> TestResult {
             web.id.0
         )]
     );
+    Ok(())
+}
+
+#[test]
+fn dev_down_cancels_a_run_in_scope() -> TestResult {
+    let world = world(&[svc("web"), svc("api"), svc("docs")], &[]);
+    with_profile(&world, "front", &["web", "api"], Mode::Here)?;
+    as_human(&world);
+    let now = world.deps().clock.now();
+    let run = |id: &str, requested: &[&str]| {
+        let mut record = testing::dev_run(id, &project().0, now);
+        record.requested = requested.iter().map(|s| name(s)).collect();
+        world.deps().dev_runs.put(&record)
+    };
+    run("in-scope", &["web"])?;
+    run("out-of-scope", &["docs"])?;
+    let marked = |id: &str| {
+        world
+            .deps()
+            .dev_runs
+            .cancel_requested(&project(), &DevRunId(id.into()))
+    };
+
+    down(&world, Some("front"), false)?;
+
+    assert!(marked("in-scope")?);
+    assert!(!marked("out-of-scope")?);
+
+    // `--all` cancels every unfinished run.
+    down(&world, None, true)?;
+    assert!(marked("out-of-scope")?);
+    Ok(())
+}
+
+#[test]
+fn dev_down_sets_the_cancel_mark_before_it_takes_the_project_lock() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let now = world.deps().clock.now();
+    world
+        .deps()
+        .dev_runs
+        .put(&testing::dev_run("r", &project().0, now))?;
+    let held = world.deps().lock.project(&project())?;
+    let (deps, cwd) = (world.deps(), PathBuf::from(MAIN));
+    let downer = std::thread::spawn(move || dev_down(&deps, &cwd, None, true));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while world.lock().project_waiters(&project()) < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dev_down never waited"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // dev_down waits for the lock that this test holds: the mark must be there already.
+    let marked = world
+        .deps()
+        .dev_runs
+        .cancel_requested(&project(), &DevRunId("r".into()))?;
+    drop(held);
+    downer.join().map_err(|_| "dev_down panicked")??;
+
+    assert!(marked);
     Ok(())
 }

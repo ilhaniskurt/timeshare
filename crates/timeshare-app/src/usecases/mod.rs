@@ -4,6 +4,7 @@ pub mod activity;
 mod caller;
 pub mod claims_view;
 pub mod dev;
+pub mod dev_run;
 pub mod doctor;
 pub mod events;
 pub mod guard;

@@ -6,19 +6,21 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use timeshare_app::config::{CapabilityConfig, ProjectConfig, ServiceConfig};
+use timeshare_app::config::{CapabilityConfig, Profile, ProjectConfig, ServiceConfig};
 use timeshare_app::ports::config::LoadedConfig;
 use timeshare_app::ports::git::CheckoutInfo;
-use timeshare_app::ports::session::CallerHint;
+use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind};
 use timeshare_app::ports::store::StateStore;
-use timeshare_app::testing::{self, FAKE_BOOT, TestResult, World};
+use timeshare_app::testing::{self, CallbackLog, FAKE_BOOT, TestResult, World};
 use timeshare_app::usecases::take::Take;
 use timeshare_app::usecases::up::UpRequest;
 use timeshare_domain::capability::{CapabilityDecl, Grant};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::fingerprint::Fingerprint;
-use timeshare_domain::ids::{CapabilityName, InstanceKey, ProjectId, ServiceName, SessionId};
-use timeshare_domain::instance::Instance;
+use timeshare_domain::ids::{
+    CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName, SessionId,
+};
+use timeshare_domain::instance::{Instance, InstanceEvent, ReadinessOutcome};
 use timeshare_domain::process::ProcessIdentity;
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{HolderKind, Session, SessionKey};
@@ -205,4 +207,97 @@ pub(crate) fn grant(world: &World, inst: &mut Instance, cap: &str) -> TestResult
     );
     world.store().put_instance(inst)?;
     Ok(())
+}
+
+pub(crate) fn human_key() -> SessionKey {
+    SessionKey::Human { uid: 1000 }
+}
+
+/// Makes the world's caller the human `user:1000:pts/0`.
+pub(crate) fn as_human(world: &World) {
+    world.sessions().set_caller(Ok(CallerIdentity {
+        session_id: SessionId("user:1000:pts/0".into()),
+        label: "you@pts/0".into(),
+        kind: HolderKind::Human,
+        anchor: None,
+        source: IdSourceKind::Human,
+    }));
+}
+
+/// Gives the human a stored session and a claim on `inst`.
+#[track_caller]
+pub(crate) fn human_claims(world: &World, inst: &mut Instance) -> TestResult {
+    let now = world.deps().clock.now();
+    world.store().put_session(&Session {
+        session_id: SessionId("user:1000:pts/0".into()),
+        label: "you@pts/0".into(),
+        ..testing::session(human_key(), now)
+    })?;
+    inst.holders.push(Claim {
+        session: human_key(),
+        since: now,
+        note: None,
+        mismatch: None,
+        event_cursor: 0,
+        rss_at_join: None,
+    });
+    world.store().put_instance(inst)?;
+    Ok(())
+}
+
+/// Declares profile `profile` in both checkouts' configs.
+#[track_caller]
+pub(crate) fn with_profile(
+    world: &World,
+    profile: &str,
+    services: &[&str],
+    mode: Mode,
+) -> TestResult {
+    let deps = world.deps();
+    for root in [MAIN, WT] {
+        let mut loaded = deps
+            .config
+            .load(Path::new(root), &deps.runtimes)?
+            .ok_or("no config for the checkout")?;
+        loaded.config.profiles.insert(
+            profile.into(),
+            Profile {
+                services: services.iter().map(|s| name(s)).collect(),
+                mode,
+            },
+        );
+        world.config().set(root, loaded);
+    }
+    Ok(())
+}
+
+/// Plays the supervisor of every spawned instance: it reports the child answering.
+#[must_use]
+pub(crate) fn answer(world: &World) -> CallbackLog {
+    let deps = world.deps();
+    let clock = world.clock().clone();
+    let played = CallbackLog::default();
+    let log = played.clone();
+    world
+        .spawner()
+        .on_spawn_supervisor(Box::new(move |id: &InstanceId| {
+            clock.hold_sleeps();
+            let (deps, clock, id) = (deps.clone(), clock.clone(), id.clone());
+            let log = log.clone();
+            std::thread::spawn(move || {
+                log.record(|| {
+                    let _lock = deps.lock.project(&project())?;
+                    let mut inst = deps
+                        .store
+                        .instance(&id)?
+                        .ok_or("the spawned instance is not stored")?;
+                    let event = InstanceEvent::Readiness(ReadinessOutcome::Answered);
+                    inst.apply(event, deps.clock.now())?;
+                    deps.store.put_instance(&inst)?;
+                    Ok(())
+                });
+                clock.release_sleeps();
+            });
+        }));
+    played
 }
