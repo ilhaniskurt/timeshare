@@ -29,6 +29,9 @@ use timeshare_domain::time::Timestamp;
 /// How often `follow_dev_run` reads the record.
 const FOLLOW_POLL: Duration = Duration::from_millis(100);
 
+/// How long a run that failed or was cancelled stays after its end, for a follower to read.
+const END_KEPT: Duration = Duration::from_secs(10);
+
 /// A dev run that `begin_dev_run` started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevRun {
@@ -125,12 +128,14 @@ fn dependency_closure(loaded: &LoadedConfig, services: Vec<ServiceName>) -> Vec<
     all.into_iter().collect()
 }
 
-/// Deletes the failed and cancelled runs of `checkout`, and the unfinished ones whose
+/// Deletes the failed and cancelled runs of `checkout` that ended more than `END_KEPT` ago
+/// (a follower can still read the end of a younger one), and the unfinished ones whose
 /// recorded starter is proven gone.
 fn delete_finished_runs(deps: &Deps, project: &ProjectId, checkout: &Path) -> Result<(), AppError> {
+    let now = deps.clock.now();
     for run in deps.dev_runs.list(project)? {
         let stale = match &run.end {
-            Some((_, end)) => *end != DevRunEnd::Succeeded,
+            Some((at, end)) => *end != DevRunEnd::Succeeded && now.since(*at) > END_KEPT,
             None => starter_is_proven_gone(deps, &run),
         };
         if run.checkout == checkout && stale {

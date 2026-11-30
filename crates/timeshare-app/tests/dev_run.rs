@@ -797,6 +797,37 @@ fn a_new_run_deletes_failed_runs_of_the_same_checkout() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_new_run_keeps_a_run_that_ended_less_than_ten_seconds_ago() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    world.clock().advance(Duration::from_secs(100));
+    let now = world.deps().clock.now();
+    let ended_ago = |secs: u64, id: &str| {
+        put_run(&world, id, |r| {
+            r.starter = Some(identity(1));
+            r.end = Some((
+                Timestamp(now.0 - secs * 1000),
+                DevRunEnd::Failed(failure_of(&AppError::AgentSession { instead: "up" })),
+            ));
+        })
+    };
+    let fresh = ended_ago(3, "fresh")?;
+    let old = ended_ago(11, "old")?;
+
+    begin(&world, None)?;
+
+    let left: BTreeSet<DevRunId> = world
+        .deps()
+        .dev_runs
+        .list(&project())?
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert!(left.contains(&fresh), "a follower can still read its end");
+    assert!(!left.contains(&old));
+    Ok(())
+}
+
 fn writes_into(world: &World, run: &DevRun, edit: impl FnOnce(&mut DevRunRecord)) -> TestResult {
     let mut record = stored_run(world, run)?;
     edit(&mut record);
