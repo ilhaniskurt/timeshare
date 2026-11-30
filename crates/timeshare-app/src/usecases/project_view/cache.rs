@@ -40,116 +40,121 @@ struct EventTail {
 /// every poll.
 #[derive(Default)]
 pub struct WorktreeCache {
+    /// The config of the cwd of the viewer.
     configs: BTreeMap<PathBuf, Cached<ConfigAnswer>>,
-    projects: BTreeMap<PathBuf, Cached<Option<ProjectId>>>,
-    roots: BTreeMap<PathBuf, Cached<Option<PathBuf>>>,
+    /// Per directory: the project of its config and the root of its checkout.
+    places: BTreeMap<PathBuf, Cached<Option<Place>>>,
     checkouts: BTreeMap<PathBuf, Cached<Option<CheckoutInfo>>>,
-    probed: Option<Cached<(ProjectId, Vec<String>)>>,
+    probed: Option<Cached<(ProbeKey, Vec<String>)>>,
     events: Option<EventTail>,
 }
 
-/// The answer kept in `map` for `key`, or the one `find` gives, which is then kept.
-fn keep<K: Ord + Clone, V: Clone>(
-    map: &mut BTreeMap<K, Cached<V>>,
-    key: &K,
-    now: Timestamp,
-    find: impl FnOnce() -> V,
-) -> V {
-    if let Some(kept) = map.get(key) {
-        return kept.value.clone();
-    }
-    let value = find();
-    map.insert(
-        key.clone(),
-        Cached {
-            at: now,
-            value: value.clone(),
-        },
-    );
-    value
+/// The project a directory belongs to and the root of its checkout.
+type Place = (ProjectId, PathBuf);
+
+/// What the probing warnings depend on: the project and the config of the cwd.
+type ProbeKey = (ProjectId, PathBuf);
+
+/// Whether an answer found at `at` is still good at `now`. A clock that stepped back
+/// makes every answer stale.
+fn fresh(at: Timestamp, now: Timestamp) -> bool {
+    at <= now && now.since(at) < TTL
 }
 
-fn drop_old<K: Ord, V>(map: &mut BTreeMap<K, Cached<V>>, now: Timestamp) {
-    map.retain(|_, kept| now.since(kept.at) < TTL);
+fn kept<'a, V>(map: &'a BTreeMap<PathBuf, Cached<V>>, key: &Path, now: Timestamp) -> Option<&'a V> {
+    map.get(key).filter(|c| fresh(c.at, now)).map(|c| &c.value)
+}
+
+fn put<V>(map: &mut BTreeMap<PathBuf, Cached<V>>, key: PathBuf, now: Timestamp, value: V) {
+    map.insert(key, Cached { at: now, value });
 }
 
 impl WorktreeCache {
     /// Forgets what is five seconds old. The next ask for it goes to git or config.
     pub(super) fn expire(&mut self, now: Timestamp) {
-        drop_old(&mut self.configs, now);
-        drop_old(&mut self.projects, now);
-        drop_old(&mut self.roots, now);
-        drop_old(&mut self.checkouts, now);
-        if self.probed.as_ref().is_some_and(|p| now.since(p.at) >= TTL) {
+        self.configs.retain(|_, c| fresh(c.at, now));
+        self.places.retain(|_, c| fresh(c.at, now));
+        self.checkouts.retain(|_, c| fresh(c.at, now));
+        if self.probed.as_ref().is_some_and(|p| !fresh(p.at, now)) {
             self.probed = None;
         }
     }
 
     /// The config of `cwd`. Loading it asks git for the checkout, which is slow.
     pub(super) fn config_of(&mut self, deps: &Deps, cwd: &Path, now: Timestamp) -> ConfigAnswer {
-        let answer = keep(&mut self.configs, &cwd.to_path_buf(), now, || {
-            deps.config.load(cwd, &deps.runtimes)
-        });
-        if let Ok(Some(loaded)) = &answer {
-            // The root of this checkout needs no second load.
-            self.projects
-                .entry(loaded.checkout.root.clone())
-                .or_insert_with(|| Cached {
-                    at: now,
-                    value: Some(project_of(loaded)),
-                });
+        if let Some(answer) = kept(&self.configs, cwd, now) {
+            return answer.clone();
         }
+        let answer = deps.config.load(cwd, &deps.runtimes);
+        self.remember(cwd, answer.as_ref().ok().and_then(Option::as_ref), now);
+        put(&mut self.configs, cwd.to_path_buf(), now, answer.clone());
         answer
     }
 
-    /// The root of the checkout `dir` is in; `None` when git cannot tell.
-    pub(super) fn root_of(&mut self, deps: &Deps, dir: &Path, now: Timestamp) -> Option<PathBuf> {
-        keep(&mut self.roots, &dir.to_path_buf(), now, || {
-            deps.git.root(dir).ok().flatten()
-        })
+    /// The project and the checkout root of the config that covers `dir`; `None` when none
+    /// loads. The config can sit anywhere in the checkout, so each directory is asked.
+    pub(super) fn place_of(&mut self, deps: &Deps, dir: &Path, now: Timestamp) -> Option<Place> {
+        if let Some(place) = kept(&self.places, dir, now) {
+            return place.clone();
+        }
+        let loaded = deps.config.load(dir, &deps.runtimes).ok().flatten();
+        self.remember(dir, loaded.as_ref(), now)
     }
 
-    /// The project of the checkout at `root`; `None` when its config does not load.
-    pub(super) fn project_of_root(
+    /// Keeps what a config load of `dir` told. The checkout it found is git's answer for
+    /// that root, so the root costs no second call.
+    fn remember(
         &mut self,
-        deps: &Deps,
-        root: &Path,
+        dir: &Path,
+        loaded: Option<&LoadedConfig>,
         now: Timestamp,
-    ) -> Option<ProjectId> {
-        keep(&mut self.projects, &root.to_path_buf(), now, || {
-            let loaded = deps.config.load(root, &deps.runtimes).ok().flatten();
-            loaded.as_ref().map(project_of)
-        })
+    ) -> Option<Place> {
+        let place = loaded.map(|l| (project_of(l), l.checkout.root.clone()));
+        put(&mut self.places, dir.to_path_buf(), now, place.clone());
+        if let Some(l) = loaded
+            && kept(&self.checkouts, &l.checkout.root, now).is_none()
+        {
+            let found = Some(l.checkout.clone());
+            put(&mut self.checkouts, l.checkout.root.clone(), now, found);
+        }
+        place
     }
 
-    /// What git says about the checkout at `root`; `None` when it fails.
+    /// What git says about the checkout at `root`; `None` when it fails or names another
+    /// root.
     pub(super) fn checkout_of(
         &mut self,
         deps: &Deps,
         root: &Path,
         now: Timestamp,
     ) -> Option<CheckoutInfo> {
-        keep(&mut self.checkouts, &root.to_path_buf(), now, || {
-            deps.git.checkout(root).ok()
-        })
+        if let Some(found) = kept(&self.checkouts, root, now) {
+            return found.clone();
+        }
+        let found = deps.git.checkout(root).ok().filter(|c| c.root == root);
+        put(&mut self.checkouts, root.to_path_buf(), now, found.clone());
+        found
     }
 
-    /// The warnings that probe ports and other projects, for `project`.
+    /// The warnings that probe ports and other projects, for `project` as the config of
+    /// `cwd` sees it.
     pub(super) fn probed_warnings(
         &mut self,
-        project: &ProjectId,
+        key: (&ProjectId, &Path),
         now: Timestamp,
         find: impl FnOnce() -> Vec<String>,
     ) -> Vec<String> {
+        let key: ProbeKey = (key.0.clone(), key.1.to_path_buf());
         if let Some(kept) = &self.probed
-            && kept.value.0 == *project
+            && fresh(kept.at, now)
+            && kept.value.0 == key
         {
             return kept.value.1.clone();
         }
         let warnings = find();
         self.probed = Some(Cached {
             at: now,
-            value: (project.clone(), warnings.clone()),
+            value: (key, warnings.clone()),
         });
         warnings
     }
@@ -176,7 +181,7 @@ impl WorktreeCache {
             Clone::clone,
         );
         if grew {
-            tail.read_new(deps, project)?;
+            tail.read_new(deps, project, last_seq)?;
         }
         let newest_first = tail.last.iter().rev().cloned().collect();
         self.events = Some(tail);
@@ -194,8 +199,14 @@ impl WorktreeCache {
 }
 
 impl EventTail {
-    /// Adds the events of `project` after `self.seq`; on an error `self` is as it was.
-    fn read_new(&mut self, deps: &Deps, project: &ProjectId) -> Result<(), StoreError> {
+    /// Adds the events of `project` after `self.seq`; on an error `self` is as it was. The
+    /// log has then been read up to `last_seq`, which the seqs of the events need not reach.
+    fn read_new(
+        &mut self,
+        deps: &Deps,
+        project: &ProjectId,
+        last_seq: u64,
+    ) -> Result<(), StoreError> {
         let mut seq = self.seq;
         let mut last = self.last.clone();
         deps.events.visit_after(seq, &mut |e| {
@@ -204,7 +215,7 @@ impl EventTail {
                 push_bounded(&mut last, e);
             }
         })?;
-        self.seq = seq;
+        self.seq = seq.max(last_seq);
         self.last = last;
         Ok(())
     }

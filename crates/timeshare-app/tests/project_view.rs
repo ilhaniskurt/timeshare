@@ -85,7 +85,16 @@ fn view_with(
     deps: &timeshare_app::deps::Deps,
     cache: &mut WorktreeCache,
 ) -> TestResult<ProjectView> {
-    Ok(project_view(deps, Path::new(MAIN), cache)?)
+    view_in(deps, MAIN, cache)
+}
+
+#[track_caller]
+fn view_in(
+    deps: &timeshare_app::deps::Deps,
+    cwd: &str,
+    cache: &mut WorktreeCache,
+) -> TestResult<ProjectView> {
+    Ok(project_view(deps, Path::new(cwd), cache)?)
 }
 
 #[track_caller]
@@ -894,13 +903,18 @@ fn git_is_asked_once_per_root_within_five_seconds() -> TestResult {
     let git = CountingGit::new(world.deps().git);
     let mut deps = world.deps();
     deps.git = Arc::<CountingGit>::clone(&git);
+    // The real loader asks git for the checkout too: that answer serves the view.
+    deps.config = Arc::new(GitBackedConfig {
+        git: Arc::<CountingGit>::clone(&git),
+        inner: world.deps().config,
+    });
     let mut cache = WorktreeCache::default();
 
     view_with(&deps, &mut cache)?;
-    assert_eq!(git.checkouts_of(FEAT), 1);
-    assert_eq!(git.checkouts_of(FIX), 1);
+    for root in [MAIN, FEAT, FIX] {
+        assert_eq!(git.checkouts_of(root), 1, "{root}");
+    }
     let asked = git.total();
-    assert!(asked > 0);
 
     world.clock().advance(Duration::from_secs(4));
     view_with(&deps, &mut cache)?;
@@ -911,6 +925,23 @@ fn git_is_asked_once_per_root_within_five_seconds() -> TestResult {
     assert_eq!(git.checkouts_of(FEAT), 2);
     assert!(git.total() > asked);
     Ok(())
+}
+
+/// A config loader that asks git for the checkout first, as `TomlConfigLoader` does.
+struct GitBackedConfig {
+    git: Arc<dyn GitInfo>,
+    inner: Arc<dyn ConfigLoader>,
+}
+
+impl ConfigLoader for GitBackedConfig {
+    fn load(
+        &self,
+        cwd: &Path,
+        registry: &RuntimeRegistry,
+    ) -> Result<Option<LoadedConfig>, ConfigError> {
+        drop(self.git.checkout(cwd));
+        self.inner.load(cwd, registry)
+    }
 }
 
 /// Counts the loads of the config port.
@@ -1103,13 +1134,16 @@ fn a_failing_dev_run_or_event_read_is_a_warning_not_a_failure() -> TestResult {
     let world = demo(&["web"])?;
     running(&world, "web", MAIN, 1000)?;
     log_event(&world, project(), 1)?;
+    let deps = world.deps();
+    let mut cache = WorktreeCache::default();
     world
         .dev_runs()
         .fail_next(StoreError::Io("runs unreadable".into()));
 
-    let v = view(&world)?;
+    let v = view_with(&deps, &mut cache)?;
     assert_eq!(v.worktrees.len(), 1);
     assert_eq!(v.runs, []);
+    assert_eq!(v.events.len(), 1);
     assert_eq!(v.warnings.len(), 1);
     assert!(
         v.warnings[0].contains("runs unreadable"),
@@ -1117,11 +1151,14 @@ fn a_failing_dev_run_or_event_read_is_a_warning_not_a_failure() -> TestResult {
         v.warnings
     );
 
+    // The events cannot be read now: the view keeps the ones of the last good read.
+    log_event(&world, project(), 2)?;
     world
         .events()
         .fail_next(StoreError::Io("events unreadable".into()));
-    let v = view(&world)?;
+    let v = view_with(&deps, &mut cache)?;
     assert_eq!(v.worktrees.len(), 1);
+    assert_eq!(v.events.iter().map(|e| e.at.0).collect::<Vec<_>>(), [1]);
     assert_eq!(v.warnings.len(), 1);
     assert!(
         v.warnings[0].contains("events unreadable"),
@@ -1268,4 +1305,234 @@ fn renewal_checks_liveness_and_writes_under_the_sessions_lock() -> TestResult {
     assert!(renew_if_held(&world.deps(), &project())?);
 
     log.check()
+}
+
+#[test]
+fn an_anchorless_idle_agent_has_no_park_time_and_a_hold_still_shows() -> TestResult {
+    let world = demo(&["web"])?;
+    let now = world.deps().clock.now();
+    let mut web = running(&world, "web", MAIN, 1000)?;
+    let plain = agent_key("s-plain");
+    world.store().put_session(&Session {
+        activity: Activity::Idle { since: now },
+        ..testing::session(plain.clone(), now)
+    })?;
+    let held = agent_key("s-held");
+    world.store().put_session(&Session {
+        activity: Activity::Idle { since: now },
+        hold_until: Some(now.plus(minutes(20))),
+        ..testing::session(held.clone(), now)
+    })?;
+    claim(&world, &mut web, &plain)?;
+    claim(&world, &mut web, &held)?;
+    world.clock().advance(minutes(5));
+
+    let v = view(&world)?;
+
+    let left = |label: &str| -> TestResult<Option<TimeLeft>> {
+        Ok(instance_row(&v, "web", MAIN)?
+            .holders
+            .iter()
+            .find(|h| h.line.label == label)
+            .ok_or("no holder")?
+            .time_left)
+    };
+    assert_eq!(left("s-plain")?, None);
+    assert_eq!(left("s-held")?, Some(TimeLeft::Hold(minutes(15))));
+    Ok(())
+}
+
+#[test]
+fn a_detached_head_shows_no_branch_and_the_recorded_one_is_only_a_fallback() -> TestResult {
+    let world = demo(&["web"])?;
+    running(&world, "web", FEAT, 1000)?;
+    world.git().set(
+        FEAT,
+        CheckoutInfo {
+            root: FEAT.into(),
+            common_dir: Some("/w/main/.git".into()),
+            is_primary: false,
+            branch: None,
+            head: Some("abc123".into()),
+            dirty: false,
+        },
+    );
+
+    let v = view(&world)?;
+
+    // The instance recorded `main`, but git answered: the checkout has no branch.
+    assert_eq!(row(&v, FEAT)?.branch, None);
+    Ok(())
+}
+
+#[test]
+fn a_checkout_answer_for_another_root_is_ignored() -> TestResult {
+    let world = demo(&["web"])?;
+    running(&world, "web", FEAT, 1000)?;
+    world.git().set(
+        FEAT,
+        CheckoutInfo {
+            root: "/w/elsewhere".into(),
+            common_dir: Some("/w/main/.git".into()),
+            is_primary: true,
+            branch: Some("wrong".into()),
+            head: None,
+            dirty: false,
+        },
+    );
+
+    let v = view(&world)?;
+
+    assert_eq!(row(&v, FEAT)?.branch.as_deref(), Some("main"));
+    assert!(!row(&v, FEAT)?.is_primary);
+    Ok(())
+}
+
+/// A checkout `root` whose config lives in `config_dir`; the project is `name`.
+#[track_caller]
+fn add_config_in(world: &World, config_dir: &str, root: &str, name: &str, git: bool) -> TestResult {
+    let deps = world.deps();
+    let mut loaded = deps
+        .config
+        .load(Path::new(MAIN), &deps.runtimes)?
+        .ok_or("no config for main")?;
+    loaded.config.name = name.into();
+    loaded.config.root = config_dir.into();
+    loaded.checkout = CheckoutInfo {
+        root: root.into(),
+        common_dir: git.then(|| PathBuf::from(format!("{root}/.git"))),
+        is_primary: true,
+        branch: git.then(|| "trunk".to_owned()),
+        head: None,
+        dirty: false,
+    };
+    if git {
+        world.git().set(root, loaded.checkout.clone());
+    }
+    world.config().set(config_dir, loaded);
+    Ok(())
+}
+
+#[test]
+fn a_project_outside_git_shows_its_sessions() -> TestResult {
+    let world = demo(&["web"])?;
+    add_config_in(&world, "/n/plain", "/n/plain", "plain", false)?;
+    put_agent(&world, "s-plain", Some("/n/plain/src"))?;
+    put_agent(&world, "s-main", Some(MAIN))?;
+
+    let v = view_in(&world.deps(), "/n/plain", &mut WorktreeCache::default())?;
+
+    assert_eq!(v.name, "plain");
+    assert_eq!(session_labels(row(&v, "/n/plain")?), ["s-plain"]);
+    assert_eq!(all_session_labels(&v), ["s-plain"]);
+    Ok(())
+}
+
+#[test]
+fn a_config_in_a_subdirectory_of_the_repo_places_its_sessions_at_the_repo_root() -> TestResult {
+    let world = demo(&["web"])?;
+    add_config_in(&world, "/w/mono/apps/web", "/w/mono", "demo", true)?;
+    add_config_in(&world, "/w/mono/apps/other", "/w/mono", "other", true)?;
+    put_agent(&world, "s-web", Some("/w/mono/apps/web/src"))?;
+    put_agent(&world, "s-other", Some("/w/mono/apps/other"))?;
+    // The root of the repo has no config of its own.
+    put_agent(&world, "s-root", Some("/w/mono"))?;
+
+    let v = view_in(
+        &world.deps(),
+        "/w/mono/apps/web",
+        &mut WorktreeCache::default(),
+    )?;
+
+    // Another project in the same repo is not this one.
+    assert_eq!(all_session_labels(&v), ["s-web"]);
+    assert_eq!(session_labels(row(&v, "/w/mono")?), ["s-web"]);
+    Ok(())
+}
+
+/// The log of `inner`, with a counter that is `gap` ahead of the highest seq.
+struct GapEvents {
+    inner: Arc<dyn EventLog>,
+    gap: u64,
+    visits: AtomicUsize,
+}
+
+impl EventLog for GapEvents {
+    fn append(&self, e: NewEvent) -> Result<u64, StoreError> {
+        self.inner.append(e)
+    }
+    fn visit_after(&self, seq: u64, visit: &mut dyn FnMut(&Event)) -> Result<(), StoreError> {
+        self.visits.fetch_add(1, Ordering::SeqCst);
+        self.inner.visit_after(seq, visit)
+    }
+    fn last_seq(&self) -> Result<u64, StoreError> {
+        Ok(self.inner.last_seq()? + self.gap)
+    }
+}
+
+#[test]
+fn a_gap_in_the_event_counter_does_not_rescan_the_log_every_call() -> TestResult {
+    let world = demo(&["web"])?;
+    log_event(&world, project(), 1)?;
+    let events = Arc::new(GapEvents {
+        inner: world.deps().events,
+        gap: 5,
+        visits: AtomicUsize::new(0),
+    });
+    let mut deps = world.deps();
+    deps.events = Arc::<GapEvents>::clone(&events);
+    let mut cache = WorktreeCache::default();
+
+    for _ in 0..3 {
+        assert_eq!(view_with(&deps, &mut cache)?.events.len(), 1);
+    }
+
+    assert_eq!(events.visits.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn a_clock_that_steps_back_does_not_keep_old_answers() -> TestResult {
+    let world = demo(&["web"])?;
+    let deps = world.deps();
+    let mut cache = WorktreeCache::default();
+    view_with(&deps, &mut cache)?;
+    world
+        .config()
+        .set_error(MAIN, ConfigError::message("bad key".into()));
+    let now = deps.clock.now();
+    world.clock().set(Timestamp(now.0 - 3_600_000));
+
+    let err = format!("{:?}", expect_err(view_with(&deps, &mut cache))?);
+
+    assert!(err.contains("bad key"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn probe_warnings_are_kept_per_cwd() -> TestResult {
+    let mut web = svc("web");
+    web.preferred_port = Some(7078);
+    let world = world(&[web], &[]);
+    add_checkout(&world, MAIN, "main")?;
+    add_checkout(&world, FEAT, "feat-map")?;
+    // This checkout's config prefers another port.
+    let deps = world.deps();
+    let mut loaded = deps
+        .config
+        .load(Path::new(FEAT), &deps.runtimes)?
+        .ok_or("no config")?;
+    for service in loaded.config.services.values_mut() {
+        service.preferred_port = Some(7090);
+    }
+    world.config().set(FEAT, loaded);
+    world.ports().set_listener(7078, Some(listener()));
+    let mut cache = WorktreeCache::default();
+
+    let main = view_in(&deps, MAIN, &mut cache)?;
+    let feat = view_in(&deps, FEAT, &mut cache)?;
+
+    assert_eq!(main.warnings.len(), 1);
+    assert_eq!(feat.warnings, Vec::<String>::new());
+    Ok(())
 }

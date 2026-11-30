@@ -112,7 +112,8 @@ pub struct ProjectView {
     pub project: ProjectId,
     pub name: String,
     pub here: PathBuf,
-    /// The enabled services of the config of the cwd, in config order.
+    /// The enabled services of the config of the cwd, in name order (the order of the
+    /// config's map).
     pub services: Vec<ServiceName>,
     pub profiles: Vec<ProfileView>,
     /// This checkout first, then the others by branch.
@@ -182,8 +183,8 @@ pub fn project_view(
     let mut warnings: Vec<String> = own.iter().filter_map(orphan_warning).collect();
     let rows = own.iter().map(|i| instance_row(&cx, i)).collect();
     let sessions = sessions::session_rows(&cx, cache, &own)?;
-    let worktrees = worktree_rows(&cx, cache, &loaded, rows, sessions);
-    warnings.extend(cache.probed_warnings(&project, now, || {
+    let worktrees = worktree_rows(&cx, cache, rows, sessions);
+    warnings.extend(cache.probed_warnings((&project, cwd), now, || {
         probe_texts(deps, &loaded, &project, &live)
     }));
     let runs = runs_of(&cx).unwrap_or_else(|e| {
@@ -284,7 +285,6 @@ fn relation_of(caller: Option<&SessionKey>, inst: &Instance, holders: &[Holder])
 fn worktree_rows(
     cx: &Ctx<'_>,
     cache: &mut WorktreeCache,
-    loaded: &LoadedConfig,
     instances: Vec<InstanceRow>,
     sessions: Vec<(PathBuf, SessionRow)>,
 ) -> Vec<WorktreeRow> {
@@ -308,9 +308,8 @@ fn worktree_rows(
                 ))
             });
             let is_here = root == cx.here;
-            let own = is_here.then_some(&loaded.checkout);
             let git = cache.checkout_of(cx.deps, &root, cx.now);
-            worktree_row(root, is_here, git.as_ref().or(own), instances, sessions)
+            worktree_row(root, is_here, git.as_ref(), instances, sessions)
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -324,7 +323,8 @@ fn worktree_rows(
     rows
 }
 
-/// A checkout row. Without git's answer the branch is the one the instances recorded.
+/// A checkout row. The branch the instances recorded is only for a checkout that git did
+/// not answer for: a detached HEAD is an answer, and it has no branch.
 fn worktree_row(
     root: PathBuf,
     is_here: bool,
@@ -334,7 +334,7 @@ fn worktree_row(
 ) -> WorktreeRow {
     let recorded = instances.iter().find_map(|i| i.instance.branch.clone());
     WorktreeRow {
-        branch: checkout.and_then(|c| c.branch.clone()).or(recorded),
+        branch: checkout.map_or(recorded, |c| c.branch.clone()),
         is_primary: checkout.map_or_else(
             || instances.iter().any(|i| i.instance.is_primary),
             |c| c.is_primary,

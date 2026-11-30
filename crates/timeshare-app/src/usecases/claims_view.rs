@@ -63,8 +63,10 @@ pub enum TimeLeft {
     Park(Duration),
 }
 
-/// The time left of `s`, which has `liveness` at `now`. A session that is not live, and an
-/// active agent that has no hold, have none.
+/// The time left of `s`, which has `liveness` at `now`: the expiry of a human, the end of
+/// an agent's hold, or the time before an idle agent with an anchor parks. A session that
+/// is not live, an active agent that has no hold, and an idle agent with no anchor and no
+/// hold have none.
 pub fn time_left(
     policy: &LivenessPolicy,
     s: &Session,
@@ -83,11 +85,12 @@ pub fn time_left(
     if let Some(until) = s.hold_until.filter(|until| *until > now) {
         return Some(TimeLeft::Hold(until.since(now)));
     }
+    // An agent with no anchor never parks: it expires by its TTL instead.
     match s.activity {
-        Activity::Idle { since } => Some(TimeLeft::Park(
+        Activity::Idle { since } if s.anchor.is_some() => Some(TimeLeft::Park(
             policy.idle_park.saturating_sub(now.since(since)),
         )),
-        Activity::Active { .. } => None,
+        Activity::Idle { .. } | Activity::Active { .. } => None,
     }
 }
 

@@ -47,8 +47,7 @@ fn placed_at(
         return Some(cx.here.to_path_buf());
     }
     let works_here = session.working_dir().and_then(|dir| {
-        let root = cache.root_of(cx.deps, dir, cx.now)?;
-        let project = cache.project_of_root(cx.deps, &root, cx.now)?;
+        let (project, root) = cache.place_of(cx.deps, dir, cx.now)?;
         (project == *cx.project).then_some(root)
     });
     works_here.or_else(|| held.first().map(|i| i.key.checkout.clone()))
