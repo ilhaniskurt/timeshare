@@ -37,17 +37,22 @@ ready = { http = "/" }
 
 type Client = RunningService<RoleClient, ()>;
 
-/// A state dir and a git repo with a `command`-runtime `timeshare.toml`.
+/// A state dir and a git repo with a `command`-runtime `timeshare.toml`, and a port range
+/// of its own: two state dirs do not see each other's ports, so two worlds that start a
+/// service at once would both take the lowest free port of the default range.
 struct World {
     state: TempDir,
     repo: TempDir,
     home: TempDir,
+    ports: support::PortRange,
 }
 
 impl World {
     #[track_caller]
     fn new() -> TestResult<Self> {
+        let test = std::thread::current().name().unwrap_or("main").to_owned();
         Ok(Self {
+            ports: support::port_range(&test)?,
             state: TempDir::new()?,
             repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), CONFIG)?))?,
             home: TempDir::new()?,
@@ -69,6 +74,10 @@ impl World {
             &support::host_path(),
         );
         cmd.arg("mcp")
+            .env(
+                "TIMESHARE_PORT_RANGE",
+                format!("{}-{}", self.ports.first, self.ports.last),
+            )
             .env("CLAUDECODE", "1")
             .env("CLAUDE_CODE_SESSION_ID", "mcp-test");
         cmd
@@ -473,6 +482,10 @@ async fn up_with_cwd_uses_that_worktree() -> TestResult {
     let instances = world.store().instances()?;
     assert_eq!(instances.len(), 1, "{instances:?}");
     assert_eq!(instances[0].key.checkout, worktree);
+    assert!(
+        (world.ports.first..=world.ports.last).contains(&instances[0].port),
+        "the port is outside the range of the test: {instances:?}"
+    );
     let primary = InstanceKey {
         checkout: world.root()?,
         ..instances[0].key.clone()

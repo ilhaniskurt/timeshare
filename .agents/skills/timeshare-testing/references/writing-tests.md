@@ -27,6 +27,7 @@ use-case tests written together with the code, with no RED run.
   test without these helpers (or `-c commit.gpgsign=false`).
 - `port_range(test_name)`: a port range that no other test holds, also across concurrent cargo
   runs in other worktrees (lock files in `$TMPDIR/timeshare-test-ports`). Never hard-code a port.
+  A test that starts a real service through the binary must pass its range as `TIMESHARE_PORT_RANGE` (`Project` does; `World` in `tests/mcp.rs` does). Two state dirs do not see each other's ports, so without a range both take the lowest free port of 20000-29999 and one service dies with `Address already in use` (`readiness_failed`).
 - `write_script(path, text)`: writes and closes the file under another name, then renames it.
   A direct write can fail with "Text file busy" when another thread forks.
 - `Project` (`git_with`, `git_from`, `worktree`, `write_config`, `run`, `ok`, `json_in`, `ls`,
