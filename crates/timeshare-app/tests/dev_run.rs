@@ -733,6 +733,37 @@ fn follow_reads_the_record_again_after_a_dead_probe() -> TestResult {
 }
 
 #[test]
+fn follow_goes_on_when_the_starter_wrote_its_identity_after_the_grace() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    // The first read has no identity and is older than the 10 s grace; the starter writes
+    // its identity right after that read. Its process is already gone by the next read.
+    world.clock().advance(Duration::from_secs(11));
+    let deps = world.deps();
+    let (project, id) = (run.project.clone(), run.id.clone());
+    let wrote = CallbackLog::default();
+    let log = wrote.clone();
+    world.dev_runs().on_next_get(Box::new(move || {
+        log.record(|| {
+            let mut record = deps.dev_runs.get(&project, &id)?.ok_or("no record")?;
+            record.starter = Some(identity(2000));
+            deps.dev_runs.put(&record)?;
+            Ok(())
+        });
+    }));
+
+    let err = expect_err(follow_dev_run(&world.deps(), &run, &mut |_| {}))?;
+
+    wrote.check()?;
+    let AppError::Internal(message) = err else {
+        return Err(format!("{err:?}").into());
+    };
+    assert!(message.contains("died"), "{message}");
+    assert!(!message.contains("not started"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn follow_of_a_vanished_record_is_an_internal_error() -> TestResult {
     let world = human_world(&[svc("web")]);
     let run = begin(&world, None)?;

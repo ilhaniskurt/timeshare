@@ -143,7 +143,11 @@ fn delete_finished_runs(deps: &Deps, project: &ProjectId, checkout: &Path) -> Re
 /// Ends the record of a run whose spawn failed, and returns `e`: it stays the error to
 /// report even when the end cannot be written.
 fn spawn_failed(deps: &Deps, record: DevRunRecord, e: AppError) -> AppError {
-    let _ended = end_after_spawn_failure(deps, record, &e);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the spawn error is the one to report; a store error while the end is written has no other place to go"
+    )]
+    let _ = end_after_spawn_failure(deps, record, &e);
     e
 }
 
@@ -316,7 +320,11 @@ pub fn follow_dev_run(
             if last.end.is_some() {
                 return Ok(last);
             }
-            return Err(dead_starter(&last, death));
+            // A starter that wrote its identity since the first read is not late any more.
+            let started_since = matches!(death, Death::NotStarted) && last.starter.is_some();
+            if !started_since {
+                return Err(dead_starter(&last, death));
+            }
         }
         deps.clock.sleep(FOLLOW_POLL);
     }
