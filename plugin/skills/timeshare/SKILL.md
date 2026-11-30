@@ -138,7 +138,7 @@ primary checkout, not your change.
 | Exit | code | Meaning | What to do |
 | --- | --- | --- | --- |
 | 0 | `ok` | Success (a "listening" warning is still 0) | Use the printed URL |
-| 1 | `internal` | Internal error | Report it; `timeshare doctor` |
+| 1 | `internal`, or `cancelled` | Internal error; `cancelled` when a `dev up` run was cancelled | Report an internal error; `timeshare doctor`. A cancel is the user's choice: do not start the run again |
 | 2 | `usage` | Bad arguments, hold > 60m, note > 120 chars | Fix the command |
 | 3 | `config_error` | timeshare.toml is invalid or missing | Tell the user; do not edit around it. If it is missing, offer `/timeshare:init` |
 | 10 | `mismatch` | Running instances differ; nothing started | Rule 5 |

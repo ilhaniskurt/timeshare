@@ -11,6 +11,7 @@ use crate::usecases::claims_view::holder_lines;
 use crate::usecases::launch::{allocate_port, launch_plan};
 use crate::usecases::requests::Requests;
 use crate::usecases::up::{ServiceReport, UpAction, UpReport};
+use crate::usecases::up_observer::{CommittedStep, UpOptions};
 use crate::usecases::up_plan::{
     PlannedAction, PlannedService, PlannedTake, UpCtx, UpPlan, plan_layer, primary_slot,
 };
@@ -41,9 +42,18 @@ pub(super) struct Exec<'a> {
     pub(super) key: SessionKey,
     pub(super) label: String,
     pub(super) note: Option<Note>,
+    pub(super) options: &'a UpOptions<'a>,
 }
 
 impl Exec<'_> {
+    /// Fails with `Cancelled` when the observer wants `up` to stop.
+    fn check_cancelled(&self) -> Result<(), AppError> {
+        if self.options.observer.cancelled()? {
+            return Err(AppError::Cancelled);
+        }
+        Ok(())
+    }
+
     /// The caller as the actor of an event.
     pub(super) fn actor(&self) -> (SessionKey, String) {
         (self.key.clone(), self.label.clone())
@@ -56,7 +66,8 @@ pub(super) struct Committed {
     pub(super) instance: InstanceId,
     pub(super) action: UpAction,
     pub(super) stale: Option<Vec<String>>,
-    /// Started or restarted: wait this long for readiness. None for a join.
+    /// Started or restarted: wait this long for readiness. None for a join, unless it
+    /// waits for an instance that is still starting.
     pub(super) wait: Option<Duration>,
 }
 
@@ -76,6 +87,7 @@ pub(super) fn execute_plan(
         key: caller.key(),
         label: caller.label.clone(),
         note: plan.note.clone(),
+        options: cx.options,
     };
     let order: Vec<Vec<ServiceName>> = plan
         .layers
@@ -92,11 +104,17 @@ pub(super) fn execute_plan(
     let mut first = Some((first_layer, first_takes, plan.global_evictions));
     let mut guard = Some(guard);
     let mut services = Vec::new();
+    if guard.is_some() {
+        announce_plan(cx, &order)?;
+    }
     for layer in order {
         let lock = match guard.take() {
             Some(g) => g,
             None => deps.lock.project(&ex.project)?,
         };
+        // After the lock and before the commit: a cancel that sets its mark and then
+        // takes this lock cannot be followed by a claim.
+        ex.check_cancelled()?;
         let (planned, takes, global) = if let Some(first) = first.take() {
             first
         } else {
@@ -107,12 +125,59 @@ pub(super) fn execute_plan(
         let committed = commit_layer(&ex, &planned, &takes, &global)?;
         record_takes(ex.deps, &ex.project, gained_takes(&takes));
         drop(lock);
+        announce_committed(&ex, &committed)?;
         let outcomes = wait_ready(&ex, &committed)?;
         for c in committed {
             services.push(report(&ex, c, &outcomes)?);
         }
     }
     Ok(UpReport { services })
+}
+
+/// Tells the observer every service in start order with the services of the plan it waits for.
+fn announce_plan(cx: &UpCtx<'_>, order: &[Vec<ServiceName>]) -> Result<(), AppError> {
+    let services = &cx.loaded.config.services;
+    let all: Vec<&ServiceName> = order.iter().flatten().collect();
+    let planned: Vec<(ServiceName, Vec<ServiceName>)> = all
+        .iter()
+        .map(|name| {
+            let waits_for = services[*name]
+                .depends_on
+                .iter()
+                .filter(|dep| all.contains(dep))
+                .cloned()
+                .collect();
+            ((*name).clone(), waits_for)
+        })
+        .collect();
+    cx.options.observer.planned(&planned)
+}
+
+/// Tells the observer about each committed service. A service with nothing to wait for
+/// that is already ready is ready at once.
+fn announce_committed(ex: &Exec<'_>, committed: &[Committed]) -> Result<(), AppError> {
+    let observer = ex.options.observer;
+    for c in committed {
+        let inst = load(ex, &c.instance)?;
+        let joined = matches!(
+            c.action,
+            UpAction::Joined | UpAction::JoinedDespiteMismatch { .. }
+        );
+        observer.committed(&CommittedStep {
+            service: c.service.clone(),
+            instance: c.instance.clone(),
+            url: inst.url.clone(),
+            branch: inst.branch.clone(),
+            action: c.action.clone(),
+            started_by: inst.starter_label.clone().filter(|_| joined),
+        })?;
+        if c.wait.is_none() && inst.state == InstanceState::Ready {
+            // A ready instance has answered or listened; the outcome is only unset in old state.
+            let outcome = inst.readiness.unwrap_or(ReadinessOutcome::Answered);
+            observer.ready(&c.service, outcome)?;
+        }
+    }
+    Ok(())
 }
 
 /// Records how each planned service resolved.
@@ -256,13 +321,14 @@ fn commit_services(
                 ..
             } => {
                 join(ex, instance, despite.clone())?;
+                let wait = join_wait(ex, instance, svc)?;
                 let action = match despite {
                     Some(groups) => UpAction::JoinedDespiteMismatch {
                         groups: groups.clone(),
                     },
                     None => UpAction::Joined,
                 };
-                (instance.clone(), action, stale.clone(), None)
+                (instance.clone(), action, stale.clone(), wait)
             }
             PlannedAction::RestartCrashed { instance } => {
                 restart_crashed(ex, instance, requests)?;
@@ -404,6 +470,28 @@ fn join(ex: &Exec<'_>, id: &InstanceId, despite: Option<Vec<String>>) -> Result<
     Ok(())
 }
 
+/// How long a join waits for the joined instance: only with `wait_on_join`, and only
+/// while it is starting or restarting.
+fn join_wait(
+    ex: &Exec<'_>,
+    id: &InstanceId,
+    svc: &ServiceConfig,
+) -> Result<Option<Duration>, AppError> {
+    if !ex.options.wait_on_join {
+        return Ok(None);
+    }
+    let starting = matches!(
+        load(ex, id)?.state,
+        InstanceState::Starting | InstanceState::Restarting
+    );
+    if !starting {
+        return Ok(None);
+    }
+    Ok(Some(
+        launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout,
+    ))
+}
+
 fn restart_crashed(
     ex: &Exec<'_>,
     id: &InstanceId,
@@ -494,8 +582,8 @@ fn start(
     Ok(plan.ready.timeout)
 }
 
-/// Polls until every started or restarted instance has a readiness outcome or its
-/// deadline (timeout + 5 s) passes. Fails on the first `TimedOut` or Exited, in layer order.
+/// Polls until every instance with a wait has a readiness outcome or its
+/// deadline (timeout + 5 s) passes. Fails with `Cancelled` on a turn where the observer cancels. Fails on the first `TimedOut` or Exited, in layer order.
 /// An instance that is deleted during the wait counts as Exited with no log tail.
 pub(super) fn wait_ready(
     ex: &Exec<'_>,
@@ -506,6 +594,7 @@ pub(super) fn wait_ready(
     let mut outcomes = BTreeMap::new();
     let mut gone = BTreeSet::new();
     loop {
+        ex.check_cancelled()?;
         let now = deps.clock.now();
         for c in committed {
             let Some(wait) = c.wait else { continue };
@@ -514,7 +603,12 @@ pub(super) fn wait_ready(
             }
             let Some(inst) = deps.store.instance(&c.instance)? else {
                 gone.insert(c.instance.clone());
-                outcomes.insert(c.instance.clone(), ReadinessOutcome::Exited { code: None });
+                settle(
+                    ex,
+                    &mut outcomes,
+                    c,
+                    ReadinessOutcome::Exited { code: None },
+                )?;
                 continue;
             };
             let settled = inst.readiness.filter(|r| {
@@ -525,9 +619,9 @@ pub(super) fn wait_ready(
                     )
             });
             if let Some(outcome) = settled {
-                outcomes.insert(c.instance.clone(), outcome);
+                settle(ex, &mut outcomes, c, outcome)?;
             } else if now >= begin.plus(wait + GRACE) {
-                outcomes.insert(c.instance.clone(), ReadinessOutcome::TimedOut);
+                settle(ex, &mut outcomes, c, ReadinessOutcome::TimedOut)?;
             }
         }
         if committed
@@ -555,6 +649,17 @@ pub(super) fn wait_ready(
         }
     }
     Ok(outcomes)
+}
+
+/// Stores the outcome of `c` and tells the observer.
+fn settle(
+    ex: &Exec<'_>,
+    outcomes: &mut BTreeMap<InstanceId, ReadinessOutcome>,
+    c: &Committed,
+    outcome: ReadinessOutcome,
+) -> Result<(), AppError> {
+    outcomes.insert(c.instance.clone(), outcome);
+    ex.options.observer.ready(&c.service, outcome)
 }
 
 pub(super) fn report(

@@ -16,6 +16,7 @@ use crate::usecases::up_exec::{
     Committed, Exec, free_slots, gained_takes, load, record_takes, report, restart_request,
     wait_ready,
 };
+use crate::usecases::up_observer::{Silent, UpOptions};
 use crate::usecases::up_plan::{PlannedTake, record_refusal};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -100,6 +101,10 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
         key,
         label: caller.label.clone(),
         note: claim.and_then(|c| c.note.clone()),
+        options: &UpOptions {
+            observer: &Silent,
+            wait_on_join: false,
+        },
     };
     let committed = commit(&ex, inst.id.clone(), svc, caps)?;
     record_takes(deps, &ex.project, granted_takes);

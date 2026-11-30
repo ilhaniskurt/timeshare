@@ -49,6 +49,8 @@ pub enum AppError {
     /// The instance slot is still stopping; the caller may retry soon.
     Busy(String),
     Internal(String),
+    /// The caller cancelled an `up` that was running.
+    Cancelled,
     /// A state file has another schema version than this binary uses.
     StateSchema {
         found: u32,
@@ -71,7 +73,7 @@ impl AppError {
     /// The process exit code (README table).
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Internal(_) => 1,
+            Self::Internal(_) | Self::Cancelled => 1,
             Self::Usage(_) => 2,
             Self::Config(_) => 3,
             Self::Unresolved { .. } => 10,
@@ -95,6 +97,7 @@ impl AppError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Internal(_) => "internal",
+            Self::Cancelled => "cancelled",
             Self::Usage(_) => "usage",
             Self::Config(_) => "config_error",
             Self::Unresolved { .. } => "mismatch",
@@ -165,6 +168,7 @@ fn push_unique(list: &mut Vec<String>, item: String) {
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("cancelled"),
             Self::Usage(m)
             | Self::Forbidden(m)
             | Self::NoIdentity(m)
@@ -317,6 +321,7 @@ mod tests {
     fn app_error_exit_codes_match_table() {
         let cases = [
             (AppError::Internal("x".into()), 1, "internal"),
+            (AppError::Cancelled, 1, "cancelled"),
             (AppError::Usage("x".into()), 2, "usage"),
             (
                 AppError::Config(ConfigError::message("x".into())),

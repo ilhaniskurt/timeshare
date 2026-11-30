@@ -26,6 +26,7 @@ pub mod sweep;
 pub mod take;
 pub mod up;
 mod up_exec;
+pub mod up_observer;
 mod up_plan;
 pub mod update;
 

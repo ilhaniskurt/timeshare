@@ -14,6 +14,7 @@ use crate::usecases::launch::runtime_of;
 use crate::usecases::scene::Scene;
 use crate::usecases::take::Take;
 use crate::usecases::up::UpRequest;
+use crate::usecases::up_observer::UpOptions;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use timeshare_domain::capability::{
@@ -144,6 +145,7 @@ pub(super) struct UpCtx<'a> {
     pub(super) req: &'a UpRequest,
     pub(super) loaded: &'a LoadedConfig,
     pub(super) caller: &'a CallerIdentity,
+    pub(super) options: &'a UpOptions<'a>,
 }
 
 #[derive(Debug)]
@@ -721,6 +723,7 @@ mod tests {
     use crate::ports::session::CallerHint;
     use crate::ports::store::StateStore;
     use crate::testing::{FAKE_BOOT, TestResult, World, expect_err};
+    use crate::usecases::up_observer::Silent;
 
     use timeshare_domain::capability::CapabilityDecl;
 
@@ -846,11 +849,16 @@ mod tests {
             .ok_or("no config for the checkout")?;
         world.store().require_project_lock(world.lock());
         let guard = deps.lock.project(&project())?;
+        let options = UpOptions {
+            observer: &Silent,
+            wait_on_join: false,
+        };
         let cx = UpCtx {
             deps: &deps,
             req: &req,
             loaded: &loaded,
             caller: &caller,
+            options: &options,
         };
         Ok(plan_up(&cx, deps.clock.now(), &guard))
     }

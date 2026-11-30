@@ -203,7 +203,7 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 | Exit | `code` | Meaning |
 | --- | --- | --- |
 | 0 | `ok` | Success (a service that listens but does not answer is a warning, not an error) |
-| 1 | `internal` | Internal error |
+| 1 | `internal`, or `cancelled` | Internal error; `cancelled` when a `dev up` run was cancelled |
 | 2 | `usage` | Usage error (bad arguments, a hold over 60 minutes, a note over 120 characters, `init` over an existing file) |
 | 3 | `config_error` | Config error |
 | 10 | `mismatch` | Fingerprint mismatch; nothing started |
