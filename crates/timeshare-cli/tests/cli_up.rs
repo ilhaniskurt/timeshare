@@ -660,9 +660,10 @@ fn dev_run_starter_runs_the_profile_and_the_human_holds_the_claim() -> TestResul
 }
 
 #[test]
-fn dev_run_starter_in_an_agent_session_fails_the_run_with_its_error() -> TestResult {
+fn dev_run_starter_in_an_agent_session_is_refused_and_leaves_the_record_alone() -> TestResult {
     let world = World::new()?;
     let run = world.put_dev_run("run-1", world.repo.path())?;
+    let before = world.dev_run(&run)?;
     let dir = TempDir::new_in(world.home.path())?;
     let launched = world
         .cmd(
@@ -676,15 +677,22 @@ fn dev_run_starter_in_an_agent_session_fails_the_run_with_its_error() -> TestRes
     let out = finish(&dir).ok_or("__dev-up did not finish")?;
 
     assert_eq!(out.status.code(), Some(16), "{}", support::show(&out));
-    let record = world.dev_run(&run)?;
-    let Some((_, DevRunEnd::Failed(failure))) = record.end else {
-        return Err(format!("{record:?}").into());
-    };
-    assert_eq!(
-        (failure.code.as_str(), failure.exit_code),
-        ("agent_session", 16)
-    );
-    assert!(failure.text.starts_with("timeshare: "), "{failure:?}");
+    assert_eq!(world.dev_run(&run)?, before);
+    assert_eq!(world.instances()?.len(), 0, "no instance was started");
+    Ok(())
+}
+
+#[test]
+fn dev_run_starter_refuses_a_run_that_has_ended_and_leaves_the_record_alone() -> TestResult {
+    let world = World::new()?;
+    let mut run = world.put_dev_run("run-1", world.repo.path())?;
+    run.end = Some((Timestamp(2), DevRunEnd::Cancelled));
+    JsonDevRunStore::new(world.state.path().to_path_buf()).put(&run)?;
+
+    let out = world.run_human(&["__dev-up", &run.project.0, &run.id.0])?;
+
+    assert_eq!(out.status.code(), Some(2), "{}", support::show(&out));
+    assert_eq!(world.dev_run(&run)?, run);
     assert_eq!(world.instances()?.len(), 0, "no instance was started");
     Ok(())
 }

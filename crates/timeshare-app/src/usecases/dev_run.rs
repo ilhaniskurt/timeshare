@@ -5,7 +5,7 @@ use crate::config::Profile;
 use crate::deps::Deps;
 use crate::error::AppError;
 use crate::ports::config::LoadedConfig;
-use crate::ports::session::CallerHint;
+use crate::ports::session::{CallerHint, CallerIdentity};
 use crate::usecases::caller::{load_project, touch_session};
 use crate::usecases::dev::{
     DEFAULT_PROFILE, find_profile, human_caller, implicit_default, profile_services,
@@ -224,6 +224,12 @@ fn death_of(
 /// The starter's side of a dev run: runs the `up` that the record asks for, and writes
 /// every step and the end into the record.
 ///
+/// Nothing is written before the run is admitted: the caller is a human (an agent session,
+/// an identity error or another kind is refused, `AgentSession` or the identity error), the
+/// run has no end (`Usage`), and its recorded starter, if any, is proven gone (`Busy`
+/// otherwise). Anyone can run `__dev-up` by hand, so a refused call must not touch the
+/// record of a run that is live.
+///
 /// The starter's identity goes into the record first. Any error of the `up` ends the run:
 /// `Cancelled` as cancelled, another as failed with what `failure` makes of it. The error is
 /// returned too. A store error while the end is written is returned instead. A panic ends
@@ -238,8 +244,9 @@ pub fn execute_dev_run(
         .dev_runs
         .get(project, id)?
         .ok_or_else(|| AppError::NotFound(format!("dev run '{}'", id.0)))?;
+    let (hint, caller) = admit(deps, &record)?;
     let run = RunObserver::new(deps, record);
-    let result = drive(deps, &run);
+    let result = drive(deps, &run, hint, &caller);
     let end = match &result {
         Ok(()) => DevRunEnd::Succeeded,
         Err(AppError::Cancelled) => DevRunEnd::Cancelled,
@@ -249,8 +256,47 @@ pub fn execute_dev_run(
     result
 }
 
+/// The caller of the run, resolved under the label of the record, when the run may be
+/// executed now. It reads and never writes.
+fn admit(deps: &Deps, record: &DevRunRecord) -> Result<(CallerHint, CallerIdentity), AppError> {
+    if deps.sessions.agent_session_detected() {
+        return Err(AppError::AgentSession);
+    }
+    let hint = CallerHint {
+        label: Some(record.label.clone()),
+        ..CallerHint::default()
+    };
+    let caller = deps.sessions.resolve(&hint)?;
+    if caller.kind != HolderKind::Human {
+        return Err(AppError::AgentSession);
+    }
+    let id = &record.id.0;
+    if record.end.is_some() {
+        return Err(AppError::Usage(format!("dev run {id} has ended already")));
+    }
+    let own = deps.identity.own();
+    let taken = record.starter.as_ref().is_some_and(|starter| {
+        own.as_ref() != Some(starter)
+            && !matches!(
+                deps.identity.probe(starter),
+                ProbeResult::Gone | ProbeResult::Different
+            )
+    });
+    if taken {
+        return Err(AppError::Busy(format!(
+            "dev run {id} has a starter that may still run"
+        )));
+    }
+    Ok((hint, caller))
+}
+
 /// Records the identity, runs `up` for the record, and renews the human session.
-fn drive(deps: &Deps, run: &RunObserver<'_>) -> Result<(), AppError> {
+fn drive(
+    deps: &Deps,
+    run: &RunObserver<'_>,
+    hint: CallerHint,
+    caller: &CallerIdentity,
+) -> Result<(), AppError> {
     let own = deps
         .identity
         .own()
@@ -258,14 +304,6 @@ fn drive(deps: &Deps, run: &RunObserver<'_>) -> Result<(), AppError> {
     let record = run.set_starter(own)?;
     if run.cancelled()? {
         return Err(AppError::Cancelled);
-    }
-    let hint = CallerHint {
-        label: Some(record.label),
-        ..CallerHint::default()
-    };
-    let caller = deps.sessions.resolve(&hint)?;
-    if caller.kind != HolderKind::Human {
-        return Err(AppError::AgentSession);
     }
     let (loaded, _) = load_project(deps, &record.cwd)?;
     let chosen = find_profile(&loaded, &record.profile)?;
@@ -283,7 +321,7 @@ fn drive(deps: &Deps, run: &RunObserver<'_>) -> Result<(), AppError> {
         wait_on_join: true,
     };
     up_with(deps, &req, &options)?;
-    touch_session(deps, &caller, deps.clock.now())?;
+    touch_session(deps, caller, deps.clock.now())?;
     Ok(())
 }
 

@@ -90,7 +90,10 @@ pub(crate) enum UserCommand {
     Dev(DevArgs),
     /// Run the supervisor of one instance (started by `up`).
     #[command(name = "__supervise", hide = true)]
-    Supervise { id: String },
+    Supervise {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
     /// List the instances of this project.
     Ls {
         /// Only instances this session holds.
@@ -185,7 +188,12 @@ pub(crate) enum UserCommand {
     /// Run the starter of one dev run (started by `dev up`). Last, so that the visible
     /// commands keep their `--help` order (see `EdgeCommand::Mcp`).
     #[command(name = "__dev-up", hide = true)]
-    DevRun { project: String, id: String },
+    DevRun {
+        #[arg(allow_hyphen_values = true)]
+        project: String,
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
 }
 
 /// The harnesses `setup` knows.
@@ -415,6 +423,24 @@ mod tests {
         assert!(names.windows(3).any(|w| w == ["doctor", "mcp", "events"]));
         assert!(!help.contains("__hook") && !help.contains("__supervise"));
         assert!(!help.contains("__dev-up"));
+    }
+
+    #[test]
+    fn the_ids_of_the_hidden_commands_may_start_with_a_hyphen() -> TestResult {
+        let cli = Cli::parse_from(["timeshare", "__dev-up", "-demo-0123abcd", "-run-1"]);
+        let Command::User(UserCommand::DevRun { project, id }) = cli.command else {
+            return Err("not the dev run starter".into());
+        };
+        assert_eq!(
+            (project.as_str(), id.as_str()),
+            ("-demo-0123abcd", "-run-1")
+        );
+        let cli = Cli::parse_from(["timeshare", "__supervise", "-demo.web.0123abcd.0"]);
+        let Command::User(UserCommand::Supervise { id }) = cli.command else {
+            return Err("not the supervisor".into());
+        };
+        assert_eq!(id, "-demo.web.0123abcd.0");
+        Ok(())
     }
 
     #[test]

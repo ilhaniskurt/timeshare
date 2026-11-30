@@ -18,9 +18,10 @@ const IDENTITY_GRACE: Duration = Duration::from_secs(10);
 pub struct DevRunId(pub String);
 
 impl DevRunId {
-    /// The id in `s`, for a text that comes from the user.
+    /// The id in `s`, for a text that comes from the user: a file name that does not start
+    /// with `.` (the store hides those).
     pub fn parse(s: &str) -> Result<Self, IdError> {
-        if is_file_name(s) {
+        if is_file_name(s) && !s.starts_with('.') {
             Ok(Self(s.to_owned()))
         } else {
             Err(IdError(s.to_owned()))
@@ -270,7 +271,9 @@ mod tests {
     #[test]
     fn parse_accepts_only_file_names() {
         assert_eq!(DevRunId::parse("run-1"), Ok(DevRunId("run-1".into())));
-        for bad in ["", ".", "..", "a/b", "../x", "a\0b"] {
+        assert_eq!(DevRunId::parse("a.b"), Ok(DevRunId("a.b".into())));
+        // A hidden id: the store refuses it, and a scan would skip its record.
+        for bad in ["", ".", "..", "a/b", "../x", "a\0b", ".hidden", ".a.json"] {
             assert_eq!(DevRunId::parse(bad), Err(IdError(bad.into())), "{bad:?}");
         }
     }

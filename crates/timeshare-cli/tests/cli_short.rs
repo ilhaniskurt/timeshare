@@ -383,6 +383,7 @@ fn a_dev_run_or_project_id_that_is_not_a_file_name_is_a_usage_error() -> TestRes
     for (project, id, noun) in [
         ("demo-0123abcd", "../evil", "dev run id"),
         ("demo-0123abcd", "a..b", "dev run id"),
+        ("demo-0123abcd", ".hidden", "dev run id"),
         ("a/b", "run-1", "project id"),
         ("", "run-1", "project id"),
     ] {

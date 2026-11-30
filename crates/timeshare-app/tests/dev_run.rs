@@ -17,7 +17,7 @@ use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
 use timeshare_app::ports::process::SpawnError;
-use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind};
+use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind, IdentityError};
 use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{
     self, CallbackLog, FakeClock, FakeSessions, TestResult, World, expect_err,
@@ -149,22 +149,153 @@ fn begin_refused_for_an_agent_caller() -> TestResult {
     Ok(())
 }
 
+/// Runs `execute` against a record that `edit` changed, as the caller `after_begin`
+/// sets, and returns the error. The stored record must be what it was before.
+#[track_caller]
+fn refused_without_a_write(
+    world: &World,
+    run: &DevRun,
+    edit: impl FnOnce(&mut DevRunRecord),
+) -> TestResult<AppError> {
+    writes_into(world, run, edit)?;
+    let before = stored_run(world, run)?;
+
+    let err = expect_err(execute(world, run))?;
+
+    assert_eq!(stored_run(world, run)?, before, "the record was written");
+    assert_eq!(world.store().instances()?, Vec::new());
+    Ok(err)
+}
+
 #[test]
-fn execute_refuses_an_agent_caller() -> TestResult {
+fn execute_refuses_an_agent_caller_without_a_write() -> TestResult {
     let world = human_world(&[svc("web")]);
     let run = begin(&world, None)?;
     world
         .sessions()
         .set_caller(Ok(FakeSessions::default_caller()));
 
-    assert_eq!(expect_err(execute(&world, &run))?, AppError::AgentSession);
+    let err = refused_without_a_write(&world, &run, |_| {})?;
 
-    let end = stored_run(&world, &run)?
-        .end
-        .ok_or("the run did not end")?
-        .1;
-    assert!(matches!(end, DevRunEnd::Failed(f) if f.code == "agent_session"));
-    assert_eq!(world.store().instances()?, Vec::new());
+    assert_eq!(err, AppError::AgentSession);
+    Ok(())
+}
+
+#[test]
+fn execute_refuses_a_detected_agent_session_without_a_write() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    world.sessions().set_agent_session_detected(true);
+
+    let err = refused_without_a_write(&world, &run, |_| {})?;
+
+    assert_eq!(err, AppError::AgentSession);
+    Ok(())
+}
+
+#[test]
+fn an_agent_cannot_overwrite_the_record_of_a_live_run() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    world
+        .sessions()
+        .set_caller(Ok(FakeSessions::default_caller()));
+
+    let err = refused_without_a_write(&world, &run, |r| {
+        r.starter = Some(identity(1000));
+        r.history = vec![planned("web"), committed("web")];
+    })?;
+
+    assert_eq!(err, AppError::AgentSession);
+    Ok(())
+}
+
+#[test]
+fn execute_returns_an_identity_error_without_a_write() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    world
+        .sessions()
+        .set_caller(Err(IdentityError::NotFound("no session".into())));
+
+    let err = refused_without_a_write(&world, &run, |_| {})?;
+
+    assert!(matches!(err, AppError::NoIdentity(_)), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn execute_refuses_a_run_that_has_ended() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+
+    let err = refused_without_a_write(&world, &run, |r| {
+        r.end = Some((Timestamp(9), DevRunEnd::Succeeded));
+    })?;
+
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn execute_refuses_a_run_whose_starter_is_alive() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    world.processes().add_live(identity(1000));
+
+    let err = refused_without_a_write(&world, &run, |r| {
+        r.starter = Some(identity(1000));
+    })?;
+
+    assert!(matches!(err, AppError::Busy(_)), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn execute_refuses_a_run_whose_starter_cannot_be_read() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    world.processes().add_live(identity(1000));
+    world.processes().set_unreadable(1000);
+
+    let err = refused_without_a_write(&world, &run, |r| {
+        r.starter = Some(identity(1000));
+    })?;
+
+    assert!(matches!(err, AppError::Busy(_)), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn execute_takes_over_a_run_whose_starter_is_gone() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    writes_into(&world, &run, |r| r.starter = Some(identity(2000)))?;
+    // The up fails at once: the checkout has no config.
+    world
+        .config()
+        .set_error(MAIN, ConfigError::message("config gone".into()));
+
+    let err = expect_err(execute(&world, &run))?;
+
+    assert!(matches!(err, AppError::Config(_)), "{err:?}");
+    let record = stored_run(&world, &run)?;
+    assert_eq!(record.starter, Some(identity(STARTER_PID)));
+    assert!(matches!(record.end, Some((_, DevRunEnd::Failed(_)))));
+    Ok(())
+}
+
+#[test]
+fn execute_refuses_an_ended_run_whose_starter_is_gone() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+
+    let err = refused_without_a_write(&world, &run, |r| {
+        r.starter = Some(identity(2000));
+        r.end = Some((Timestamp(9), DevRunEnd::Cancelled));
+    })?;
+
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
     Ok(())
 }
 

@@ -846,6 +846,15 @@ fn env_names(pid: u32) -> TestResult<BTreeSet<String>> {
         .collect())
 }
 
+/// The value of the variable `name` in the environment of `pid`, as bytes.
+#[track_caller]
+fn env_value(pid: u32, name: &str) -> TestResult<Option<Vec<u8>>> {
+    let prefix = format!("{name}=");
+    Ok(fs::read(format!("/proc/{pid}/environ"))?
+        .split(|b| *b == 0)
+        .find_map(|kv| kv.strip_prefix(prefix.as_bytes()).map(<[u8]>::to_vec)))
+}
+
 const SESSION_VARS: [&str; 8] = [
     "CLAUDECODE",
     "CLAUDE_CODE_MESSAGING_TOKEN",
@@ -964,26 +973,62 @@ fn dev_run_is_its_own_session_leader() -> TestResult {
     Ok(())
 }
 
-/// The starter runs `up`, which can take a minute: the SIGINT of a terminal that closed
-/// or a Ctrl+C for the caller's group must not end it.
-#[test]
-fn dev_run_survives_sigint_to_the_parent_group() -> TestResult {
+/// A helper process in its own process group, and the dev run it started. Both are killed
+/// when this goes out of scope, so an early return of the test leaves nothing running.
+struct HelperGroup {
+    child: std::process::Child,
+    dir: PathBuf,
+}
+
+impl Drop for HelperGroup {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "`Drop` cannot report an error; the group or the helper may be gone already, and the wait still reaps the helper"
+    )]
+    fn drop(&mut self) {
+        if let Ok(pid) = nix_pid(self.child.id()) {
+            let _ = killpg(pid, Signal::SIGKILL);
+        }
+        let _ = self.child.wait();
+        // The dev run is in its own session: the group kill does not reach it.
+        if let Some(identity) = dev_run_in(&self.dir) {
+            drop(Detached(identity));
+        }
+    }
+}
+
+/// The identity that the helper wrote to `dir`, if it did.
+fn dev_run_in(dir: &Path) -> Option<ProcessIdentity> {
+    let line = fs::read_to_string(dir.join("identity")).ok()?;
+    let (pid, start) = line.split_once(' ')?;
+    Some(ProcessIdentity {
+        pid: pid.parse().ok()?,
+        start_ticks: start.parse().ok()?,
+        boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .to_owned(),
+    })
+}
+
+/// The starter runs `up`, which can take a minute: the signal that a Ctrl+C or a closing
+/// terminal sends to the group of the caller must not end it.
+fn dev_run_survives_a_signal_to_the_parent_group(name: &str, sig: Signal) -> TestResult {
     const DIR: &str = "TIMESHARE_SPAWN_TEST_DIR";
-    let name = "dev_run_survives_sigint_to_the_parent_group";
     if in_helper(name) {
         let dir = PathBuf::from(std::env::var(DIR)?);
-        // SAFETY: the helper has no other thread yet and the default action is a plain
-        // signal disposition.
-        unsafe { signal(Signal::SIGINT, SigHandler::SigDfl) }?;
+        // SAFETY: the helper has no other thread yet, and the default action is a plain
+        // signal disposition that the stand-in inherits.
+        unsafe { signal(sig, SigHandler::SigDfl) }?;
         let run = Detached::spawn_dev_run(&stand_in(&dir)?)?;
         let line = format!("{} {}", run.0.pid, run.0.start_ticks);
         fs::write(dir.join("identity.tmp"), line)?;
         fs::rename(dir.join("identity.tmp"), dir.join("identity"))?;
         thread::sleep(DEADLINE * 3);
-        return Err("the helper was not stopped by SIGINT".into());
+        return Err("the helper was not stopped by the signal".into());
     }
     let dir = TempDir::new()?;
-    let mut helper = Command::new(std::env::current_exe()?)
+    let child = Command::new(std::env::current_exe()?)
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env(HELPER, name)
         .env(DIR, dir.path())
@@ -992,28 +1037,36 @@ fn dev_run_survives_sigint_to_the_parent_group() -> TestResult {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()?;
-    let line = wait_for("the identity of the dev run", || {
-        Ok(fs::read_to_string(dir.path().join("identity")).ok())
-    })?;
-    let (pid, start) = line.split_once(' ').ok_or("no start ticks")?;
-    let (pid, start): (u32, u64) = (pid.parse()?, start.parse()?);
-    let run = Detached(ProcessIdentity {
-        pid,
-        start_ticks: start,
-        boot_id: LinuxIdentityProbe::new()
-            .current(pid)
-            .ok_or("the dev run is gone")?
-            .boot_id,
-    });
+    let mut helper = HelperGroup {
+        child,
+        dir: dir.path().to_path_buf(),
+    };
+    let run = wait_for("the identity of the dev run", || Ok(dev_run_in(dir.path())))?;
+    let (pid, start) = (run.pid, run.start_ticks);
     wait_exec(pid, "sleep")?;
 
-    killpg(nix_pid(helper.id())?, Signal::SIGINT)?;
-    let status = helper.wait()?;
+    killpg(nix_pid(helper.child.id())?, sig)?;
+    let status = helper.child.wait()?;
 
-    assert_eq!(status.signal(), Some(Signal::SIGINT as i32), "{status:?}");
+    assert_eq!(status.signal(), Some(sig as i32), "{status:?}");
     assert!(alive(pid, start), "the dev run died with the group");
-    drop(run);
     Ok(())
+}
+
+#[test]
+fn dev_run_survives_sigint_to_the_parent_group() -> TestResult {
+    dev_run_survives_a_signal_to_the_parent_group(
+        "dev_run_survives_sigint_to_the_parent_group",
+        Signal::SIGINT,
+    )
+}
+
+#[test]
+fn dev_run_survives_sighup_to_the_parent_group() -> TestResult {
+    dev_run_survives_a_signal_to_the_parent_group(
+        "dev_run_survives_sighup_to_the_parent_group",
+        Signal::SIGHUP,
+    )
 }
 
 #[test]
@@ -1037,9 +1090,10 @@ fn dev_run_gets_no_session_env() -> TestResult {
         assert!(!names.contains(k), "the dev run has {k}");
     }
     assert!(names.contains("PATH"), "it keeps the rest");
-    assert!(
-        names.contains("TIMESHARE_STATE_DIR"),
-        "it keeps the passed state dir"
+    assert_eq!(
+        env_value(run.0.pid, "TIMESHARE_STATE_DIR")?.as_deref(),
+        Some(dir.path().as_os_str().as_encoded_bytes()),
+        "it gets the passed state dir"
     );
     println!("{HELPER_OK}");
     Ok(())
