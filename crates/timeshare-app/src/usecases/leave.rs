@@ -18,6 +18,9 @@ pub enum Target {
     Services(Vec<ServiceName>),
     /// Every claim of the caller, in every project.
     All,
+    /// Every claim of the caller in the project of `cwd`, also on a service that the config
+    /// no longer lists.
+    Project,
 }
 
 /// Removes the caller's claims and returns the instances it left. A service the caller
@@ -33,6 +36,11 @@ pub fn leave(
     touch_session(deps, &caller, now)?;
     match target {
         Target::All => leave_all(deps, &caller),
+        Target::Project => {
+            let (_, project) = load_project(deps, cwd)?;
+            let _lock = deps.lock.project(&project)?;
+            leave_project(deps, &caller, &project, None)
+        }
         Target::Services(names) => {
             let (loaded, project) = load_project(deps, cwd)?;
             // A held service stays leavable after the config stops listing it.

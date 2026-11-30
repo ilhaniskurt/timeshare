@@ -452,15 +452,29 @@ fn own_slot_busy(scene: &Scene<'_>, id: &InstanceId) -> Option<AppError> {
     }))
 }
 
-fn candidate(
-    scene: &Scene<'_>,
+/// What a caller's checkout is compared by: its files and its launch config.
+pub(super) struct CallerSide<'a> {
+    pub(super) root: &'a Path,
+    pub(super) print: &'a Fingerprint,
+    pub(super) spec: &'a InputSpec,
+    pub(super) launch_hash: &'a str,
+}
+
+/// How the caller's files and launch config compare with the running `inst`, and the
+/// groups in which `inst` is stale.
+pub(super) fn compare_running(
+    deps: &Deps,
     inst: &Instance,
-    caller_fp: &Fingerprint,
-    spec: &InputSpec,
-    caller_hash: &str,
-) -> Result<Candidate, AppError> {
-    let fingerprinter = &scene.deps.fingerprinter;
-    let own = inst.key.checkout == scene.loaded.checkout.root;
+    caller: &CallerSide<'_>,
+) -> Result<(Comparison, Option<Vec<String>>), AppError> {
+    let CallerSide {
+        root,
+        print: caller_fp,
+        spec,
+        launch_hash: caller_hash,
+    } = *caller;
+    let fingerprinter = &deps.fingerprinter;
+    let own = inst.key.checkout == root;
     let at_start = &inst.fingerprint_at_start;
     let (comparison, stale) = match inst.reload {
         // A watching instance in the caller's checkout runs the caller's files.
@@ -489,13 +503,29 @@ fn candidate(
             )
         }
     };
-    let (comparison, stale) = with_config(
+    Ok(with_config(
         comparison,
         stale,
         inst.config_hash.as_deref(),
         caller_hash,
         own,
-    );
+    ))
+}
+
+fn candidate(
+    scene: &Scene<'_>,
+    inst: &Instance,
+    caller_fp: &Fingerprint,
+    spec: &InputSpec,
+    caller_hash: &str,
+) -> Result<Candidate, AppError> {
+    let caller = CallerSide {
+        root: &scene.loaded.checkout.root,
+        print: caller_fp,
+        spec,
+        launch_hash: caller_hash,
+    };
+    let (comparison, stale) = compare_running(scene.deps, inst, &caller)?;
     let notes = scene
         .holders(inst)
         .into_iter()

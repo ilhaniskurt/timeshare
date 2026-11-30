@@ -461,7 +461,11 @@ fn add_claim(
 
 /// Adds the caller's claim to `id`. With telemetry on, a new claim on a ready instance
 /// stores the group's RSS, and every new claim records `Joined`.
-fn join(ex: &Exec<'_>, id: &InstanceId, despite: Option<Vec<String>>) -> Result<(), AppError> {
+pub(super) fn join(
+    ex: &Exec<'_>,
+    id: &InstanceId,
+    despite: Option<Vec<String>>,
+) -> Result<(), AppError> {
     let mut inst = load(ex, id)?;
     let added = add_claim(ex, &mut inst, despite)?;
     let telemetry = ex.deps.telemetry.as_ref().filter(|_| added);

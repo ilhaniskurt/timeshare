@@ -16,6 +16,7 @@ pub(crate) fn run(ctx: &Ctx, service: &str, take: &TakeArgs) -> Done {
             hint: ctx.hint.clone(),
             service: ServiceName(service.to_owned()),
             take,
+            instance: None,
         };
         let result = view(&ctx.deps, &req);
         note_work_dir(&ctx.call(), &result);

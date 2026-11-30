@@ -11,6 +11,7 @@ pub mod events;
 pub mod guard;
 pub mod hold;
 pub mod install;
+pub mod join_instance;
 pub mod launch;
 pub mod leave;
 pub mod list;

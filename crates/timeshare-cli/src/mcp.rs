@@ -313,6 +313,7 @@ impl RestartParams {
             hint: hint.clone(),
             service: ServiceName(self.service),
             take: Take::parse(&self.take, from_id(self.from.as_deref())?, self.force),
+            instance: None,
         })
     }
 }

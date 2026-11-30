@@ -331,6 +331,7 @@ fn restart_take_refusal_records_refused() -> TestResult {
         hint: CallerHint::default(),
         service: ServiceName("web".into()),
         take,
+        instance: None,
     };
     expect_err(restart(&world.deps(), &req))?;
 

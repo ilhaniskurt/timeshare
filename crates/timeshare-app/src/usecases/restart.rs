@@ -24,8 +24,9 @@ use timeshare_domain::capability::{
     Grant, TakePlan, TakeRequest, VictimAction, auto_grant, plan_take,
 };
 use timeshare_domain::event::EventKind;
-use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, ServiceName};
 use timeshare_domain::instance::{Instance, InstanceEvent};
+use timeshare_domain::session::SessionKey;
 
 /// How the restarted instance runs with each capability.
 #[derive(Default)]
@@ -44,8 +45,13 @@ struct CapPlan {
 pub struct RestartRequest {
     pub cwd: PathBuf,
     pub hint: CallerHint,
+    /// Must be the service of `instance` when that is set.
     pub service: ServiceName,
     pub take: Take,
+    /// Restart exactly this instance instead of the one `service` picks. It must be in the
+    /// project of `cwd` (else `NotFound`); its own checkout supplies the config, the
+    /// capabilities and the readiness, and its checkout's config errors are returned.
+    pub instance: Option<InstanceId>,
 }
 
 /// Restarts `service` in place: same port, same generation lineage, holders kept.
@@ -61,7 +67,7 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
     let force = req.take.force;
     let caller = deps.sessions.resolve(&req.hint)?;
     let key = caller.key();
-    let (loaded, project) = load_project(deps, &req.cwd)?;
+    let (loaded, project) = restart_project(deps, req)?;
     check_services(&loaded, std::slice::from_ref(service))?;
     let svc = &loaded.config.services[service];
     if req.take.from.is_some() && req.take.is_empty() {
@@ -72,8 +78,7 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
     let now = deps.clock.now();
     touch_session(deps, &caller, now)?;
     let scene = Scene::load(deps, &loaded, &caller, now)?;
-    let inst = pick_instance(&scene.instances, service, &loaded.checkout.root, Some(&key))
-        .ok_or_else(|| AppError::NotFound(format!("no instance of {} to restart", service.0)))?;
+    let inst = restart_target(&scene, req, &key)?;
     if scene.unsettled.contains(&inst.id) {
         let pending = scene.pending.contains(&inst.id);
         return Err(busy_unsettled(inst, &loaded.checkout.root, pending));
@@ -111,6 +116,55 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
     drop(lock);
     let outcomes = wait_ready(&ex, std::slice::from_ref(&committed))?;
     report(&ex, committed, &outcomes)
+}
+
+/// The config that decides the restart and the project to lock. With `instance`, the
+/// config is that of the instance's checkout.
+fn restart_project(
+    deps: &Deps,
+    req: &RestartRequest,
+) -> Result<(LoadedConfig, ProjectId), AppError> {
+    let (loaded, project) = load_project(deps, &req.cwd)?;
+    let Some(id) = &req.instance else {
+        return Ok((loaded, project));
+    };
+    let inst = deps
+        .store
+        .instance(id)?
+        .filter(|i| i.key.project == project && !i.state.is_stopped())
+        .ok_or_else(|| AppError::NotFound(format!("instance '{}'", id.0)))?;
+    if inst.key.service != req.service {
+        return Err(AppError::Usage(format!(
+            "{} is an instance of {}, not of {}",
+            id.0, inst.key.service.0, req.service.0
+        )));
+    }
+    let (own, own_project) = load_project(deps, &inst.key.checkout)?;
+    if own_project != project {
+        return Err(AppError::NotFound(format!(
+            "instance '{}': its checkout is now another project",
+            id.0
+        )));
+    }
+    Ok((own, project))
+}
+
+/// The instance to restart: the exact `instance`, else the one `pick_instance` chooses.
+fn restart_target<'a>(
+    scene: &'a Scene<'_>,
+    req: &RestartRequest,
+    key: &SessionKey,
+) -> Result<&'a Instance, AppError> {
+    let found = match &req.instance {
+        Some(id) => scene.instances.iter().find(|i| i.id == *id),
+        None => pick_instance(
+            &scene.instances,
+            &req.service,
+            &scene.loaded.checkout.root,
+            Some(key),
+        ),
+    };
+    found.ok_or_else(|| AppError::NotFound(format!("no instance of {} to restart", req.service.0)))
 }
 
 /// The capabilities named by `take` (`all` = every capability the service lists).
