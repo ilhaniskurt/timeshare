@@ -17,6 +17,7 @@ pub mod leave;
 pub mod list;
 pub mod logs;
 pub mod note;
+pub mod project_view;
 pub mod report;
 mod requests;
 pub mod restart;

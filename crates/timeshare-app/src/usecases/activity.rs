@@ -10,7 +10,7 @@ use crate::usecases::claims_view::session_liveness;
 use std::path::Path;
 use std::time::Duration;
 use timeshare_domain::instance::InstanceState;
-use timeshare_domain::session::{Activity, Liveness, Session};
+use timeshare_domain::session::{Activity, Liveness, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
 
 /// An Active session touched less than this long ago is not written again by an Active
@@ -58,6 +58,24 @@ pub fn record_work_dir(deps: &Deps, hint: &CallerHint, dir: &Path) -> Result<(),
         deps.store.put_session(&session)?;
     }
     Ok(())
+}
+
+/// Renews the session `key` when it is live now: its last command moves to the time under
+/// the sessions lock, which is also the time of the liveness check. Returns whether it
+/// renewed. A missing session, and one that is parked or released, stay as they are, so
+/// that a renewal never brings back a session that a sweep may delete.
+pub(crate) fn renew_live_session(deps: &Deps, key: &SessionKey) -> Result<bool, AppError> {
+    let _lock = deps.lock.sessions()?;
+    let Some(mut session) = deps.store.session(key)? else {
+        return Ok(false);
+    };
+    let now = deps.clock.now();
+    if session_liveness(deps, &session, now) != Liveness::Live {
+        return Ok(false);
+    }
+    session.touch(now);
+    deps.store.put_session(&session)?;
+    Ok(true)
 }
 
 /// What [`track_activity`] did for a caller that has a session record.

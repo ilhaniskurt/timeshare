@@ -22,6 +22,7 @@ line numbers.
 | `dev up` and `dev down` | `crates/timeshare-cli/src/commands/dev.rs` (`up` follows a dev run, see the dev run row), their text and JSON in `commands/dev_text.rs` (`up_line`, `UpLines`, `run_view`, `down_view`, `down_text`); `dev down` is `usecases/dev.rs` `dev_down` |
 | `update` / release download | `crates/timeshare-cli/src/release.rs` (tokio edge), `timeshare-app/src/usecases/update.rs` |
 | Use cases | `crates/timeshare-app/src/usecases/<name>.rs` |
+| Viewer read model (`view`) | `timeshare-app/src/usecases/project_view/`: `project_view` (read-only, no lock, no fingerprint), `renew_if_held` (uses `activity::renew_live_session`), `WorktreeCache` in `cache.rs` (git, config and probe answers for 5 s, event tail), session placement in `sessions.rs`; `ls` shares its probing warnings through `list::probed_warnings` |
 | Ports (traits) and `Deps` | `crates/timeshare-app/src/ports/`, `crates/timeshare-app/src/deps.rs` (`Deps`, `Settings`) |
 | Errors and exit codes | `crates/timeshare-app/src/error.rs`: `AppError::exit_code`, `AppError::code` |
 | Env var names | `crates/timeshare-app/src/ports/session.rs`, module `env` |
