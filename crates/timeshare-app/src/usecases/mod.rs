@@ -5,6 +5,7 @@ mod caller;
 pub mod claims_view;
 pub mod dev;
 pub mod dev_run;
+mod dev_run_observer;
 pub mod doctor;
 pub mod events;
 pub mod guard;

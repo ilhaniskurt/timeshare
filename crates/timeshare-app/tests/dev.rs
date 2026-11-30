@@ -5,7 +5,7 @@ mod common;
 
 use common::{
     MAIN, WT, answer, as_human, hold, human_claims, human_key, identity, name, project, running,
-    svc, with_profile, world,
+    svc, wait_for_lock_waiters, with_profile, world,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use timeshare_app::ports::process::SignalError;
 use timeshare_app::ports::store::{StateStore, StoreError, SupervisorRequest};
 use timeshare_app::testing::{self, TestResult, World, expect_err};
 use timeshare_app::usecases::dev::{DevSession, DownReport, TailLog, dev_attach, dev_down};
+use timeshare_app::usecases::dev_run::begin_dev_run;
 use timeshare_domain::claim::Claim;
 use timeshare_domain::dev_run::DevRunId;
 use timeshare_domain::event::EventKind;
@@ -565,14 +566,7 @@ fn dev_down_sets_the_cancel_mark_before_it_takes_the_project_lock() -> TestResul
     let held = world.deps().lock.project(&project())?;
     let (deps, cwd) = (world.deps(), PathBuf::from(MAIN));
     let downer = std::thread::spawn(move || dev_down(&deps, &cwd, None, true));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while world.lock().project_waiters(&project()) < 1 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "dev_down never waited"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_lock_waiters(&world, 1)?;
 
     // dev_down waits for the lock that this test holds: the mark must be there already.
     let marked = world
@@ -583,5 +577,47 @@ fn dev_down_sets_the_cancel_mark_before_it_takes_the_project_lock() -> TestResul
     downer.join().map_err(|_| "dev_down panicked")??;
 
     assert!(marked);
+    Ok(())
+}
+
+#[test]
+fn dev_down_cancels_a_run_that_will_start_its_dependency() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![name("api")];
+    let world = world(&[svc("api"), web], &[]);
+    with_profile(&world, "front", &["web"], Mode::Here)?;
+    with_profile(&world, "back", &["api"], Mode::Here)?;
+    as_human(&world);
+    world.processes().set_own(identity(777));
+    let run = begin_dev_run(&world.deps(), Path::new(MAIN), Some("front"))?;
+    let marked = || {
+        world
+            .deps()
+            .dev_runs
+            .cancel_requested(&run.project, &run.id)
+    };
+    // The starter has planned nothing yet, so only the record knows about api.
+    assert!(!marked()?);
+
+    down(&world, Some("back"), false)?;
+
+    assert!(marked()?);
+    Ok(())
+}
+
+#[test]
+fn dev_down_fails_when_the_dev_run_store_fails_and_drops_no_claim() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let mut web = running(&world, "web", MAIN, 1000)?;
+    human_claims(&world, &mut web)?;
+    world.dev_runs().fail_next(StoreError::Io("boom".into()));
+
+    let err = expect_err(dev_down(&world.deps(), Path::new(MAIN), None, true))?;
+
+    assert_eq!(err, AppError::Internal("boom".into()));
+    let after = world.stored(&web.id)?;
+    assert!(after.held_by(&human_key()));
+    assert_eq!(world.store().pending_request(&web.id), None);
     Ok(())
 }

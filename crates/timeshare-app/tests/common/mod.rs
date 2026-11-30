@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use timeshare_app::config::{CapabilityConfig, Profile, ProjectConfig, ServiceConfig};
 use timeshare_app::ports::config::LoadedConfig;
 use timeshare_app::ports::git::CheckoutInfo;
@@ -300,4 +301,17 @@ pub(crate) fn answer(world: &World) -> CallbackLog {
             });
         }));
     played
+}
+
+/// Waits until at least `n` threads wait for the project lock of `project()`.
+#[track_caller]
+pub(crate) fn wait_for_lock_waiters(world: &World, n: usize) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while world.lock().project_waiters(&project()) < n {
+        if Instant::now() > deadline {
+            return Err(format!("fewer than {n} threads wait for the project lock").into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }

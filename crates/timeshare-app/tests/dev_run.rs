@@ -4,19 +4,24 @@
 mod common;
 
 use common::{
-    MAIN, WT, answer, as_human, human_key, identity, name, project, running, svc, with_profile,
-    world,
+    MAIN, WT, answer, as_human, human_key, identity, name, project, running, svc,
+    wait_for_lock_waiters, with_profile, world,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use timeshare_app::config::ServiceConfig;
+use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
 use timeshare_app::ports::process::SpawnError;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind};
 use timeshare_app::ports::store::{StateStore, StoreError};
-use timeshare_app::testing::{self, CallbackLog, FakeSessions, TestResult, World, expect_err};
+use timeshare_app::testing::{
+    self, CallbackLog, FakeClock, FakeSessions, TestResult, World, expect_err,
+};
 use timeshare_app::usecases::dev_run::{
     DevRun, ProfileView, begin_dev_run, cancel_dev_runs, execute_dev_run, follow_dev_run, profiles,
 };
@@ -25,7 +30,7 @@ use timeshare_domain::dev_run::{
     DevRunEnd, DevRunFailure, DevRunId, DevRunLine, DevRunRecord, DevRunStep, DevRunVerb,
 };
 use timeshare_domain::ids::{InstanceId, ServiceName, SessionId};
-use timeshare_domain::instance::ReadinessOutcome;
+use timeshare_domain::instance::{InstanceEvent, ReadinessOutcome};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
 use timeshare_domain::time::Timestamp;
@@ -538,11 +543,13 @@ fn a_new_run_deletes_failed_runs_of_the_same_checkout() -> TestResult {
     let dead = put_run(&world, "dead", |r| r.starter = Some(identity(55)))?;
     world.processes().add_live(identity(56));
     let running_run = put_run(&world, "running", |r| r.starter = Some(identity(56)))?;
-    let fresh = put_run(&world, "fresh", |_| {})?;
+    // No starter identity, and old: the grace is no proof of death.
+    let starterless = put_run(&world, "starterless", |_| {})?;
     let succeeded = put_run(&world, "succeeded", |r| {
         r.end = Some((Timestamp(5), DevRunEnd::Succeeded));
     })?;
     let elsewhere = failed_run(&world, "elsewhere", "/w/other")?;
+    world.clock().advance(Duration::from_secs(60));
 
     let run = begin(&world, None)?;
 
@@ -553,7 +560,7 @@ fn a_new_run_deletes_failed_runs_of_the_same_checkout() -> TestResult {
         .into_iter()
         .map(|r| r.id)
         .collect();
-    let kept = BTreeSet::from([running_run, fresh, succeeded, elsewhere, run.id]);
+    let kept = BTreeSet::from([running_run, starterless, succeeded, elsewhere, run.id]);
     assert_eq!(left, kept);
     assert!(![failed, cancelled, dead].iter().any(|id| left.contains(id)));
     Ok(())
@@ -796,13 +803,62 @@ fn cancel_does_not_take_the_project_lock() -> TestResult {
     Ok(())
 }
 
-/// Waits until `n` threads wait for the project lock.
-#[track_caller]
-fn wait_for_lock_waiters(world: &World, n: usize) -> TestResult {
+/// The supervisor of `id`: it reports the child answering and keeps the project lock until
+/// `go` is set. It sets `holding` once it holds the lock with the instance ready.
+fn play_and_hold(
+    deps: &Deps,
+    clock: &FakeClock,
+    id: &InstanceId,
+    holding: &AtomicBool,
+    go: &AtomicBool,
+) -> TestResult {
+    let guard = deps.lock.project(&project())?;
+    let mut inst = deps
+        .store
+        .instance(id)?
+        .ok_or("the instance is not stored")?;
+    inst.apply(
+        InstanceEvent::Readiness(ReadinessOutcome::Answered),
+        deps.clock.now(),
+    )?;
+    deps.store.put_instance(&inst)?;
+    clock.release_sleeps();
+    holding.store(true, Ordering::SeqCst);
+    let held = wait_until(go);
+    drop(guard);
+    held
+}
+
+/// Plays the supervisor of the first spawned instance in a thread, as [`play_and_hold`]. A
+/// later spawn is not played.
+#[must_use]
+fn answer_and_hold(world: &World, holding: &Arc<AtomicBool>, go: &Arc<AtomicBool>) -> CallbackLog {
+    let (deps, clock) = (world.deps(), world.clock().clone());
+    let (holding, go) = (Arc::clone(holding), Arc::clone(go));
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let played = CallbackLog::default();
+    let log = played.clone();
+    world
+        .spawner()
+        .on_spawn_supervisor(Box::new(move |id: &InstanceId| {
+            if spawned.fetch_add(1, Ordering::SeqCst) > 0 {
+                return;
+            }
+            clock.hold_sleeps();
+            let (deps, clock, id) = (deps.clone(), clock.clone(), id.clone());
+            let (holding, go, log) = (Arc::clone(&holding), Arc::clone(&go), log.clone());
+            std::thread::spawn(move || {
+                log.record(|| play_and_hold(&deps, &clock, &id, &holding, &go));
+            });
+        }));
+    played
+}
+
+fn wait_until(flag: &AtomicBool) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while world.lock().project_waiters(&project()) < n {
+    while !flag.load(Ordering::SeqCst) {
         if Instant::now() > deadline {
-            return Err("nobody waits for the project lock".into());
+            return Err("a flag was never set".into());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -811,39 +867,50 @@ fn wait_for_lock_waiters(world: &World, n: usize) -> TestResult {
 
 #[test]
 fn cancel_then_leave_leaves_no_claim() -> TestResult {
-    let world = human_world(&[svc("web")]);
+    let mut api = svc("api");
+    api.depends_on = vec![name("web")];
+    let world = human_world(&[svc("web"), api]);
+    let (holding, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let played = answer_and_hold(&world, &holding, &go);
     let run = begin(&world, None)?;
-    let held = world.deps().lock.project(&project())?;
-    let (deps, run_for_thread) = (world.deps(), run.clone());
-    // The starter waits for the lock, before its first layer.
+    let (deps, for_starter) = (world.deps(), run.clone());
     let starter = std::thread::spawn(move || {
-        execute_dev_run(
-            &deps,
-            &run_for_thread.project,
-            &run_for_thread.id,
-            &failure_of,
-        )
+        execute_dev_run(&deps, &for_starter.project, &for_starter.id, &failure_of)
     });
+    // web is committed and ready; the starter waits for the lock of the second layer.
+    wait_until(&holding)?;
     wait_for_lock_waiters(&world, 1)?;
 
     let asked = cancel_dev_runs(&world.deps(), &project(), None)?;
-    drop(held);
+    let deps = world.deps();
+    let leaver = std::thread::spawn(move || {
+        leave(&deps, Path::new(MAIN), &CallerHint::default(), Target::All)
+    });
+    wait_for_lock_waiters(&world, 2)?;
+    go.store(true, Ordering::SeqCst);
     let result = starter.join().map_err(|_| "the starter panicked")?;
-    let left = leave(
-        &world.deps(),
-        Path::new(MAIN),
-        &CallerHint::default(),
-        Target::All,
-    )?;
+    let left = leaver.join().map_err(|_| "leave panicked")??;
 
+    played.check()?;
     assert_eq!(asked, vec![run.id.clone()]);
     assert_eq!(result, Err(AppError::Cancelled));
-    assert_eq!(left, Vec::<InstanceId>::new());
+    let instances = world.store().instances()?;
+    let services: Vec<&ServiceName> = instances.iter().map(|i| &i.key.service).collect();
+    assert_eq!(services, vec![&name("web")]);
+    assert_eq!(left, vec![instances[0].id.clone()]);
+    assert_eq!(human_claim_count(&world)?, 0);
+    assert_eq!(world.spawner().supervisors(), vec![instances[0].id.clone()]);
     let record = stored_run(&world, &run)?;
     assert!(matches!(record.end, Some((_, DevRunEnd::Cancelled))));
-    assert_eq!(world.store().instances()?, Vec::new());
-    assert_eq!(human_claim_count(&world)?, 0);
-    assert_eq!(world.spawner().supervisors(), Vec::<InstanceId>::new());
+    let committed: Vec<&str> = step_words(&record)
+        .into_iter()
+        .filter(|(_, word)| *word == "committed")
+        .map(|(service, _)| if service == "web" { "web" } else { "other" })
+        .collect();
+    assert_eq!(committed, vec!["web"]);
     Ok(())
 }
 
@@ -927,5 +994,121 @@ fn profiles_without_a_default_do_not_invent_one() -> TestResult {
     let names: Vec<String> = profiles(&loaded).into_iter().map(|p| p.name).collect();
 
     assert_eq!(names, vec!["front".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn cancel_marks_a_starterless_run_whatever_its_age() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let id = put_run(&world, "old", |_| {})?;
+    world.clock().advance(Duration::from_secs(60));
+
+    let asked = cancel_dev_runs(&world.deps(), &project(), None)?;
+
+    assert_eq!(asked, vec![id.clone()]);
+    assert!(world.deps().dev_runs.cancel_requested(&project(), &id)?);
+    Ok(())
+}
+
+#[test]
+fn cancel_marks_a_run_whose_starter_cannot_be_read() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    world.processes().add_live(identity(56));
+    world.processes().set_unreadable(56);
+    let id = put_run(&world, "unreadable", |r| r.starter = Some(identity(56)))?;
+
+    assert_eq!(cancel_dev_runs(&world.deps(), &project(), None)?, vec![id]);
+    Ok(())
+}
+
+/// Declares `front` = web (which needs api) and `back` = api.
+fn front_and_back(world: &World) -> TestResult {
+    with_profile(world, "front", &["web"], Mode::Here)?;
+    with_profile(world, "back", &["api"], Mode::Here)
+}
+
+fn web_needs_api() -> World {
+    let mut web = svc("web");
+    web.depends_on = vec![name("api")];
+    human_world(&[svc("api"), web])
+}
+
+#[test]
+fn begin_records_the_dependency_closure_of_the_profile() -> TestResult {
+    let world = web_needs_api();
+    front_and_back(&world)?;
+
+    let run = begin(&world, Some("front"))?;
+
+    let record = stored_run(&world, &run)?;
+    assert_eq!(record.requested, vec![name("api"), name("web")]);
+    assert_eq!(record.profile, "front");
+    Ok(())
+}
+
+#[test]
+fn cancel_reaches_a_dependency_that_is_not_planned_yet() -> TestResult {
+    let world = web_needs_api();
+    front_and_back(&world)?;
+    let run = begin(&world, Some("front"))?;
+    assert_eq!(stored_run(&world, &run)?.history, Vec::new());
+
+    let only_api = BTreeSet::from([name("api")]);
+    let asked = cancel_dev_runs(&world.deps(), &project(), Some(&only_api))?;
+
+    assert_eq!(asked, vec![run.id]);
+    Ok(())
+}
+
+#[test]
+fn a_live_starter_that_never_writes_ends_the_follow_after_the_grace() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    let begun = world.deps().clock.now();
+
+    let err = expect_err(follow_dev_run(&world.deps(), &run, &mut |_| {}))?;
+
+    let AppError::Internal(message) = err else {
+        return Err(format!("{err:?}").into());
+    };
+    assert!(message.contains("starter"), "{message}");
+    assert!(message.contains("has not started within 10 s"), "{message}");
+    assert!(!message.contains("died"), "{message}");
+    assert!(world.deps().clock.now().since(begun) >= Duration::from_secs(10));
+    Ok(())
+}
+
+#[test]
+fn a_spawn_failure_is_returned_even_when_its_end_cannot_be_written() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    world
+        .spawner()
+        .fail_dev_run_next(SpawnError::Io("no executable".into()));
+    world
+        .dev_runs()
+        .fail_get_of(&DevRunId("run-1".into()), StoreError::Io("disk".into()));
+
+    let err = expect_err(begin(&world, None))?;
+
+    assert_eq!(err, AppError::Internal("no executable".into()));
+    Ok(())
+}
+
+#[test]
+fn a_run_cancelled_before_it_starts_ends_cancelled_even_without_a_config() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    cancel_dev_runs(&world.deps(), &project(), None)?;
+    world
+        .config()
+        .set_error(MAIN, ConfigError::message("config gone".into()));
+
+    assert_eq!(expect_err(execute(&world, &run))?, AppError::Cancelled);
+
+    let end = stored_run(&world, &run)?
+        .end
+        .ok_or("the run did not end")?
+        .1;
+    assert_eq!(end, DevRunEnd::Cancelled);
     Ok(())
 }

@@ -7,19 +7,20 @@ use crate::error::AppError;
 use crate::ports::config::LoadedConfig;
 use crate::ports::session::CallerHint;
 use crate::usecases::caller::{load_project, touch_session};
-use crate::usecases::dev::{DEFAULT_PROFILE, find_profile, human_caller, profile_services};
+use crate::usecases::dev::{
+    DEFAULT_PROFILE, find_profile, human_caller, implicit_default, profile_services,
+};
+use crate::usecases::dev_run_observer::RunObserver;
 use crate::usecases::take::Take;
-use crate::usecases::up::{UpAction, UpRequest, up_with};
-use crate::usecases::up_observer::{CommittedStep, UpObserver, UpOptions};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::usecases::up::{UpRequest, up_with};
+use crate::usecases::up_observer::{UpObserver, UpOptions};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 use timeshare_domain::dev_run::{
-    DevRunEnd, DevRunFailure, DevRunId, DevRunLine, DevRunRecord, DevRunStep, DevRunVerb,
+    DevRunEnd, DevRunFailure, DevRunId, DevRunLine, DevRunRecord, DevRunStep,
 };
-use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName};
-use timeshare_domain::instance::ReadinessOutcome;
+use timeshare_domain::ids::{ProjectId, ServiceName};
 use timeshare_domain::process::{ProbeResult, ProcessIdentity};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
@@ -56,11 +57,7 @@ pub fn profiles(loaded: &LoadedConfig) -> Vec<ProfileView> {
     };
     let mut views = Vec::new();
     if declared.is_empty() {
-        let implicit = Profile {
-            services: Vec::new(),
-            mode: Mode::Here,
-        };
-        views.push(view(DEFAULT_PROFILE, implicit));
+        views.push(view(DEFAULT_PROFILE, implicit_default()));
     }
     if let Some(default) = declared.get(DEFAULT_PROFILE) {
         views.push(view(DEFAULT_PROFILE, default.clone()));
@@ -77,23 +74,26 @@ pub fn profiles(loaded: &LoadedConfig) -> Vec<ProfileView> {
 /// Writes the record of a new dev run and starts its starter.
 ///
 /// An agent session is refused first, before anything is read. Failed and cancelled runs of
-/// this checkout, and those whose starter died, are deleted; a run that may still go on is
-/// kept. The record is in the store before the spawn. A spawn that fails ends the record as
-/// failed and returns the error.
+/// this checkout, and unfinished ones whose recorded starter is proven gone, are deleted;
+/// any other run is kept (an unfinished run without a starter identity too, whatever its
+/// age: sweep removes it later). `requested` is the dependency closure of the profile, so
+/// a cancel by service finds the run before its steps are planned. The record is in the
+/// store before the spawn. A spawn that fails ends the record as failed and returns the
+/// spawn error, even when that end cannot be written.
 pub fn begin_dev_run(deps: &Deps, cwd: &Path, profile: Option<&str>) -> Result<DevRun, AppError> {
     let caller = human_caller(deps)?;
     let name = profile.unwrap_or(DEFAULT_PROFILE);
     let (loaded, project) = load_project(deps, cwd)?;
     let chosen = find_profile(&loaded, name)?;
     let now = deps.clock.now();
-    delete_finished_runs(deps, &project, &loaded.checkout.root, now)?;
+    delete_finished_runs(deps, &project, &loaded.checkout.root)?;
     let record = DevRunRecord {
         id: deps.ids.dev_run(),
         project: project.clone(),
         checkout: loaded.checkout.root.clone(),
         cwd: cwd.to_path_buf(),
         profile: name.to_owned(),
-        requested: profile_services(&loaded, chosen),
+        requested: dependency_closure(&loaded, profile_services(&loaded, chosen)),
         label: caller.label,
         created_at: now,
         starter: None,
@@ -107,32 +107,44 @@ pub fn begin_dev_run(deps: &Deps, cwd: &Path, profile: Option<&str>) -> Result<D
             id: record.id,
             starter,
         }),
-        Err(e) => {
-            let e = AppError::from(e);
-            end_after_spawn_failure(deps, record, &e)?;
-            Err(e)
-        }
+        Err(e) => Err(spawn_failed(deps, record, AppError::from(e))),
     }
 }
 
+/// `services` and everything they depend on, by name.
+fn dependency_closure(loaded: &LoadedConfig, services: Vec<ServiceName>) -> Vec<ServiceName> {
+    let mut all: BTreeSet<ServiceName> = BTreeSet::new();
+    let mut pending = services;
+    while let Some(service) = pending.pop() {
+        if all.insert(service.clone())
+            && let Some(config) = loaded.config.services.get(&service)
+        {
+            pending.extend(config.depends_on.iter().cloned());
+        }
+    }
+    all.into_iter().collect()
+}
+
 /// Deletes the failed and cancelled runs of `checkout`, and the unfinished ones whose
-/// starter is gone.
-fn delete_finished_runs(
-    deps: &Deps,
-    project: &ProjectId,
-    checkout: &Path,
-    now: Timestamp,
-) -> Result<(), AppError> {
+/// recorded starter is proven gone.
+fn delete_finished_runs(deps: &Deps, project: &ProjectId, checkout: &Path) -> Result<(), AppError> {
     for run in deps.dev_runs.list(project)? {
         let stale = match &run.end {
             Some((_, end)) => *end != DevRunEnd::Succeeded,
-            None => starter_is_dead(deps, &run, None, now),
+            None => starter_is_proven_gone(deps, &run),
         };
         if run.checkout == checkout && stale {
             deps.dev_runs.delete(project, &run.id)?;
         }
     }
     Ok(())
+}
+
+/// Ends the record of a run whose spawn failed, and returns `e`: it stays the error to
+/// report even when the end cannot be written.
+fn spawn_failed(deps: &Deps, record: DevRunRecord, e: AppError) -> AppError {
+    let _ended = end_after_spawn_failure(deps, record, &e);
+    e
 }
 
 /// The starter may have written steps already, so the stored record is the base.
@@ -160,26 +172,48 @@ fn plain_failure(e: &AppError) -> DevRunFailure {
     }
 }
 
-/// Whether the starter of the unfinished `run` is gone. `spawned` is the identity from the
-/// spawn: it stands in until the record has its own, and proves death at once.
-fn starter_is_dead(
+/// How the starter of an unfinished run is gone.
+#[derive(Clone, Copy)]
+enum Death {
+    /// The process is proven gone or another one.
+    Gone,
+    /// No identity was written within the grace, and the process is not proven gone.
+    NotStarted,
+}
+
+/// Whether the recorded starter of the unfinished `run` is proven gone or another process.
+/// A run without a recorded starter is never proven gone, whatever its age.
+fn starter_is_proven_gone(deps: &Deps, run: &DevRunRecord) -> bool {
+    run.end.is_none()
+        && run.starter.as_ref().is_some_and(|own| {
+            matches!(
+                deps.identity.probe(own),
+                ProbeResult::Gone | ProbeResult::Different
+            )
+        })
+}
+
+/// Whether, and how, the starter of the unfinished `run` is gone for a follower. `spawned`
+/// is the identity from the spawn: it stands in until the record has its own. The 10 s
+/// grace for a missing identity counts here, not for a cancel or a delete.
+fn death_of(
     deps: &Deps,
     run: &DevRunRecord,
-    spawned: Option<&ProcessIdentity>,
+    spawned: &ProcessIdentity,
     now: Timestamp,
-) -> bool {
+) -> Option<Death> {
     if run.end.is_some() {
-        return false;
+        return None;
     }
-    match (&run.starter, spawned) {
-        (Some(own), _) => run.is_dead(Some(deps.identity.probe(own)), now),
-        (None, Some(spawned)) => {
-            matches!(
-                deps.identity.probe(spawned),
-                ProbeResult::Gone | ProbeResult::Different
-            ) || run.is_dead(None, now)
-        }
-        (None, None) => run.is_dead(None, now),
+    let known = run.starter.as_ref().unwrap_or(spawned);
+    let gone = matches!(
+        deps.identity.probe(known),
+        ProbeResult::Gone | ProbeResult::Different
+    );
+    if gone {
+        Some(Death::Gone)
+    } else {
+        (run.starter.is_none() && run.is_dead(None, now)).then_some(Death::NotStarted)
     }
 }
 
@@ -218,6 +252,9 @@ fn drive(deps: &Deps, run: &RunObserver<'_>) -> Result<(), AppError> {
         .own()
         .ok_or_else(|| AppError::Internal("cannot read the identity of the starter".into()))?;
     let record = run.set_starter(own)?;
+    if run.cancelled()? {
+        return Err(AppError::Cancelled);
+    }
     let hint = CallerHint {
         label: Some(record.label),
         ..CallerHint::default()
@@ -246,116 +283,6 @@ fn drive(deps: &Deps, run: &RunObserver<'_>) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Appends the steps of `up` to the record and stores it after each one.
-struct RunObserver<'a> {
-    deps: &'a Deps,
-    state: RefCell<ObservedRun>,
-}
-
-struct ObservedRun {
-    record: DevRunRecord,
-    /// The instance and commit time of each committed service.
-    committed: BTreeMap<ServiceName, (InstanceId, Timestamp)>,
-}
-
-impl<'a> RunObserver<'a> {
-    fn new(deps: &'a Deps, record: DevRunRecord) -> Self {
-        Self {
-            deps,
-            state: RefCell::new(ObservedRun {
-                record,
-                committed: BTreeMap::new(),
-            }),
-        }
-    }
-
-    /// Stores the identity, and returns the record as it is then.
-    fn set_starter(&self, own: ProcessIdentity) -> Result<DevRunRecord, AppError> {
-        let mut state = self.state.borrow_mut();
-        state.record.starter = Some(own);
-        self.deps.dev_runs.put(&state.record)?;
-        Ok(state.record.clone())
-    }
-
-    fn push(&self, lines: Vec<DevRunLine>) -> Result<(), AppError> {
-        let mut state = self.state.borrow_mut();
-        state.record.history.extend(lines);
-        self.deps.dev_runs.put(&state.record)?;
-        Ok(())
-    }
-
-    fn end(&self, end: DevRunEnd) -> Result<(), AppError> {
-        let mut state = self.state.borrow_mut();
-        state.record.end = Some((self.deps.clock.now(), end));
-        self.deps.dev_runs.put(&state.record)?;
-        Ok(())
-    }
-}
-
-/// How the run got the instance of an `up` action.
-const fn verb_of(action: &UpAction) -> DevRunVerb {
-    match action {
-        UpAction::Joined | UpAction::JoinedDespiteMismatch { .. } => DevRunVerb::Joined,
-        UpAction::Started => DevRunVerb::Started,
-        UpAction::RestartedCrashed | UpAction::Restarted => DevRunVerb::Restarted,
-    }
-}
-
-impl UpObserver for RunObserver<'_> {
-    fn planned(&self, services: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
-        let lines = services
-            .iter()
-            .map(|(service, waits_for)| DevRunLine {
-                service: service.clone(),
-                step: DevRunStep::Planned {
-                    waits_for: waits_for.clone(),
-                },
-            })
-            .collect();
-        self.push(lines)
-    }
-
-    fn committed(&self, step: &CommittedStep) -> Result<(), AppError> {
-        let now = self.deps.clock.now();
-        self.state
-            .borrow_mut()
-            .committed
-            .insert(step.service.clone(), (step.instance.clone(), now));
-        self.push(vec![DevRunLine {
-            service: step.service.clone(),
-            step: DevRunStep::Committed {
-                instance: step.instance.clone(),
-                url: step.url.clone(),
-                branch: step.branch.clone(),
-                verb: verb_of(&step.action),
-                started_by: step.started_by.clone(),
-            },
-        }])
-    }
-
-    fn ready(&self, service: &ServiceName, outcome: ReadinessOutcome) -> Result<(), AppError> {
-        let known = self.state.borrow().committed.get(service).cloned();
-        let (instance, since) = known.ok_or_else(|| {
-            AppError::Internal(format!("{} is ready but was never committed", service.0))
-        })?;
-        let waited = self.deps.clock.now().since(since);
-        self.push(vec![DevRunLine {
-            service: service.clone(),
-            step: DevRunStep::Ready {
-                instance,
-                outcome,
-                after_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-            },
-        }])
-    }
-
-    fn cancelled(&self) -> Result<bool, AppError> {
-        let state = self.state.borrow();
-        let (project, id) = (&state.record.project, &state.record.id);
-        Ok(self.deps.dev_runs.cancel_requested(project, id)?)
-    }
-}
-
 /// The word for a step in a message.
 const fn step_word(step: &DevRunStep) -> &'static str {
     match step {
@@ -382,14 +309,14 @@ pub fn follow_dev_run(
         if record.end.is_some() {
             return Ok(record);
         }
-        if starter_is_dead(deps, &record, Some(&run.starter), deps.clock.now()) {
+        if let Some(death) = death_of(deps, &record, &run.starter, deps.clock.now()) {
             // The starter may have written its end and exited after the read above.
             let last = read_run(deps, run)?;
             report_new(&last, &mut seen, on_line);
             if last.end.is_some() {
                 return Ok(last);
             }
-            return Err(dead_starter(&last));
+            return Err(dead_starter(&last, death));
         }
         deps.clock.sleep(FOLLOW_POLL);
     }
@@ -408,20 +335,25 @@ fn report_new(record: &DevRunRecord, seen: &mut usize, on_line: &mut dyn FnMut(&
     *seen = record.history.len();
 }
 
-fn dead_starter(record: &DevRunRecord) -> AppError {
-    let after = record.history.last().map_or_else(
-        || "before its first step".to_owned(),
-        |line| format!("after {} {}", line.service.0, step_word(&line.step)),
-    );
-    AppError::Internal(format!(
-        "the starter of dev run {} died {after}",
-        record.id.0
-    ))
+fn dead_starter(record: &DevRunRecord, death: Death) -> AppError {
+    let id = &record.id.0;
+    let message = match death {
+        Death::NotStarted => format!("the starter of dev run {id} has not started within 10 s"),
+        Death::Gone => {
+            let after = record.history.last().map_or_else(
+                || "before its first step".to_owned(),
+                |line| format!("after {} {}", line.service.0, step_word(&line.step)),
+            );
+            format!("the starter of dev run {id} died {after}")
+        }
+    };
+    AppError::Internal(message)
 }
 
 /// Asks the unfinished runs of `project` to stop, and returns their ids. A run whose
-/// starter is gone is skipped: nothing runs. With `services`, only a run that covers one of
-/// them is asked; `None` asks every run.
+/// recorded starter is proven gone is skipped: nothing runs. A run without a recorded
+/// starter is asked, whatever its age. With `services`, only a run that covers one of them
+/// is asked; `None` asks every run.
 ///
 /// It takes no lock. A caller sets the mark first, then takes the project lock and drops its
 /// claims: a run that checks the mark under the lock cannot commit a claim after that.
@@ -430,11 +362,10 @@ pub fn cancel_dev_runs(
     project: &ProjectId,
     services: Option<&BTreeSet<ServiceName>>,
 ) -> Result<Vec<DevRunId>, AppError> {
-    let now = deps.clock.now();
     let mut asked = Vec::new();
     for run in deps.dev_runs.list(project)? {
         let in_scope = services.is_none_or(|wanted| wanted.iter().any(|s| run.covers(s)));
-        if run.end.is_none() && in_scope && !starter_is_dead(deps, &run, None, now) {
+        if run.end.is_none() && in_scope && !starter_is_proven_gone(deps, &run) {
             deps.dev_runs.request_cancel(project, &run.id)?;
             asked.push(run.id);
         }

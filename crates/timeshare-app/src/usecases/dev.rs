@@ -258,11 +258,16 @@ pub(super) fn find_profile(loaded: &LoadedConfig, name: &str) -> Result<Profile,
     let profiles = &loaded.config.profiles;
     match profiles.get(name) {
         Some(p) => Ok(p.clone()),
-        None if name == DEFAULT_PROFILE && profiles.is_empty() => Ok(Profile {
-            services: Vec::new(),
-            mode: Mode::Here,
-        }),
+        None if name == DEFAULT_PROFILE && profiles.is_empty() => Ok(implicit_default()),
         None => Err(AppError::NotFound(format!("profile '{name}'"))),
+    }
+}
+
+/// The `default` of a config without profiles: all enabled services, mode `Here`.
+pub(super) fn implicit_default() -> Profile {
+    Profile {
+        services: Vec::new(),
+        mode: Mode::Here,
     }
 }
 
