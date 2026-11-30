@@ -16,6 +16,7 @@ heavy command here runs with limited jobs, in the background, with output in a l
 | Full local gate | `.agents/skills/timeshare-testing/scripts/gate.sh [--e2e] [--release]` | fmt, clippy, nextest, deny, typos, with `--locked`. Runs at `-j 3`. Prints a summary; full log in `target/gate.log`. Before a merge use `--e2e --release`, then coverage. |
 | One crate / one test | `cargo nextest run -p <crate> -E 'test(<name>)'` | Fast feedback loop. |
 | e2e | `npm ci --prefix fixtures/vite-min` once per checkout, then `TIMESHARE_E2E=1 cargo nextest run -p timeshare-cli -E 'binary(/^e2e_/)'` | Without `TIMESHARE_E2E=1` the e2e tests print "skipped" and pass. A fresh worktree has no `node_modules`. |
+| e2e with another .NET SDK | read `references/dotnet-sdks.md` | CI can pick a newer SDK than yours. |
 | Timing tests | `cargo nextest run --workspace --run-ignored only -E 'test(/_under_20ms$\|^perf_large_tree_sized$/)'` | Manual, quiet machine only. Never in CI. |
 | Coverage, mutants | read `references/coverage-mutants.md` | Slow. Coverage has a 90% CI floor. |
 | Plugin evals | read `references/plugin-checks.md` | After a change in `plugin/`. |

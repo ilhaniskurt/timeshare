@@ -24,7 +24,7 @@ use timeshare_app::ports::lock::Lock;
 use timeshare_app::ports::process::{
     ChildHandle, ExitInfo, ProcessIdentityProbe, ProcessSignaller, ProcessSpawner, ResolvedLaunch,
 };
-use timeshare_app::runtime::StopSignal;
+use timeshare_app::runtime::{ChildStdin, StopSignal};
 use timeshare_app::testing::{TestResult, expect_err};
 use timeshare_domain::ids::InstanceId;
 use timeshare_domain::process::{ProbeResult, ProcessIdentity};
@@ -71,6 +71,8 @@ struct Stat {
     ppid: u32,
     pgid: u32,
     sid: u32,
+    /// `tty_nr`: the controlling terminal, 0 for none.
+    tty: u32,
     start: u64,
 }
 
@@ -84,6 +86,7 @@ fn stat(pid: u32) -> Option<Stat> {
         ppid: f.get(1)?.parse().ok()?,
         pgid: f.get(2)?.parse().ok()?,
         sid: f.get(3)?.parse().ok()?,
+        tty: f.get(4)?.parse().ok()?,
         start: f.get(19)?.parse().ok()?,
     })
 }
@@ -156,6 +159,7 @@ fn launch(argv: &[&str], cwd: &Path) -> ResolvedLaunch {
         argv: argv.iter().map(ToString::to_string).collect(),
         cwd: cwd.to_path_buf(),
         env: BTreeMap::new(),
+        stdin: ChildStdin::Null,
     }
 }
 
@@ -316,6 +320,71 @@ fn child_gets_own_group_and_null_stdin() -> TestResult {
     assert_eq!(fd_target(pid, 0)?, Path::new("/dev/null"));
     assert_eq!(fd_target(pid, 1)?, log);
     assert_eq!(fd_target(pid, 2)?, log);
+    Ok(())
+}
+
+#[test]
+fn terminal_stdin_is_a_pty_and_no_controlling_terminal() -> TestResult {
+    let name = "terminal_stdin_is_a_pty_and_no_controlling_terminal";
+    if in_helper(name) {
+        return terminal_stdin_in_session_leader();
+    }
+    let (ok, out) = run_helper(name)?;
+    assert!(ok, "helper failed:\n{out}");
+    Ok(())
+}
+
+/// A session leader without a terminal, like the supervisor: a pty slave opened without
+/// `O_NOCTTY` would become its controlling terminal.
+fn terminal_stdin_in_session_leader() -> TestResult {
+    nix::unistd::setsid()?;
+    let dir = TempDir::new()?;
+    let log = dir.path().join("web.log");
+    let sp = spawner();
+    let mut l = launch(&["sleep", "1000"], dir.path());
+    l.stdin = ChildStdin::Terminal;
+    let child = Owned::spawn(&sp, &l, &log)?;
+    let pid = child.pid();
+    wait_exec(pid, "sleep")?;
+
+    let stdin = fd_target(pid, 0)?;
+    assert!(stdin.starts_with("/dev/pts/"), "{}", stdin.display());
+    assert_eq!(fd_target(pid, 1)?, log);
+    assert_eq!(
+        stat_of(pid)?.tty,
+        0,
+        "the child has no controlling terminal"
+    );
+    assert_eq!(
+        stat_of(std::process::id())?.tty,
+        0,
+        "the spawner has no controlling terminal"
+    );
+    drop(child);
+    println!("{HELPER_OK}");
+    Ok(())
+}
+
+#[test]
+fn terminal_stdin_output_is_drained() -> TestResult {
+    let dir = TempDir::new()?;
+    let log = dir.path().join("web.log");
+    let sp = spawner();
+    // A terminal buffers a few KiB. Without a reader on the master side, this write blocks.
+    let mut l = launch(
+        &[
+            "sh",
+            "-c",
+            "test -t 0 && head -c 1000000 /dev/zero >&0 && echo done",
+        ],
+        dir.path(),
+    );
+    l.stdin = ChildStdin::Terminal;
+    let mut child = Owned::spawn(&sp, &l, &log)?;
+    let exit = child.wait()?;
+
+    assert_eq!((exit.code, exit.signal), (Some(0), None));
+    assert_eq!(fs::read_to_string(&log)?, "done\n");
     Ok(())
 }
 

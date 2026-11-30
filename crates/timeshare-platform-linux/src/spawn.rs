@@ -12,11 +12,14 @@
 use crate::procfs::{self, Stat};
 use crate::signal;
 use nix::errno::Errno;
+use nix::fcntl::OFlag;
+use nix::pty::{PtyMaster, grantpt, posix_openpt, ptsname_r, unlockpt};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, setsid};
 use std::collections::BTreeSet;
-use std::fs::OpenOptions;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,6 +28,7 @@ use timeshare_app::ports::process::{
     ChildHandle, ExitInfo, ExitUsage, ProcessSpawner, ResolvedLaunch, SpawnError,
 };
 use timeshare_app::ports::session::env;
+use timeshare_app::runtime::ChildStdin;
 use timeshare_domain::ids::InstanceId;
 use timeshare_domain::process::ProcessIdentity;
 
@@ -108,6 +112,53 @@ impl Default for LinuxSpawner {
 
 fn io_err(what: &str, e: impl std::fmt::Display) -> SpawnError {
     SpawnError::Io(format!("{what}: {e}"))
+}
+
+/// A pseudo-terminal for a child's stdin. `O_NOCTTY` on both ends: the supervisor is a
+/// session leader without a terminal, and must not get this one as its controlling terminal.
+fn open_terminal() -> Result<(PtyMaster, File), SpawnError> {
+    let master = posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC)
+        .map_err(|e| io_err("open a pseudo-terminal", e))?;
+    grantpt(&master).map_err(|e| io_err("grantpt", e))?;
+    unlockpt(&master).map_err(|e| io_err("unlockpt", e))?;
+    let name = ptsname_r(&master).map_err(|e| io_err("ptsname", e))?;
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(&name)
+        .map_err(|e| io_err(&format!("open {name}"), e))?;
+    Ok((master, slave))
+}
+
+/// Reads and drops what the child writes to its terminal, so that a write never blocks.
+/// Ends with `EIO` once the last process that holds the slave side has closed it.
+fn drain(mut master: PtyMaster) {
+    let mut buf = [0_u8; 4096];
+    loop {
+        match master.read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// The stdin for a child. A terminal's master side is drained on its own thread, started
+/// before the child so that a failure leaves no child behind.
+fn child_stdin(mode: ChildStdin) -> Result<Stdio, SpawnError> {
+    match mode {
+        ChildStdin::Null => Ok(Stdio::null()),
+        ChildStdin::Terminal => {
+            let (master, slave) = open_terminal()?;
+            std::thread::Builder::new()
+                .name("drain-pty".into())
+                .spawn(move || drain(master))
+                .map_err(|e| io_err("start the terminal reader", e))?;
+            Ok(Stdio::from(slave))
+        }
+    }
 }
 
 /// Ends a child we just started and takes its exit status, so that no zombie stays.
@@ -289,12 +340,13 @@ impl ProcessSpawner for LinuxSpawner {
         let err = out
             .try_clone()
             .map_err(|e| io_err(&format!("dup {}", log.display()), e))?;
+        let stdin = child_stdin(l.stdin)?;
         let mut cmd = Command::new(program);
         remove_session_env(&mut cmd);
         cmd.args(args)
             .current_dir(&l.cwd)
             .envs(&l.env)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(out)
             .stderr(err)
             .process_group(0);

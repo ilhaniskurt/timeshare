@@ -36,6 +36,17 @@ pub struct LaunchPlan {
     pub port_conflict_patterns: Vec<String>,
     /// The first signal of the stop sequence; SIGKILL follows after the grace.
     pub stop_signal: StopSignal,
+    pub stdin: ChildStdin,
+}
+
+/// What a service child reads as stdin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChildStdin {
+    #[default]
+    Null,
+    /// A pseudo-terminal that no process has as its controlling terminal. For a tool that
+    /// handles SIGINT only when stdin is a terminal.
+    Terminal,
 }
 
 /// The signal that asks a service's process group to stop.

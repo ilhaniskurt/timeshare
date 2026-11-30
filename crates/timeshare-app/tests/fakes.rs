@@ -12,7 +12,7 @@ use timeshare_app::ports::process::{ChildHandle, ExitInfo, ResolvedLaunch, Signa
 use timeshare_app::ports::readiness::ProbeOnce;
 use timeshare_app::ports::store::{StoreError, SupervisorRequest};
 use timeshare_app::runtime::ReadyCheck;
-use timeshare_app::runtime::StopSignal;
+use timeshare_app::runtime::{ChildStdin, StopSignal};
 use timeshare_app::testing::{self, MemStore, TestResult, World};
 use timeshare_domain::ids::{
     Generation, InstanceId, InstanceKey, ProjectId, ServiceName, SessionId,
@@ -87,6 +87,7 @@ fn fake_child_waits_for_exit_and_signals_need_proof() -> TestResult {
         argv: vec!["fake-server".into()],
         cwd: PathBuf::from("/repo"),
         env: BTreeMap::new(),
+        stdin: ChildStdin::Null,
     };
     let child = deps.spawner.spawn_child(&launch, &PathBuf::from("/l"))?;
     assert_eq!(child.identity.pid, 1000);
@@ -122,6 +123,7 @@ fn spawn(deps: &Deps) -> TestResult<ChildHandle> {
         argv: vec!["fake-server".into()],
         cwd: PathBuf::from("/repo"),
         env: BTreeMap::new(),
+        stdin: ChildStdin::Null,
     };
     Ok(deps.spawner.spawn_child(&launch, &PathBuf::from("/l"))?)
 }

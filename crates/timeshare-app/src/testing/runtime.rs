@@ -1,5 +1,7 @@
 use crate::config::ServiceConfig;
-use crate::runtime::{LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal};
+use crate::runtime::{
+    ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -42,6 +44,7 @@ impl RuntimeAdapter for FakeRuntime {
             },
             port_conflict_patterns: vec!["EADDRINUSE".into()],
             stop_signal,
+            stdin: ChildStdin::Null,
         })
     }
     fn launch_signatures(&self, _: &ServiceConfig, _: &Path) -> Vec<LaunchSignature> {

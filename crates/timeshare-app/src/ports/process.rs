@@ -1,4 +1,4 @@
-use crate::runtime::StopSignal;
+use crate::runtime::{ChildStdin, StopSignal};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ pub struct ResolvedLaunch {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    pub stdin: ChildStdin,
 }
 
 /// A spawned service child, leader of its own process group.

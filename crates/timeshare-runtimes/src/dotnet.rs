@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use timeshare_app::config::ServiceConfig;
 use timeshare_app::runtime::{
-    LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
+    ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
 };
 use timeshare_domain::fingerprint::ReloadMode;
 use timeshare_domain::guard::{LaunchSignature, TokenPattern};
@@ -87,7 +87,8 @@ impl RuntimeAdapter for DotnetRuntime {
         let parsed = parse(svc, root)?;
         let mut argv = strings(&["dotnet"]);
         if parsed.watch {
-            argv.extend(strings(&["watch", "--project"]));
+            // `--non-interactive`: with a terminal on stdin, never prompt for input.
+            argv.extend(strings(&["watch", "--non-interactive", "--project"]));
             argv.push(parsed.project);
             argv.push("run".into());
         } else {
@@ -131,6 +132,12 @@ impl RuntimeAdapter for DotnetRuntime {
             // On SIGTERM to the group, dotnet watch outlives its app (it waits for
             // a file change). `dotnet run` also stops cleanly on SIGINT (Ctrl+C).
             stop_signal: StopSignal::Int,
+            // Since SDK 11, dotnet watch handles SIGINT only when stdin is a terminal.
+            stdin: if parsed.watch {
+                ChildStdin::Terminal
+            } else {
+                ChildStdin::Null
+            },
         })
     }
 
@@ -184,6 +191,7 @@ mod tests {
             [
                 "dotnet",
                 "watch",
+                "--non-interactive",
                 "--project",
                 "src/Api",
                 "run",
@@ -197,6 +205,8 @@ mod tests {
         assert_eq!(plan.reload, ReloadMode::Watch);
         // dotnet watch stays after SIGTERM to the group (its app exits); SIGINT ends it.
         assert_eq!(plan.stop_signal, StopSignal::Int);
+        // Since SDK 11, dotnet watch handles SIGINT only when stdin is a terminal.
+        assert_eq!(plan.stdin, ChildStdin::Terminal);
         assert_eq!(
             plan.ready,
             ReadySpec {
@@ -222,6 +232,7 @@ mod tests {
             [
                 "dotnet",
                 "watch",
+                "--non-interactive",
                 "--project",
                 "src/Api",
                 "run",
@@ -253,6 +264,7 @@ mod tests {
         );
         assert_eq!(plan.reload, ReloadMode::NoReload);
         assert_eq!(plan.stop_signal, StopSignal::Int);
+        assert_eq!(plan.stdin, ChildStdin::Null);
         Ok(())
     }
 

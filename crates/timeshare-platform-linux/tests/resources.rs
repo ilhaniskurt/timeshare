@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use timeshare_app::ports::process::{ProcessSpawner, ResolvedLaunch};
 use timeshare_app::ports::telemetry::ResourceProbe;
+use timeshare_app::runtime::ChildStdin;
 use timeshare_app::testing::TestResult;
 use timeshare_platform_linux::resources::LinuxResourceProbe;
 use timeshare_platform_linux::spawn::LinuxSpawner;
@@ -54,6 +55,7 @@ fn wait_child_reports_usage() -> TestResult {
         ],
         cwd: dir.path().to_path_buf(),
         env: BTreeMap::new(),
+        stdin: ChildStdin::Null,
     };
     let sp = LinuxSpawner::new();
     let child = sp.spawn_child(&launch, &dir.path().join("busy.log"))?;

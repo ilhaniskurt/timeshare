@@ -12,7 +12,8 @@ use timeshare_app::config::{ReadyOverride, ServiceConfig, Toggle};
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::runtime::{
-    LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, RuntimeRegistry, StopSignal,
+    ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, RuntimeRegistry,
+    StopSignal,
 };
 use timeshare_app::testing::{TestResult, World};
 use timeshare_app::usecases::launch::render_launch;
@@ -22,7 +23,8 @@ use timeshare_domain::guard::LaunchSignature;
 use timeshare_domain::ids::{ProjectId, ServiceName};
 use timeshare_domain::instance::Instance;
 
-/// Runtime `"stub"`: templated argv, three env keys and an insecure Http check.
+/// Runtime `"stub"`: templated argv, three env keys, an insecure Http check and a
+/// terminal stdin.
 struct Stub;
 
 impl RuntimeAdapter for Stub {
@@ -51,6 +53,7 @@ impl RuntimeAdapter for Stub {
             },
             port_conflict_patterns: Vec::new(),
             stop_signal: StopSignal::Term,
+            stdin: ChildStdin::Terminal,
         })
     }
     fn launch_signatures(&self, _: &ServiceConfig, _: &Path) -> Vec<LaunchSignature> {
@@ -131,6 +134,19 @@ fn argv_order_and_env_precedence_when_capability_off() -> TestResult {
         ]
     );
     assert_eq!(env, vec!["A=plan", "B=svc", "C=without"]);
+    Ok(())
+}
+
+#[test]
+fn the_plan_stdin_reaches_the_launch() -> TestResult {
+    let (_world, deps, inst) = setup(web())?;
+    let cfg = deps
+        .config
+        .load(Path::new(MAIN), &deps.runtimes)?
+        .ok_or("no config for the checkout")?
+        .config;
+    let (l, _) = render_launch(&deps, &cfg, &web(), &inst, &peers())?;
+    assert_eq!(l.stdin, ChildStdin::Terminal);
     Ok(())
 }
 

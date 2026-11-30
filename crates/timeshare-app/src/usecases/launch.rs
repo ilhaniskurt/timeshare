@@ -61,6 +61,7 @@ pub fn render_launch(
         argv,
         cwd: plan.cwd.clone(),
         env,
+        stdin: plan.stdin,
     };
     Ok((launch, plan))
 }

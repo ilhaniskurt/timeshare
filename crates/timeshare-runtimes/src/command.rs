@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use timeshare_app::config::ServiceConfig;
 use timeshare_app::runtime::{
-    LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
+    ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
 };
 use timeshare_domain::fingerprint::ReloadMode;
 use timeshare_domain::guard::{LaunchSignature, TokenPattern};
@@ -67,6 +67,7 @@ impl RuntimeAdapter for CommandRuntime {
             },
             port_conflict_patterns: Vec::new(),
             stop_signal: StopSignal::Term,
+            stdin: ChildStdin::Null,
         })
     }
 
