@@ -8,6 +8,8 @@ use std::io::{self, Write};
 use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
+
+use crate::output::say;
 use std::thread::{self, ThreadId};
 
 /// Alternate screen, mouse reports (normal tracking, SGR coordinates), cursor hidden.
@@ -60,7 +62,45 @@ fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = write_all(LEAVE);
         let _ = disable_raw_mode();
+        say(&deferred_text(&take_deferred()));
     }
+}
+
+fn thread_name() -> String {
+    thread::current().name().unwrap_or("unnamed").to_owned()
+}
+
+/// Adds `entry` to `list` unless it holds [`DEFERRED_MAX`] already; the last entry then says
+/// that more came.
+fn push_bounded(list: &mut Vec<String>, entry: String) {
+    if list.len() < DEFERRED_MAX {
+        list.push(entry);
+    } else if list.len() == DEFERRED_MAX {
+        list.push("more panics of other threads followed".to_owned());
+    }
+}
+
+fn defer_panic(thread: &str, info: &str) {
+    if let Ok(mut list) = DEFERRED.lock() {
+        push_bounded(&mut list, format!("thread '{thread}': {info}"));
+    }
+}
+
+/// The deferred texts, and the list empty again.
+pub(crate) fn take_deferred() -> Vec<String> {
+    DEFERRED
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut list| std::mem::take(&mut *list))
+}
+
+/// What goes on stderr after the restore: each text, as the panic hook prints it.
+fn deferred_text(texts: &[String]) -> String {
+    texts.iter().fold(String::new(), |mut out, text| {
+        out.push_str("timeshare: a panic while the viewer was open: ");
+        out.push_str(text);
+        out.push('\n');
+        out
+    })
 }
 
 thread_local! {
@@ -74,6 +114,13 @@ pub(crate) fn mark_viewer_thread() {
     VIEWER_THREAD.with(|mark| mark.set(true));
 }
 
+/// The most panics of other threads that wait for the restore: the rest are counted.
+const DEFERRED_MAX: usize = 8;
+
+/// The texts of the panics of threads that are none of the viewer's, kept while the screen
+/// is up and printed on stderr after it is restored.
+static DEFERRED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// What the hook does with a panic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
@@ -83,6 +130,9 @@ enum Verdict {
     RestoreAndPrint,
     /// Keep the text for the guard of the thread; print nothing over the screen.
     Keep,
+    /// A thread that is none of the viewer's (a library's): keep the text and print it after
+    /// the screen is restored. The thread, and the viewer, go on as they would.
+    Defer,
 }
 
 /// What to do with a panic: it depends on whether the screen is up, and on which thread.
@@ -94,7 +144,7 @@ fn verdict(screen_up: bool, main_thread: bool, viewer_thread: bool) -> Verdict {
     } else if viewer_thread {
         Verdict::Keep
     } else {
-        Verdict::Print
+        Verdict::Defer
     }
 }
 
@@ -115,6 +165,7 @@ fn install_hook() {
                     previous(info);
                 }
                 Verdict::Keep => keep_panic(id, info.to_string()),
+                Verdict::Defer => defer_panic(&thread_name(), &info.to_string()),
             }
         }));
     });
@@ -160,9 +211,34 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_on_a_viewer_thread_is_kept_and_any_other_prints() {
+    fn a_panic_on_a_viewer_thread_is_kept_and_any_other_is_deferred_while_the_screen_is_up() {
         assert_eq!(verdict(true, false, true), Verdict::Keep);
-        assert_eq!(verdict(true, false, false), Verdict::Print);
+        assert_eq!(verdict(true, false, false), Verdict::Defer);
+        // With the screen down every panic prints at once.
+        assert_eq!(verdict(false, false, false), Verdict::Print);
+    }
+
+    #[test]
+    fn at_most_eight_texts_wait_and_the_last_one_says_that_more_came() {
+        let mut list = Vec::new();
+        for n in 0..20 {
+            push_bounded(&mut list, format!("panic {n}"));
+        }
+        assert_eq!(list.len(), DEFERRED_MAX + 1);
+        assert_eq!(list[0], "panic 0");
+        assert_eq!(list[DEFERRED_MAX - 1], "panic 7");
+        assert!(list[DEFERRED_MAX].contains("more panics"), "{list:?}");
+    }
+
+    #[test]
+    fn the_deferred_text_is_one_line_for_each_panic() {
+        let text = deferred_text(&["thread 'a': boom".into(), "thread 'b': bang".into()]);
+        assert_eq!(
+            text,
+            "timeshare: a panic while the viewer was open: thread 'a': boom\n\
+             timeshare: a panic while the viewer was open: thread 'b': bang\n"
+        );
+        assert_eq!(deferred_text(&[]), "");
     }
 
     #[expect(
@@ -266,21 +342,49 @@ mod tests {
         Ok(())
     }
 
-    /// With the screen up, a panic on a thread that is not the viewer's is not swallowed:
-    /// nothing is kept for it.
+    /// With the screen up, a panic on a thread that is not the viewer's is not kept for a
+    /// guard: it waits, with the name of the thread, for the restore.
     #[test]
-    fn a_panic_on_another_thread_is_not_kept_while_the_screen_is_up() -> Result<(), String> {
+    fn a_panic_on_another_thread_waits_for_the_restore_while_the_screen_is_up() -> Result<(), String>
+    {
         let _up = screen_up();
+        let _ = take_deferred();
 
-        let kept = thread::spawn(|| {
-            let caught = catch_unwind(AssertUnwindSafe(|| boom("some other test")));
-            assert!(caught.is_err());
-            take_other_panic()
-        })
-        .join()
-        .map_err(|_| "the thread panicked outside its guard")?;
+        let kept = thread::Builder::new()
+            .name("a-library".into())
+            .spawn(|| {
+                let caught = catch_unwind(AssertUnwindSafe(|| boom("from a library")));
+                assert!(caught.is_err());
+                take_other_panic()
+            })
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "the thread panicked outside its guard")?;
 
         assert_eq!(kept, None);
+        let deferred = take_deferred();
+        assert_eq!(deferred.len(), 1, "{deferred:?}");
+        assert!(deferred[0].contains("thread 'a-library'"), "{deferred:?}");
+        assert!(deferred[0].contains("from a library"), "{deferred:?}");
+        assert_eq!(take_deferred().len(), 0, "taken once");
+        Ok(())
+    }
+
+    /// The screen is down: a panic prints and defers nothing.
+    #[test]
+    fn a_panic_with_the_screen_down_defers_nothing() -> Result<(), String> {
+        let _lock = HOOK_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        install_hook();
+        let _ = take_deferred();
+
+        let caught = thread::spawn(|| catch_unwind(AssertUnwindSafe(|| boom("printed"))).is_err())
+            .join()
+            .map_err(|_| "the thread panicked outside its guard")?;
+
+        assert!(caught);
+        assert_eq!(take_deferred().len(), 0);
         Ok(())
     }
 }

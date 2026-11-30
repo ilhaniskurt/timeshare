@@ -20,6 +20,7 @@ use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 use timeshare_app::deps::Deps;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -85,6 +86,7 @@ async fn event_loop(deps: Deps, cwd: PathBuf) -> Ended {
     let mut model = Model::new((columns, rows), clock.now());
     let mut terminal = first_frame(terminal, &mut model)?;
     crash_for_the_test("1");
+    crash_a_stranger_for_the_test();
 
     let (sender, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     let mailbox = Mailbox::new(sender);
@@ -255,6 +257,23 @@ fn wait_for_the_terminal() -> Option<String> {
         }
         Err(Errno::EINTR) => None,
         Err(e) => Some(format!("cannot watch the terminal: {e}")),
+    }
+}
+
+/// With `TIMESHARE_TEST_VIEW_PANIC=thread`, starts a thread of no viewer module that panics
+/// (as a thread of a library does): the viewer goes on and the text comes after the restore.
+#[expect(
+    clippy::panic,
+    reason = "the pty test of the deferred panic text needs a panic on a thread that the viewer did not start"
+)]
+fn crash_a_stranger_for_the_test() {
+    if cfg!(debug_assertions)
+        && std::env::var_os("TIMESHARE_TEST_VIEW_PANIC").is_some_and(|v| v == "thread")
+    {
+        thread::Builder::new()
+            .name("stranger".into())
+            .spawn(|| panic!("TIMESHARE_TEST_VIEW_PANIC is thread"))
+            .ok();
     }
 }
 

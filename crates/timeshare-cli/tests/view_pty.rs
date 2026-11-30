@@ -790,3 +790,33 @@ fn a_panic_on_the_input_thread_ends_the_viewer_restored_with_the_message() -> Te
     );
     Ok(())
 }
+
+/// A panic on a thread that the viewer did not start (a library's) does not end the viewer
+/// and is not printed over the screen: it comes on the normal screen, after the restore.
+#[cfg(debug_assertions)]
+#[test]
+fn a_panic_on_a_stranger_thread_prints_after_the_restore() -> TestResult {
+    let world = world(FAST)?;
+    let pty = Pty::start(
+        &world,
+        &["view"],
+        &[("TIMESHARE_TEST_VIEW_PANIC", "thread")],
+    )?;
+    pty.wait_text("press u")?;
+    assert!(!pty.ended(), "the viewer goes on");
+
+    pty.send(b"q")?;
+
+    assert_eq!(pty.exit_code(QUIT)?, 0);
+    assert_restored(&pty)?;
+    let raw = pty.raw();
+    let text = b"TIMESHARE_TEST_VIEW_PANIC is thread";
+    let at = rfind(&raw, text).ok_or("the text of the panic never came")?;
+    let leave = rfind(&raw, b"\x1b[?1049l").ok_or("no leave")?;
+    assert!(at > leave, "the text came over the screen, not after it");
+    assert!(
+        after_leave(&pty)?.contains("stranger"),
+        "the thread is named"
+    );
+    Ok(())
+}

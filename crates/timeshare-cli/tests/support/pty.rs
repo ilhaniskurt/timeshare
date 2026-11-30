@@ -342,11 +342,14 @@ impl Pty {
         Ok(fs::read_to_string(file)?.trim().parse()?)
     }
 
-    /// Waits until the binary has read what was sent: no byte is left in the input of the
-    /// terminal.
+    /// Waits until no byte is left in the input of the terminal. The kernel hands a write to
+    /// the master to the slave a moment later, so a first wait of up to 200 ms looks for the
+    /// bytes to show (it ends at once when they do); if the binary has read them already, that
+    /// first wait runs out and the second one ends at once. After it the input is empty, but
+    /// the bytes may be read and not yet parsed: a test must not need more than that.
     #[track_caller]
     pub(crate) fn wait_input_taken(&self) -> TestResult {
-        let taken = || {
+        let waiting = || {
             let mut waiting: libc::c_int = 0;
             // SAFETY: the slave is open and `waiting` is an int, as FIONREAD wants.
             unsafe {
@@ -355,9 +358,10 @@ impl Pty {
                     &raw mut waiting,
                 )
             }
-            .is_ok_and(|_| waiting == 0)
+            .map_or(0, |_| waiting)
         };
-        if wait_for(SHOW, taken) {
+        wait_for(Duration::from_millis(200), || waiting() > 0);
+        if wait_for(SHOW, || waiting() == 0) {
             return Ok(());
         }
         Err("the binary did not read its input".into())
