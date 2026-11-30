@@ -1,0 +1,304 @@
+//! `timeshare up [service…]`, and the service lines and errors that `restart` shares.
+
+use super::{Call, Ctx, HolderView, holders_text, names};
+use crate::args::UpArgs;
+use crate::output::{Done, error_text, hint_lines, lines_text};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use timeshare_app::deps::Deps;
+use timeshare_app::error::AppError;
+use timeshare_app::usecases::take::Take;
+use timeshare_app::usecases::up::{ServiceReport, UpAction, UpReport, UpRequest, up};
+use timeshare_domain::instance::ReadinessOutcome;
+use timeshare_domain::resolution::{MismatchReport, Mode};
+
+/// `up` as JSON.
+#[derive(Serialize)]
+pub(crate) struct UpView {
+    services: Vec<ServiceView>,
+}
+
+/// One service of an `up` or `restart`, as JSON.
+#[derive(Serialize)]
+pub(crate) struct ServiceView {
+    service: String,
+    instance: String,
+    url: String,
+    port: u16,
+    action: &'static str,
+    /// The groups that differ, for `joined_despite_mismatch`.
+    mismatch: Option<Vec<String>>,
+    readiness: Option<&'static str>,
+    holders: Vec<HolderView>,
+    capabilities: BTreeMap<String, bool>,
+    stale: Option<Vec<String>>,
+    warnings: Vec<String>,
+}
+
+impl From<&ServiceReport> for ServiceView {
+    fn from(r: &ServiceReport) -> Self {
+        let (action, mismatch) = match &r.action {
+            UpAction::Joined => ("joined", None),
+            UpAction::JoinedDespiteMismatch { groups } => {
+                ("joined_despite_mismatch", Some(groups.clone()))
+            }
+            UpAction::Started => ("started", None),
+            UpAction::RestartedCrashed | UpAction::Restarted => ("restarted", None),
+        };
+        Self {
+            service: r.service.0.clone(),
+            instance: r.instance.0.clone(),
+            url: r.url.clone(),
+            port: r.port,
+            action,
+            mismatch,
+            readiness: r.readiness.map(ReadinessOutcome::word),
+            holders: r.holders.iter().map(HolderView::from).collect(),
+            capabilities: r
+                .capabilities
+                .iter()
+                .map(|(cap, on)| (cap.0.clone(), *on))
+                .collect(),
+            stale: r.stale.clone(),
+            warnings: r.warnings.clone(),
+        }
+    }
+}
+
+pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
+    let mode = args.mode();
+    let result = args.take.take().and_then(|take| {
+        let options = UpOptions {
+            mode,
+            shared_deps: args.shared_deps,
+            take,
+            note: args.note,
+        };
+        view(&ctx.deps, &request(&ctx.call(), &args.services, options))
+    });
+    ctx.emit_with(&result, human, up_error_text)
+}
+
+/// What an `up` asks for besides its services.
+pub(crate) struct UpOptions {
+    pub mode: Mode,
+    pub shared_deps: bool,
+    pub take: Take,
+    pub note: Option<String>,
+}
+
+/// The `up` request of `call` for `services` (every enabled service when empty).
+pub(crate) fn request(call: &Call<'_>, services: &[String], options: UpOptions) -> UpRequest {
+    UpRequest {
+        cwd: call.cwd.to_path_buf(),
+        services: names(services),
+        mode: options.mode,
+        shared_deps: options.shared_deps,
+        take: options.take,
+        note: options.note,
+        hint: call.hint.clone(),
+    }
+}
+
+/// Runs `up` and returns its JSON view.
+pub(crate) fn view(deps: &Deps, req: &UpRequest) -> Result<UpView, AppError> {
+    up(deps, req).map(|r: UpReport| UpView {
+        services: r.services.iter().map(ServiceView::from).collect(),
+    })
+}
+
+fn human(v: &UpView) -> String {
+    let lines: Vec<String> = v.services.iter().map(service_text).collect();
+    lines.join("\n")
+}
+
+/// `api  https://localhost:7078  ready  joined · holders: you · pay: on`, then one
+/// `  warning: …` line per warning.
+pub(crate) fn service_text(s: &ServiceView) -> String {
+    let action = match &s.mismatch {
+        Some(groups) => format!("joined despite mismatch ({})", groups.join(", ")),
+        None => s.action.to_owned(),
+    };
+    let readiness = s.readiness.unwrap_or("starting");
+    let mut parts = vec![format!("{}  {}  {readiness}  {action}", s.service, s.url)];
+    if !s.holders.is_empty() {
+        parts.push(format!("holders: {}", holders_text(&s.holders)));
+    }
+    if !s.capabilities.is_empty() {
+        let caps: Vec<String> = s
+            .capabilities
+            .iter()
+            .map(|(cap, on)| format!("{cap}: {}", if *on { "on" } else { "off" }))
+            .collect();
+        parts.push(caps.join(", "));
+    }
+    let mut lines = vec![parts.join(" · ")];
+    if let Some(groups) = &s.stale {
+        lines.push(format!("  warning: stale: {}", groups.join(", ")));
+    }
+    lines.extend(s.warnings.iter().map(|w| format!("  warning: {w}")));
+    lines.join("\n")
+}
+
+/// [`error_text`], plus the candidates of a mismatch and the log tail of a failed
+/// readiness. The hint commands come last.
+pub(crate) fn up_error_text(e: &AppError) -> String {
+    let mut lines = vec![format!("timeshare: {e}")];
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only two `AppError` variants carry extra lines; every other one, also a new one, has the common text"
+    )]
+    match e {
+        AppError::Unresolved { reports, .. } => lines.extend(candidate_lines(reports)),
+        AppError::Readiness {
+            outcome, log_tail, ..
+        } => lines.extend(readiness_lines(*outcome, log_tail)),
+        _ => return error_text(e),
+    }
+    lines.extend(hint_lines(e));
+    lines_text(&lines)
+}
+
+/// One line per instance that differs, then the notes of its holders.
+fn candidate_lines(reports: &[MismatchReport]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for r in reports {
+        for c in &r.candidates {
+            lines.push(format!(
+                "  {}: {} differs in {}",
+                r.service.0,
+                c.instance.0,
+                c.groups.join(", ")
+            ));
+            let notes = c.notes.iter();
+            lines.extend(notes.map(|(label, note)| format!("    {label}: \"{note}\"")));
+        }
+    }
+    lines
+}
+
+fn readiness_lines(outcome: ReadinessOutcome, log_tail: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if outcome == ReadinessOutcome::TimedOut {
+        lines.push("  a retry on another port may be running; check timeshare ls".to_owned());
+    }
+    if !log_tail.is_empty() {
+        lines.push("  log:".to_owned());
+    }
+    let plain = log_tail.iter().map(strip_ansi_escapes::strip_str);
+    lines.extend(plain.map(|line| format!("    {line}")));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timeshare_app::usecases::claims_view::HolderLine;
+    use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+    use timeshare_domain::resolution::MismatchEntry;
+    use timeshare_domain::session::{HolderKind, Liveness};
+
+    fn holder(label: &str, note: Option<&str>, is_caller: bool) -> HolderLine {
+        HolderLine {
+            label: label.into(),
+            session_id: label.into(),
+            kind: HolderKind::Agent,
+            liveness: Liveness::Live,
+            note: note.map(str::to_owned),
+            mismatch: None,
+            is_caller,
+        }
+    }
+
+    fn report(action: UpAction) -> ServiceReport {
+        ServiceReport {
+            service: ServiceName("api".into()),
+            instance: InstanceId("demo.api.1.0".into()),
+            url: "https://localhost:7078".into(),
+            port: 7078,
+            action,
+            readiness: Some(ReadinessOutcome::Answered),
+            holders: vec![
+                holder("me", None, true),
+                holder("s-ab12", Some("editing map SSE"), false),
+            ],
+            capabilities: BTreeMap::from([(CapabilityName("upstream".into()), true)]),
+            stale: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn service_line_is_pinned() {
+        let line = service_text(&ServiceView::from(&report(UpAction::Joined)));
+        assert_eq!(
+            line,
+            "api  https://localhost:7078  ready  joined · holders: you, s-ab12 \"editing map SSE\" · upstream: on"
+        );
+    }
+
+    #[test]
+    fn mismatch_join_listening_no_caps_and_warnings() {
+        let mut r = report(UpAction::JoinedDespiteMismatch {
+            groups: vec!["deps".into(), "other".into()],
+        });
+        r.readiness = Some(ReadinessOutcome::Listening);
+        r.capabilities.clear();
+        r.holders.truncate(1);
+        r.warnings = vec!["listening but not answering yet".into()];
+        assert_eq!(
+            service_text(&ServiceView::from(&r)),
+            "api  https://localhost:7078  listening  joined despite mismatch (deps, other) \
+             · holders: you\n  warning: listening but not answering yet"
+        );
+    }
+
+    #[test]
+    fn mismatch_error_lists_candidates_notes_then_hints() {
+        let e = AppError::Unresolved {
+            reports: vec![MismatchReport {
+                service: ServiceName("api".into()),
+                candidates: vec![MismatchEntry {
+                    instance: InstanceId("demo.api.2.0".into()),
+                    groups: vec!["deps".into()],
+                    notes: vec![("s-ab12".into(), "editing map SSE".into())],
+                }],
+            }],
+            requested: vec![ServiceName("api".into())],
+        };
+        assert_eq!(
+            up_error_text(&e),
+            "timeshare: running instances differ from this checkout: api\n\
+             \x20 api: demo.api.2.0 differs in deps\n\
+             \x20   s-ab12: \"editing map SSE\"\n\
+             \x20 try: timeshare up api --shared\n\
+             \x20 try: timeshare up api --here\n"
+        );
+        assert_eq!(e.exit_code(), 10);
+    }
+
+    #[test]
+    fn timed_out_error_mentions_a_possible_retry_and_the_log() {
+        let e = AppError::Readiness {
+            service: ServiceName("api".into()),
+            outcome: ReadinessOutcome::TimedOut,
+            log_tail: vec!["\x1b[31mboom\x1b[0m".into()],
+        };
+        assert_eq!(
+            up_error_text(&e),
+            "timeshare: api did not become ready: timed out\n\
+             \x20 a retry on another port may be running; check timeshare ls\n\
+             \x20 log:\n\
+             \x20   boom\n"
+        );
+        let exited = AppError::Readiness {
+            service: ServiceName("api".into()),
+            outcome: ReadinessOutcome::Exited { code: Some(1) },
+            log_tail: Vec::new(),
+        };
+        assert_eq!(
+            up_error_text(&exited),
+            "timeshare: api did not become ready: exited with code 1\n"
+        );
+    }
+}

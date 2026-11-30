@@ -1,0 +1,59 @@
+---
+name: timeshare-extend
+description: Map of the timeshare codebase and step lists for changing it. Use this before you add or change a CLI command, an MCP tool, an exit code or error, a timeshare.toml key, a user config key or env var, a runtime adapter, a fingerprinter, a field in a stored or widely built struct, or anything the README or the plugin skill documents. Also use it when you need to know where something lives (state dir, config loading, join resolution, supervisor, guard, hooks) before you plan or design a feature.
+---
+
+# timeshare: where things live and how to extend it
+
+Read `AGENTS.md` first for the layer rules. Use Serena (`s.lsp.find_symbol`,
+`s.lsp.find_referencing_symbols`) to follow the names below. They are stable symbol names, not
+line numbers.
+
+## Map
+
+| Concern | Where |
+| --- | --- |
+| CLI arguments | `crates/timeshare-cli/src/args.rs`: `UserCommand`, `UserCommand::name`, `EdgeCommand` |
+| Command dispatch, JSON envelope, telemetry per command | `crates/timeshare-cli/src/commands/mod.rs`: `run_command`, `Ctx`, `record_command`; one file per command in `commands/` |
+| Composition root (real adapters, settings, state dir) | `crates/timeshare-cli/src/compose.rs`: `deps_for`, `schema_policy`, `state_dir`, `settings` |
+| MCP server and its tools | `crates/timeshare-cli/src/mcp.rs`: `impl TimeshareMcp` (one method per tool), `*Params` structs, `INSTRUCTIONS` |
+| Hook entry (Claude Code hooks) | `crates/timeshare-cli/src/hook.rs`; logic in `timeshare-app/src/usecases/session_hooks.rs` |
+| Supervisor process (`__supervise`) | `crates/timeshare-cli/src/supervise.rs` (tokio edge), logic in `timeshare-app/src/usecases/supervise/` |
+| `dev` viewer | `crates/timeshare-cli/src/dev/` |
+| `update` / release download | `crates/timeshare-cli/src/release.rs` (tokio edge), `timeshare-app/src/usecases/update.rs` |
+| Use cases | `crates/timeshare-app/src/usecases/<name>.rs` |
+| Ports (traits) and `Deps` | `crates/timeshare-app/src/ports/`, `crates/timeshare-app/src/deps.rs` (`Deps`, `Settings`) |
+| Errors and exit codes | `crates/timeshare-app/src/error.rs`: `AppError::exit_code`, `AppError::code` |
+| Env var names | `crates/timeshare-app/src/ports/session.rs`, module `env` |
+| Join / mismatch rule | `crates/timeshare-domain/src/resolution.rs`: `resolve`, `here` |
+| Launch guard (denies direct `npm run dev` etc.) | `crates/timeshare-domain/src/guard.rs` |
+| Process identity, "may signal" | `crates/timeshare-domain/src/process.rs`: `may_signal` |
+| Project config (`timeshare.toml`) | types `timeshare-app/src/config.rs`, parsing `timeshare-infra/src/config_toml/` (`validate.rs`), JSON schema `timeshare-infra/src/schema.rs` → `schema/timeshare.schema.json` |
+| User config and env overrides | `timeshare-infra/src/user_config.rs` (`apply_file`, `apply_env`) |
+| State store, schema version | `timeshare-infra/src/store_json.rs`, `timeshare-infra/src/fsx.rs` (`SCHEMA`, `guard_newer_schema`) |
+| Telemetry | `timeshare-domain/src/telemetry/`, `timeshare-app/src/telemetry.rs`, `timeshare-infra/src/telemetry_json.rs` |
+| Runtimes | `crates/timeshare-runtimes/src/` (`command`, `dotnet`, `npm`), `default_registry` in `lib.rs` |
+| Fingerprinters | `timeshare-infra/src/fingerprint_*.rs`, selection in `SelectingFingerprinter::new` |
+| Linux specifics | `crates/timeshare-platform-linux/src/` |
+| Plugin for Claude Code users | `plugin/` (skills `timeshare` and `init`, hooks, MCP config, shim, evals) |
+
+User directories at run time: state `TIMESHARE_STATE_DIR`, else `$XDG_STATE_HOME/timeshare`, else
+`~/.local/state/timeshare` (telemetry under `<state>/telemetry/`). User config
+`$XDG_CONFIG_HOME/timeshare/config.toml`, else `~/.config/timeshare/config.toml`.
+
+## Recipes
+
+Read the one that matches the change. Each lists every place that must change together. Earlier
+sessions missed the doc and plugin places most often.
+
+- New or changed CLI command, or MCP tool → `references/cli-command.md`
+- New error or exit code → `references/exit-code.md`
+- `timeshare.toml` key, user config key or env var → `references/config-key.md`
+- New runtime adapter or fingerprinter → `references/runtime-fingerprinter.md`
+- New field in a stored or widely built struct (`Instance`, `ExitInfo`, ...) → `references/struct-field.md`
+
+## Before you design
+
+Check that the design draft names real code. Earlier design drafts said `setsid` where the code
+uses `process_group`, and called a struct an enum. Look up each type and function the draft names
+with Serena before you show the draft to the user.

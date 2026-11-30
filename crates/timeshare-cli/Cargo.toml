@@ -1,0 +1,48 @@
+[package]
+name = "timeshare-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Share dev servers and watchers between Claude Code sessions (CLI, MCP server and plugin support)."
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["claude-code", "mcp", "dev-server", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "timeshare"
+path = "src/main.rs"
+
+[package.metadata.dist]
+dist = true
+
+[dependencies]
+timeshare-domain = { workspace = true }
+timeshare-app = { workspace = true }
+timeshare-runtimes = { workspace = true }
+timeshare-infra = { workspace = true }
+timeshare-platform-linux = { workspace = true }
+clap = { workspace = true, features = ["derive", "string"] }
+humantime = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+strip-ansi-escapes = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync"] }
+rmcp = { workspace = true }
+schemars = { workspace = true }
+axoupdater = { workspace = true }
+reqwest = { workspace = true }
+ureq = { workspace = true }
+
+[dev-dependencies]
+assert_cmd = { workspace = true }
+yaml-rust2 = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+timeshare-app = { workspace = true, features = ["testing"] }
+rmcp = { workspace = true, features = ["client", "transport-child-process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process"] }

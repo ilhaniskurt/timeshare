@@ -1,0 +1,567 @@
+//! `timeshare mcp`, driven by an rmcp client over the stdio of the real binary.
+//!
+//! Under Claude Code the server anchors to the nearest `claude` ancestor (the outer
+//! session). Each test uses one session only, so that is acceptable here.
+
+mod support;
+
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::TokioChildProcess;
+use rmcp::{ServiceError, ServiceExt};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use support::KillOnDrop;
+use tempfile::TempDir;
+use timeshare_app::ports::process::ProcessIdentityProbe;
+use timeshare_app::ports::store::StateStore;
+use timeshare_app::testing::{self, TestResult};
+use timeshare_domain::fingerprint::{Fingerprint, ReloadMode};
+use timeshare_domain::ids::{InstanceKey, ProjectId, ServiceName};
+use timeshare_domain::instance::{Instance, InstanceState};
+use timeshare_domain::time::Timestamp;
+use timeshare_infra::JsonStateStore;
+use timeshare_platform_linux::identity::LinuxIdentityProbe;
+
+const CONFIG: &str = r#"name = "demo"
+
+[services.web]
+runtime = "command"
+cmd = ["python3", "-I", "-m", "http.server", "{port}", "--bind", "127.0.0.1"]
+ready = { http = "/" }
+"#;
+
+type Client = RunningService<RoleClient, ()>;
+
+/// A state dir and a git repo with a `command`-runtime `timeshare.toml`.
+struct World {
+    state: TempDir,
+    repo: TempDir,
+    home: TempDir,
+}
+
+impl World {
+    #[track_caller]
+    fn new() -> TestResult<Self> {
+        Ok(Self {
+            state: TempDir::new()?,
+            repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), CONFIG)?))?,
+            home: TempDir::new()?,
+        })
+    }
+
+    #[track_caller]
+    fn root(&self) -> TestResult<PathBuf> {
+        Ok(fs::canonicalize(self.repo.path())?)
+    }
+
+    /// `timeshare mcp` in `cwd` with the clean environment and the Claude Code variables
+    /// that an MCP server gets.
+    fn server(&self, cwd: &Path) -> StdCommand {
+        let mut cmd = support::timeshare(
+            self.home.path(),
+            self.state.path(),
+            cwd,
+            &support::host_path(),
+        );
+        cmd.arg("mcp")
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SESSION_ID", "mcp-test");
+        cmd
+    }
+
+    /// `timeshare mcp` in the repo, connected to an rmcp client.
+    async fn client(&self) -> TestResult<Client> {
+        let cmd = tokio::process::Command::from(self.server(self.repo.path()));
+        Ok(().serve(TokioChildProcess::new(cmd)?).await?)
+    }
+
+    /// Writes an instance of `web` (ordinal 0, this checkout) into the state dir.
+    #[track_caller]
+    fn put_web(&self, state: InstanceState, supervisor: Option<u32>) -> TestResult<Instance> {
+        let root = self.root()?;
+        let project = ProjectId::derive("demo", &fs::canonicalize(root.join(".git"))?);
+        let supervisor = supervisor
+            .map(|pid| LinuxIdentityProbe::new().current(pid))
+            .map(|identity| identity.ok_or("the supervisor has no identity"))
+            .transpose()?;
+        let key = InstanceKey {
+            project,
+            service: ServiceName("web".into()),
+            checkout: root,
+            ordinal: 0,
+        };
+        let id = key.id();
+        let fp = Fingerprint {
+            full: "f".into(),
+            groups: BTreeMap::from([("other".to_owned(), "f".to_owned())]),
+        };
+        let inst = Instance {
+            state,
+            port: 20500,
+            url: "http://localhost:20500".into(),
+            fingerprint_at_start: fp,
+            reload: ReloadMode::NoReload,
+            log_path: self.state.path().join("logs").join(format!("{}.log", id.0)),
+            supervisor,
+            ..testing::instance(key, Timestamp(1))
+        };
+        self.store().put_instance(&inst)?;
+        Ok(inst)
+    }
+
+    fn store(&self) -> JsonStateStore {
+        JsonStateStore::new(self.state.path().to_path_buf())
+    }
+}
+
+/// Calls `tool`: the answer of the server, or its protocol error. The outer error is a
+/// mistake of the test (`args` is not an object).
+async fn call_raw(
+    client: &Client,
+    tool: &str,
+    args: Value,
+) -> TestResult<Result<CallToolResult, ServiceError>> {
+    let Value::Object(args) = args else {
+        return Err("arguments must be an object".into());
+    };
+    Ok(client
+        .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(args))
+        .await)
+}
+
+/// Calls `tool` and returns whether the result is a tool error, and the envelope.
+async fn call(client: &Client, tool: &str, args: Value) -> TestResult<(bool, Value)> {
+    let result = call_raw(client, tool, args).await??;
+    let [ContentBlock::Text(text)] = result.content.as_slice() else {
+        return Err(format!("expected one text content: {result:?}").into());
+    };
+    let envelope: Value = serde_json::from_str(&text.text)?;
+    Ok((result.is_error == Some(true), envelope))
+}
+
+async fn tool_names(client: &Client) -> TestResult<Vec<String>> {
+    let mut names: Vec<String> = client
+        .list_all_tools()
+        .await?
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+#[tokio::test]
+async fn lists_exactly_nine_tools() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    assert_eq!(
+        tool_names(&client).await?,
+        [
+            "doctor", "events", "hold", "leave", "logs", "ls", "note", "restart", "up"
+        ]
+    );
+    let tools = client.list_all_tools().await?;
+    assert!(
+        tools
+            .iter()
+            .all(|t| t.description.as_deref().is_some_and(|d| !d.is_empty())),
+        "every tool has a description"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_tool_has_install_field() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let (is_error, env) = call(&client, "doctor", json!({})).await?;
+    assert!(!is_error, "{env}");
+    let data = &env["data"];
+    assert!(
+        data["install"].is_string() || data["install_error"].is_string(),
+        "{env}"
+    );
+    assert!(
+        data["binary"]
+            .as_str()
+            .ok_or("binary is not a string")?
+            .ends_with("timeshare"),
+        "{env}"
+    );
+    assert_eq!(data["state_schema"], 1);
+    client.cancel().await?;
+    Ok(())
+}
+
+/// The same failed report as `doctor --json`: the error next to the data.
+#[tokio::test]
+async fn doctor_tool_with_invalid_config_is_a_tool_error_with_data() -> TestResult {
+    let world = World::new()?;
+    let dir = TempDir::new()?;
+    fs::write(dir.path().join("timeshare.toml"), "name = ")?;
+    let client = world.client().await?;
+    let (is_error, env) = call(&client, "doctor", json!({"cwd": dir.path()})).await?;
+    assert!(is_error, "{env}");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["code"], "config_error");
+    assert_eq!(env["exit_code"], 3);
+    assert!(env["error"]["message"].is_string(), "{env}");
+    assert!(env["data"]["config"].is_null(), "{env}");
+    assert!(env["data"]["config_error"].is_string(), "{env}");
+    assert!(env["data"]["state_dir"].is_string(), "{env}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_tool_reports_another_schema_once_and_ls_refuses() -> TestResult {
+    let world = World::new()?;
+    let dir = world.state.path().join("instances");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("future.json"), r#"{"schema":2,"value":{}}"#)?;
+    let client = world.client().await?;
+
+    let (is_error, env) = call(&client, "doctor", json!({})).await?;
+    assert!(!is_error, "{env}");
+    let warnings: Vec<&str> = env["data"]["warnings"]
+        .as_array()
+        .ok_or("warnings is not an array")?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.contains("schema version 2"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{env}");
+    assert!(warnings[0].contains("future.json"), "{env}");
+
+    let (is_error, env) = call(&client, "ls", json!({})).await?;
+    assert!(is_error, "{env}");
+    assert_eq!(env["code"], "state_schema");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dev_is_not_a_tool() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    assert!(!tool_names(&client).await?.iter().any(|n| n == "dev"));
+    assert!(call_raw(&client, "dev", json!({})).await?.is_err());
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ls_returns_envelope() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let (is_error, env) = call(&client, "ls", json!({})).await?;
+    assert!(!is_error);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["code"], "ok");
+    assert_eq!(env["exit_code"], 0);
+    assert_eq!(env["error"], Value::Null);
+    assert_eq!(env["data"]["instances"], json!([]));
+    client.cancel().await?;
+    Ok(())
+}
+
+/// `ls` through a server started in `cwd` with `CLAUDE_PROJECT_DIR=project_dir`; the
+/// number of instances it sees.
+async fn instances_seen(world: &World, cwd: &Path, project_dir: &Path) -> TestResult<usize> {
+    let mut cmd = tokio::process::Command::from(world.server(cwd));
+    cmd.env("CLAUDE_PROJECT_DIR", project_dir);
+    let client = ().serve(TokioChildProcess::new(cmd)?).await?;
+    let (is_error, env) = call(&client, "ls", json!({})).await?;
+    assert!(!is_error, "{env}");
+    let count = env["data"]["instances"]
+        .as_array()
+        .ok_or("instances is not an array")?
+        .len();
+    client.cancel().await?;
+    Ok(count)
+}
+
+#[tokio::test]
+async fn claude_project_dir_is_the_server_cwd() -> TestResult {
+    let world = World::new()?;
+    world.put_web(InstanceState::Ready, None)?;
+    let elsewhere = TempDir::new()?;
+    assert_eq!(
+        instances_seen(&world, elsewhere.path(), world.repo.path()).await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bad_claude_project_dir_falls_back_to_the_cwd() -> TestResult {
+    let world = World::new()?;
+    world.put_web(InstanceState::Ready, None)?;
+    let missing = world.home.path().join("no-such-dir");
+    for bad in [Path::new(""), Path::new("relative/dir"), missing.as_path()] {
+        // Started in the repo: a used bad value would lose the project.
+        assert_eq!(
+            instances_seen(&world, world.repo.path(), bad).await?,
+            1,
+            "{bad:?}"
+        );
+    }
+    // Started elsewhere, the cwd is not the project, so the bad value is not used.
+    let elsewhere = TempDir::new()?;
+    assert_eq!(instances_seen(&world, elsewhere.path(), &missing).await?, 0);
+    Ok(())
+}
+
+/// Kills the supervisors and child groups of every stored instance when it drops.
+struct KillStarted<'a>(&'a World);
+
+impl Drop for KillStarted<'_> {
+    fn drop(&mut self) {
+        for inst in self.0.store().instances().unwrap_or_default() {
+            if let Some(pgid) = inst.child_pgid {
+                kill_now(&format!("-{pgid}"));
+            }
+            if let Some(sup) = inst.supervisor {
+                kill_now(&sup.pid.to_string());
+            }
+        }
+    }
+}
+
+/// `kill -9` of a pid or of a group (`-pgid`). It cannot fail, so that `Drop` can use it.
+fn kill_now(target: &str) {
+    if let Err(e) = StdCommand::new("kill").args(["-9", "--", target]).status() {
+        eprintln!("kill -9 {target}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn up_with_cwd_uses_that_worktree() -> TestResult {
+    let world = World::new()?;
+    let worktree = world.home.path().join("wt");
+    let dir = worktree.to_str().ok_or("the worktree path is not UTF-8")?;
+    support::git(
+        world.repo.path(),
+        &["worktree", "add", "-q", "-b", "wt", dir],
+    )?;
+    let worktree = fs::canonicalize(&worktree)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+
+    for bad in ["relative/dir", "/no/such/dir"] {
+        let (is_error, env) = call(&client, "up", json!({"services": ["web"], "cwd": bad})).await?;
+        assert!(is_error, "{env}");
+        assert_eq!(env["code"], "usage", "{env}");
+        assert!(
+            env["error"]["message"]
+                .as_str()
+                .ok_or("the error message is not a string")?
+                .contains("cwd")
+        );
+    }
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "mode": "here", "cwd": worktree}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let instances = world.store().instances()?;
+    assert_eq!(instances.len(), 1, "{instances:?}");
+    assert_eq!(instances[0].key.checkout, worktree);
+    let primary = InstanceKey {
+        checkout: world.root()?,
+        ..instances[0].key.clone()
+    };
+    assert_ne!(instances[0].id, primary.id());
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_mismatch_returns_code_mismatch_and_hints() -> TestResult {
+    let world = World::new()?;
+    // A live process stands in for the supervisor, so the instance counts as running.
+    let supervisor = KillOnDrop(StdCommand::new("sleep").arg("60").spawn()?);
+    let before = world.put_web(InstanceState::Ready, Some(supervisor.0.id()))?;
+    let client = world.client().await?;
+
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(is_error, "{env}");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["code"], "mismatch");
+    assert_eq!(env["exit_code"], 10);
+    assert_eq!(
+        env["error"]["hint_commands"],
+        json!(["timeshare up web --shared", "timeshare up web --here"])
+    );
+    // Nothing was started.
+    let instances = world.store().instances()?;
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].id, before.id);
+    assert_eq!(instances[0].state, InstanceState::Ready);
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logs_strips_ansi() -> TestResult {
+    let world = World::new()?;
+    let inst = world.put_web(InstanceState::Ready, None)?;
+    fs::create_dir_all(inst.log_path.parent().ok_or("the log path has no parent")?)?;
+    fs::write(&inst.log_path, "plain\n\x1b[31mred\x1b[0m\n")?;
+    let client = world.client().await?;
+
+    let (is_error, env) = call(&client, "logs", json!({"service": "web"})).await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(env["data"]["lines"], json!(["plain", "red"]));
+    let (_, raw) = call(
+        &client,
+        "logs",
+        json!({"service": "web", "raw": true, "lines": 5000}),
+    )
+    .await?;
+    assert_eq!(raw["data"]["lines"], json!(["plain", "\x1b[31mred\x1b[0m"]));
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn domain_error_is_tool_error_not_protocol_error() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let (is_error, env) = call(&client, "logs", json!({"service": "nosuch"})).await?;
+    assert!(is_error);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["code"], "not_found");
+    assert_eq!(env["exit_code"], 17);
+    assert!(
+        env["error"]["message"]
+            .as_str()
+            .ok_or("the error message is not a string")?
+            .contains("nosuch")
+    );
+    let (is_error, env) = call(&client, "hold", json!({"minutes": 61})).await?;
+    assert!(is_error);
+    assert_eq!(env["code"], "usage");
+    assert_eq!(env["exit_code"], 2);
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_errors_and_a_bad_mode_are_tool_errors() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    for (tool, message) in [
+        ("leave", "give services or all"),
+        ("note", "give text or clear"),
+    ] {
+        let (is_error, env) = call(&client, tool, json!({})).await?;
+        assert!(is_error, "{tool}: {env}");
+        assert_eq!(env["code"], "usage", "{tool}");
+        assert_eq!(env["error"]["message"], message, "{tool}");
+    }
+    let (is_error, env) = call(&client, "leave", json!({"services": ["web"], "all": true})).await?;
+    assert!(is_error);
+    assert_eq!(env["error"]["message"], "give services or all, not both");
+    let (is_error, env) = call(&client, "note", json!({"text": "hi", "clear": true})).await?;
+    assert!(is_error);
+    assert_eq!(env["error"]["message"], "give text or clear, not both");
+
+    let bogus = call_raw(&client, "up", json!({"mode": "bogus"})).await??;
+    assert_eq!(bogus.is_error, Some(true), "{bogus:?}");
+    let [ContentBlock::Text(text)] = bogus.content.as_slice() else {
+        return Err(format!("expected one text content: {bogus:?}").into());
+    };
+    assert!(
+        text.text.contains("mode"),
+        "the message names `mode`: {text:?}"
+    );
+    // The server is still there.
+    let (is_error, _) = call(&client, "ls", json!({})).await?;
+    assert!(!is_error);
+    client.cancel().await?;
+    Ok(())
+}
+
+/// Reads stdout lines into `lines` up to and including the response with `id`.
+#[track_caller]
+fn read_until_id(stdout: &mut impl BufRead, id: u64, lines: &mut Vec<String>) -> TestResult {
+    loop {
+        let mut line = String::new();
+        assert_ne!(stdout.read_line(&mut line)?, 0, "server closed stdout");
+        let done = serde_json::from_str::<Value>(&line).is_ok_and(|v| v["id"] == id);
+        lines.push(line);
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+#[test]
+fn stdout_carries_only_jsonrpc() -> TestResult {
+    let world = World::new()?;
+    let mut cmd = world.server(world.repo.path());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut server = KillOnDrop(cmd.spawn()?);
+    let mut stdin = server
+        .0
+        .stdin
+        .take()
+        .ok_or("the server has no stdin pipe")?;
+    let mut stdout = BufReader::new(
+        server
+            .0
+            .stdout
+            .take()
+            .ok_or("the server has no stdout pipe")?,
+    );
+    let mut lines = Vec::new();
+    let requests = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}
+            }
+        }),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "doctor", "arguments": {}}
+        }),
+    ];
+    for (n, request) in (1..).zip(requests) {
+        writeln!(stdin, "{request}")?;
+        read_until_id(&mut stdout, n, &mut lines)?;
+        if n == 1 {
+            let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            writeln!(stdin, "{initialized}")?;
+        }
+    }
+    drop(stdin);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest)?;
+    lines.extend(rest.lines().map(str::to_owned));
+
+    for line in &lines {
+        let msg: Value =
+            serde_json::from_str(line).map_err(|e| format!("not JSON ({e}): {line:?}"))?;
+        assert_eq!(msg["jsonrpc"], "2.0", "{line}");
+    }
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let status = server.0.wait()?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}

@@ -1,0 +1,6 @@
+{
+  "name": "timeshare",
+  "owner": { "name": "timeshare" },
+  "description": "Local marketplace for the timeshare plugin",
+  "plugins": [{ "name": "timeshare", "source": "./plugin" }]
+}

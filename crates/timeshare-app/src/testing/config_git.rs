@@ -1,0 +1,97 @@
+use super::{lock_of, longest_prefix};
+use crate::ports::config::{ConfigError, ConfigLoader, LoadedConfig};
+use crate::ports::fingerprint::{FingerprintError, Fingerprinter, InputSpec};
+use crate::ports::git::{CheckoutInfo, GitError, GitInfo};
+use crate::runtime::RuntimeRegistry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use timeshare_domain::fingerprint::Fingerprint;
+
+/// Configs keyed by directory prefix; the longest matching prefix wins.
+#[derive(Default)]
+pub struct FakeConfig(Mutex<BTreeMap<PathBuf, Result<LoadedConfig, ConfigError>>>);
+
+impl FakeConfig {
+    pub fn set(&self, cwd_prefix: impl Into<PathBuf>, cfg: LoadedConfig) {
+        lock_of(&self.0).insert(cwd_prefix.into(), Ok(cfg));
+    }
+    /// Loading under `cwd_prefix` fails with `e`.
+    pub fn set_error(&self, cwd_prefix: impl Into<PathBuf>, e: ConfigError) {
+        lock_of(&self.0).insert(cwd_prefix.into(), Err(e));
+    }
+}
+
+impl ConfigLoader for FakeConfig {
+    fn load(&self, cwd: &Path, _: &RuntimeRegistry) -> Result<Option<LoadedConfig>, ConfigError> {
+        longest_prefix(&lock_of(&self.0), cwd).cloned().transpose()
+    }
+}
+
+/// Checkouts keyed by directory prefix; the longest matching prefix wins.
+#[derive(Default)]
+pub struct FakeGit(Mutex<BTreeMap<PathBuf, Result<CheckoutInfo, GitError>>>);
+
+impl FakeGit {
+    pub fn set(&self, dir: impl Into<PathBuf>, info: CheckoutInfo) {
+        lock_of(&self.0).insert(dir.into(), Ok(info));
+    }
+    /// Reading a checkout under `dir` fails with `e`, as for a directory that is gone.
+    pub fn set_error(&self, dir: impl Into<PathBuf>, e: GitError) {
+        lock_of(&self.0).insert(dir.into(), Err(e));
+    }
+}
+
+impl GitInfo for FakeGit {
+    fn checkout(&self, dir: &Path) -> Result<CheckoutInfo, GitError> {
+        longest_prefix(&lock_of(&self.0), dir)
+            .cloned()
+            .unwrap_or(Err(GitError::NotARepo))
+    }
+    fn root(&self, dir: &Path) -> Result<Option<PathBuf>, GitError> {
+        match self.checkout(dir) {
+            Ok(c) => Ok(Some(c.root)),
+            Err(GitError::NotARepo) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Fingerprints by checkout. Unset checkouts get `"fp-<checkout>"` in `full` and group `other`.
+#[derive(Default)]
+pub struct FakeFingerprinter {
+    prints: Mutex<BTreeMap<PathBuf, Fingerprint>>,
+    failing: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl FakeFingerprinter {
+    pub fn set(&self, checkout: impl Into<PathBuf>, fp: Fingerprint) {
+        lock_of(&self.prints).insert(checkout.into(), fp);
+    }
+
+    /// From now on, fingerprinting `checkout` fails.
+    pub fn fail(&self, checkout: impl Into<PathBuf>) {
+        lock_of(&self.failing).insert(checkout.into());
+    }
+}
+
+impl Fingerprinter for FakeFingerprinter {
+    fn fingerprint(&self, checkout: &Path, _: &InputSpec) -> Result<Fingerprint, FingerprintError> {
+        if lock_of(&self.failing).contains(checkout) {
+            return Err(FingerprintError::Io(format!(
+                "cannot read {}",
+                checkout.display()
+            )));
+        }
+        Ok(lock_of(&self.prints)
+            .get(checkout)
+            .cloned()
+            .unwrap_or_else(|| {
+                let full = format!("fp-{}", checkout.display());
+                Fingerprint {
+                    groups: BTreeMap::from([("other".to_owned(), full.clone())]),
+                    full,
+                }
+            }))
+    }
+}

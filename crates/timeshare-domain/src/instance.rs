@@ -1,0 +1,662 @@
+use crate::capability::Grant;
+use crate::claim::Claim;
+use crate::fingerprint::{Fingerprint, ReloadMode};
+use crate::ids::{CapabilityName, Generation, InstanceId, InstanceKey};
+use crate::process::ProcessIdentity;
+use crate::session::SessionKey;
+use crate::time::Timestamp;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Why an instance is stopping or stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StopReason {
+    LingerEnded,
+    Requested,
+    Evicted,
+    CapabilityEvicted,
+    Forced,
+    Swept,
+}
+
+/// How a readiness probe ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadinessOutcome {
+    Answered,
+    Listening,
+    TimedOut,
+    Exited { code: Option<i32> },
+}
+
+impl ReadinessOutcome {
+    /// The word shown to users for this outcome.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Answered => "ready",
+            Self::Listening => "listening",
+            Self::TimedOut => "timed out",
+            Self::Exited { .. } => "exited",
+        }
+    }
+}
+
+/// Where an instance is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstanceState {
+    Starting,
+    Ready,
+    Restarting,
+    Stopping { reason: StopReason },
+    Stopped { reason: StopReason },
+    Crashed,
+}
+
+impl InstanceState {
+    /// The lowercase name of the state, as shown to users and in JSON output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Restarting => "restarting",
+            Self::Stopping { .. } => "stopping",
+            Self::Stopped { .. } => "stopped",
+            Self::Crashed => "crashed",
+        }
+    }
+
+    /// True once the process group is gone after a stop.
+    pub const fn is_stopped(self) -> bool {
+        matches!(self, Self::Stopped { .. })
+    }
+
+    /// True while the instance stops and after it stopped.
+    pub const fn is_leaving(self) -> bool {
+        matches!(self, Self::Stopping { .. } | Self::Stopped { .. })
+    }
+}
+
+/// The URL of a service that listens on `port` of this machine.
+pub fn local_url(scheme: &str, port: u16) -> String {
+    format!("{scheme}://localhost:{port}")
+}
+
+/// Something that happened to an instance's child process or a request made of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstanceEvent {
+    ChildSpawned {
+        child: ProcessIdentity,
+        pgid: u32,
+    },
+    Readiness(ReadinessOutcome),
+    ChildExited {
+        code: Option<i32>,
+    },
+    /// The new child of a start or relaunch exited, or could not be launched.
+    LaunchFailed {
+        code: Option<i32>,
+    },
+    RestartRequested,
+    StopRequested(StopReason),
+    GroupEmpty,
+}
+
+/// An event that is not allowed in the instance's current state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransitionError {
+    pub from: InstanceState,
+    pub event: InstanceEvent,
+}
+
+impl fmt::Display for TransitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "event {:?} is not allowed in state {:?}",
+            self.event, self.from
+        )
+    }
+}
+
+impl std::error::Error for TransitionError {}
+
+/// One running (or recently run) service process group and its bookkeeping.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instance {
+    pub key: InstanceKey,
+    pub id: InstanceId,
+    pub generation: Generation,
+    pub state: InstanceState,
+    pub port: u16,
+    pub scheme: String,
+    pub url: String,
+    pub branch: Option<String>,
+    pub worktree: bool,
+    pub is_primary: bool,
+    pub head_at_start: Option<String>,
+    pub dirty_at_start: bool,
+    pub fingerprint_at_start: Fingerprint,
+    pub fingerprint_at_ready: Option<Fingerprint>,
+    pub reload: ReloadMode,
+    pub last_ready_at: Option<Timestamp>,
+    pub readiness: Option<ReadinessOutcome>,
+    pub log_path: PathBuf,
+    pub supervisor: Option<ProcessIdentity>,
+    pub child: Option<ProcessIdentity>,
+    pub child_pgid: Option<u32>,
+    pub capabilities: BTreeMap<CapabilityName, Grant>,
+    pub holders: Vec<Claim>,
+    pub started_at: Timestamp,
+    pub linger: Duration,
+    pub linger_since: Option<Timestamp>,
+    pub exit_code: Option<i32>,
+    /// When a reap first found the supervisor dead and the child's group not empty.
+    #[serde(default)]
+    pub orphan_since: Option<Timestamp>,
+    /// Launch hash of the service config the current child runs with. `None` in state
+    /// written before the hash existed; it then never counts as a mismatch.
+    #[serde(default)]
+    pub config_hash: Option<String>,
+    /// The session that started this instance. Set only when telemetry is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter: Option<SessionKey>,
+    /// Milliseconds from start to the first Ready. Set only when telemetry is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_ms: Option<u64>,
+    /// CPU milliseconds the service used until the first Ready. Set only when telemetry is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_cpu_ms: Option<u64>,
+}
+
+impl Instance {
+    /// Applies `ev` as the transition table allows; on error the instance is unchanged.
+    pub fn apply(&mut self, ev: InstanceEvent, now: Timestamp) -> Result<(), TransitionError> {
+        use InstanceEvent as E;
+        use InstanceState as S;
+        use ReadinessOutcome as R;
+        match (self.state, &ev) {
+            (S::Starting | S::Restarting, E::Readiness(outcome @ (R::Answered | R::Listening))) => {
+                self.readiness = Some(*outcome);
+                self.last_ready_at = Some(now);
+                self.state = S::Ready;
+            }
+            (S::Starting | S::Restarting, E::Readiness(R::TimedOut)) => {
+                self.readiness = Some(R::TimedOut);
+            }
+            (S::Starting | S::Ready, E::ChildExited { code }) => {
+                self.exit_code = *code;
+                if self.state == S::Starting {
+                    self.readiness = Some(R::Exited { code: *code });
+                }
+                self.state = S::Crashed;
+            }
+            (S::Starting | S::Restarting, E::LaunchFailed { code }) => {
+                self.exit_code = *code;
+                self.readiness = Some(R::Exited { code: *code });
+                self.state = S::Crashed;
+            }
+            (S::Ready | S::Crashed | S::Starting, E::RestartRequested) => {
+                self.exit_code = None;
+                self.readiness = None;
+                self.state = S::Restarting;
+            }
+            (S::Starting | S::Restarting, E::ChildSpawned { child, pgid }) => {
+                self.child = Some(child.clone());
+                self.child_pgid = Some(*pgid);
+            }
+            // The exit of the child being replaced is expected.
+            (S::Restarting | S::Stopping { .. }, E::ChildExited { .. }) => {}
+            (S::Starting | S::Ready | S::Restarting | S::Crashed, E::StopRequested(reason)) => {
+                self.state = S::Stopping { reason: *reason };
+            }
+            #[expect(
+                clippy::match_same_arms,
+                reason = "one arm for each row of the transition table; a merge with the `ChildExited` row hides the table"
+            )]
+            (S::Stopping { .. }, E::StopRequested(_)) => {}
+            (S::Stopping { reason }, E::GroupEmpty) => {
+                self.state = S::Stopped { reason };
+            }
+            (from, _) => return Err(TransitionError { from, event: ev }),
+        }
+        Ok(())
+    }
+
+    /// Whether `apply(ev)` would succeed in the current state.
+    pub fn accepts(&self, ev: &InstanceEvent) -> bool {
+        self.clone().apply(ev.clone(), self.started_at).is_ok()
+    }
+
+    /// Whether `session` holds this instance.
+    pub fn held_by(&self, session: &SessionKey) -> bool {
+        self.holders.iter().any(|c| &c.session == session)
+    }
+
+    /// Drops the readiness of the previous child, before a new child starts.
+    pub fn forget_readiness(&mut self) {
+        self.readiness = None;
+    }
+
+    /// Moves the instance to `port` and keeps `url` in step with it.
+    pub fn move_to_port(&mut self, port: u16) {
+        self.port = port;
+        self.url = local_url(&self.scheme, port);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{ProjectId, ServiceName};
+    use crate::testing::{TestResult, expect_err};
+
+    impl Instance {
+        fn sample() -> Self {
+            let key = InstanceKey {
+                project: ProjectId("app-00000000".into()),
+                service: ServiceName("web".into()),
+                checkout: PathBuf::from("/work/app"),
+                ordinal: 0,
+            };
+            Self {
+                state: InstanceState::Starting,
+                ..crate::testing::instance(key, Timestamp(1))
+            }
+        }
+    }
+
+    const NOW: Timestamp = Timestamp(5_000);
+
+    fn in_state(state: InstanceState) -> Instance {
+        Instance {
+            state,
+            ..Instance::sample()
+        }
+    }
+
+    fn child(pid: u32) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            start_ticks: 7,
+            boot_id: "boot".into(),
+        }
+    }
+
+    fn all_events() -> Vec<InstanceEvent> {
+        vec![
+            InstanceEvent::ChildSpawned {
+                child: child(9),
+                pgid: 9,
+            },
+            InstanceEvent::Readiness(ReadinessOutcome::Answered),
+            InstanceEvent::Readiness(ReadinessOutcome::Listening),
+            InstanceEvent::Readiness(ReadinessOutcome::TimedOut),
+            InstanceEvent::Readiness(ReadinessOutcome::Exited { code: Some(1) }),
+            InstanceEvent::ChildExited { code: Some(1) },
+            InstanceEvent::LaunchFailed { code: Some(1) },
+            InstanceEvent::RestartRequested,
+            InstanceEvent::StopRequested(StopReason::Requested),
+            InstanceEvent::GroupEmpty,
+        ]
+    }
+
+    #[test]
+    fn starting_becomes_ready_when_answered_or_listening() -> TestResult {
+        for outcome in [ReadinessOutcome::Answered, ReadinessOutcome::Listening] {
+            let mut i = in_state(InstanceState::Starting);
+            i.apply(InstanceEvent::Readiness(outcome), NOW)?;
+            assert_eq!(i.state, InstanceState::Ready);
+            assert_eq!(i.last_ready_at, Some(NOW));
+            assert_eq!(i.readiness, Some(outcome));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn starting_stays_starting_on_timed_out_and_records_it() -> TestResult {
+        let mut i = in_state(InstanceState::Starting);
+        i.apply(InstanceEvent::Readiness(ReadinessOutcome::TimedOut), NOW)?;
+        assert_eq!(i.state, InstanceState::Starting);
+        assert_eq!(i.readiness, Some(ReadinessOutcome::TimedOut));
+        assert_eq!(i.last_ready_at, None);
+        Ok(())
+    }
+
+    #[test]
+    fn child_exit_while_starting_or_ready_is_a_crash_with_exit_code() -> TestResult {
+        for from in [InstanceState::Starting, InstanceState::Ready] {
+            let mut i = in_state(from);
+            i.apply(InstanceEvent::ChildExited { code: Some(3) }, NOW)?;
+            assert_eq!(i.state, InstanceState::Crashed);
+            assert_eq!(i.exit_code, Some(3));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn child_exit_while_starting_records_exited_readiness() -> TestResult {
+        let mut i = in_state(InstanceState::Starting);
+        i.apply(InstanceEvent::ChildExited { code: Some(3) }, NOW)?;
+        assert_eq!(
+            i.readiness,
+            Some(ReadinessOutcome::Exited { code: Some(3) })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn child_exit_while_ready_keeps_readiness() -> TestResult {
+        let mut i = Instance {
+            readiness: Some(ReadinessOutcome::Listening),
+            ..in_state(InstanceState::Ready)
+        };
+        i.apply(InstanceEvent::ChildExited { code: Some(3) }, NOW)?;
+        assert_eq!(i.readiness, Some(ReadinessOutcome::Listening));
+        Ok(())
+    }
+
+    #[test]
+    fn restart_clears_exit_code_and_readiness() -> TestResult {
+        let mut i = Instance {
+            exit_code: Some(3),
+            readiness: Some(ReadinessOutcome::Exited { code: Some(3) }),
+            ..in_state(InstanceState::Crashed)
+        };
+        i.apply(InstanceEvent::RestartRequested, NOW)?;
+        assert_eq!(i.state, InstanceState::Restarting);
+        assert_eq!(i.exit_code, None);
+        assert_eq!(i.readiness, None);
+        Ok(())
+    }
+
+    #[test]
+    fn crash_without_exit_code_leaves_exit_code_none() -> TestResult {
+        let mut i = in_state(InstanceState::Ready);
+        i.apply(InstanceEvent::ChildExited { code: None }, NOW)?;
+        assert_eq!(i.state, InstanceState::Crashed);
+        assert_eq!(i.exit_code, None);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_requested_from_ready_crashed_or_starting_is_restarting() -> TestResult {
+        for from in [
+            InstanceState::Ready,
+            InstanceState::Crashed,
+            InstanceState::Starting,
+        ] {
+            let mut i = in_state(from);
+            i.apply(InstanceEvent::RestartRequested, NOW)?;
+            assert_eq!(i.state, InstanceState::Restarting);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn starting_child_spawned_records_child() -> TestResult {
+        let mut i = in_state(InstanceState::Starting);
+        i.apply(
+            InstanceEvent::ChildSpawned {
+                child: child(9),
+                pgid: 9,
+            },
+            NOW,
+        )?;
+        assert_eq!(i.state, InstanceState::Starting);
+        assert_eq!(i.child, Some(child(9)));
+        assert_eq!(i.child_pgid, Some(9));
+        Ok(())
+    }
+
+    #[test]
+    fn restarting_child_spawned_replaces_child_and_pgid() -> TestResult {
+        let mut i = in_state(InstanceState::Restarting);
+        i.child = Some(child(1));
+        i.child_pgid = Some(1);
+        i.apply(
+            InstanceEvent::ChildSpawned {
+                child: child(9),
+                pgid: 9,
+            },
+            NOW,
+        )?;
+        assert_eq!(i.state, InstanceState::Restarting);
+        assert_eq!(i.child, Some(child(9)));
+        assert_eq!(i.child_pgid, Some(9));
+        Ok(())
+    }
+
+    #[test]
+    fn restarting_becomes_ready_when_answered_or_listening() -> TestResult {
+        for outcome in [ReadinessOutcome::Answered, ReadinessOutcome::Listening] {
+            let mut i = in_state(InstanceState::Restarting);
+            i.apply(InstanceEvent::Readiness(outcome), NOW)?;
+            assert_eq!(i.state, InstanceState::Ready);
+            assert_eq!(i.last_ready_at, Some(NOW));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restarting_ignores_the_exit_of_the_old_child() -> TestResult {
+        let mut i = in_state(InstanceState::Restarting);
+        i.apply(InstanceEvent::ChildExited { code: Some(143) }, NOW)?;
+        assert_eq!(i.state, InstanceState::Restarting);
+        assert_eq!(i.exit_code, None);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_requested_from_any_non_terminal_state_is_stopping() -> TestResult {
+        for from in [
+            InstanceState::Starting,
+            InstanceState::Ready,
+            InstanceState::Restarting,
+            InstanceState::Crashed,
+        ] {
+            let mut i = in_state(from);
+            i.apply(InstanceEvent::StopRequested(StopReason::Evicted), NOW)?;
+            assert_eq!(
+                i.state,
+                InstanceState::Stopping {
+                    reason: StopReason::Evicted
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_requested_while_stopping_keeps_the_first_reason() -> TestResult {
+        let mut i = in_state(InstanceState::Stopping {
+            reason: StopReason::LingerEnded,
+        });
+        i.apply(InstanceEvent::StopRequested(StopReason::Forced), NOW)?;
+        assert_eq!(
+            i.state,
+            InstanceState::Stopping {
+                reason: StopReason::LingerEnded
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_child_exit_stays_stopping() -> TestResult {
+        let stopping = InstanceState::Stopping {
+            reason: StopReason::Requested,
+        };
+        let mut i = in_state(stopping);
+        i.apply(InstanceEvent::ChildExited { code: Some(0) }, NOW)?;
+        assert_eq!(i.state, stopping);
+        assert_eq!(i.exit_code, None);
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_group_empty_is_stopped_with_the_same_reason() -> TestResult {
+        let mut i = in_state(InstanceState::Stopping {
+            reason: StopReason::Swept,
+        });
+        i.apply(InstanceEvent::GroupEmpty, NOW)?;
+        assert_eq!(
+            i.state,
+            InstanceState::Stopped {
+                reason: StopReason::Swept
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_rejects_every_event() -> TestResult {
+        let stopped = InstanceState::Stopped {
+            reason: StopReason::Requested,
+        };
+        for ev in all_events() {
+            let mut i = in_state(stopped);
+            let err = expect_err(i.apply(ev.clone(), NOW))?;
+            assert_eq!(err.from, stopped);
+            assert_eq!(err.event, ev);
+            assert_eq!(i, in_state(stopped));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_transitions_are_errors() -> TestResult {
+        let stopping = InstanceState::Stopping {
+            reason: StopReason::Requested,
+        };
+        let invalid = [
+            (
+                InstanceState::Ready,
+                InstanceEvent::Readiness(ReadinessOutcome::Answered),
+            ),
+            (
+                InstanceState::Crashed,
+                InstanceEvent::ChildExited { code: Some(1) },
+            ),
+            (InstanceState::Ready, InstanceEvent::GroupEmpty),
+            (InstanceState::Starting, InstanceEvent::GroupEmpty),
+            (InstanceState::Restarting, InstanceEvent::RestartRequested),
+            (stopping, InstanceEvent::RestartRequested),
+            (
+                stopping,
+                InstanceEvent::Readiness(ReadinessOutcome::Answered),
+            ),
+            (
+                InstanceState::Starting,
+                InstanceEvent::Readiness(ReadinessOutcome::Exited { code: None }),
+            ),
+            (
+                InstanceState::Ready,
+                InstanceEvent::LaunchFailed { code: Some(1) },
+            ),
+        ];
+        for (from, ev) in invalid {
+            let mut i = in_state(from);
+            let err = expect_err(i.apply(ev.clone(), NOW))?;
+            assert_eq!(err, TransitionError { from, event: ev });
+            assert_eq!(i, in_state(from), "state changed on error");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn launch_failed_while_starting_is_crashed() -> TestResult {
+        let mut i = in_state(InstanceState::Starting);
+        i.apply(InstanceEvent::LaunchFailed { code: Some(2) }, NOW)?;
+        assert_eq!(i.state, InstanceState::Crashed);
+        assert_eq!(i.exit_code, Some(2));
+        assert_eq!(
+            i.readiness,
+            Some(ReadinessOutcome::Exited { code: Some(2) })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn launch_failed_while_restarting_is_crashed() -> TestResult {
+        let mut i = in_state(InstanceState::Restarting);
+        i.apply(InstanceEvent::LaunchFailed { code: None }, NOW)?;
+        assert_eq!(i.state, InstanceState::Crashed);
+        assert_eq!(i.exit_code, None);
+        assert_eq!(i.readiness, Some(ReadinessOutcome::Exited { code: None }));
+        Ok(())
+    }
+
+    #[test]
+    fn launch_failed_elsewhere_is_error() -> TestResult {
+        let stopping = InstanceState::Stopping {
+            reason: StopReason::Requested,
+        };
+        let stopped = InstanceState::Stopped {
+            reason: StopReason::Requested,
+        };
+        for from in [
+            InstanceState::Ready,
+            InstanceState::Crashed,
+            stopping,
+            stopped,
+        ] {
+            let ev = InstanceEvent::LaunchFailed { code: Some(1) };
+            let mut i = in_state(from);
+            let err = expect_err(i.apply(ev.clone(), NOW))?;
+            assert_eq!(err, TransitionError { from, event: ev });
+            assert_eq!(i, in_state(from), "state changed on error");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restarting_timed_out_records_readiness() -> TestResult {
+        let mut i = in_state(InstanceState::Restarting);
+        i.apply(InstanceEvent::Readiness(ReadinessOutcome::TimedOut), NOW)?;
+        assert_eq!(i.state, InstanceState::Restarting);
+        assert_eq!(i.readiness, Some(ReadinessOutcome::TimedOut));
+        assert_eq!(i.last_ready_at, None);
+        Ok(())
+    }
+
+    #[test]
+    fn instance_without_orphan_since_still_reads() -> TestResult {
+        let mut json = serde_json::to_value(Instance::sample())?;
+        json.as_object_mut()
+            .ok_or("the instance is not a JSON object")?
+            .remove("orphan_since");
+        let read: Instance = serde_json::from_value(json)?;
+        assert_eq!(read.orphan_since, None);
+        Ok(())
+    }
+
+    #[test]
+    fn instance_without_telemetry_fields_still_reads_and_writes_none() -> TestResult {
+        let json = serde_json::to_value(Instance::sample())?;
+        for field in ["starter", "cold_ms", "cold_cpu_ms"] {
+            assert!(
+                json.get(field).is_none(),
+                "{field} is not written when None"
+            );
+        }
+        let read: Instance = serde_json::from_value(json)?;
+        assert_eq!(read.starter, None);
+        assert_eq!(read.cold_ms, None);
+        assert_eq!(read.cold_cpu_ms, None);
+        Ok(())
+    }
+
+    #[test]
+    fn transition_error_names_state_and_event() {
+        let err = TransitionError {
+            from: InstanceState::Crashed,
+            event: InstanceEvent::GroupEmpty,
+        };
+        assert_eq!(
+            err.to_string(),
+            "event GroupEmpty is not allowed in state Crashed"
+        );
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "timeshare-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Use cases and ports of timeshare. Internal crate of timeshare-cli."
+
+[lints]
+workspace = true
+
+[features]
+testing = ["timeshare-domain/testing"]
+
+[dependencies]
+timeshare-domain = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+strip-ansi-escapes = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+# Turns on the fakes for this crate's own tests. Path only, so `cargo publish` drops it.
+timeshare-app = { path = ".", features = ["testing"] }
+proptest = { workspace = true }

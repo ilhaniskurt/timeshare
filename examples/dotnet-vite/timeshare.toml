@@ -1,0 +1,30 @@
+name = "webapp"
+
+[capabilities.upstream]
+description = "The upstream service allows one session per credential"
+
+[services.api]
+runtime = "dotnet"
+project = "src/backend/Webapp.Api"
+watch = true
+scheme = "https"
+preferred_port = 7078
+env = { ASPNETCORE_ENVIRONMENT = "Development", DataProtection__KeyPath = "{state_dir}/data-protection-keys" }
+ready = { http = "/health", timeout_s = 180, insecure_tls = true }
+capabilities = ["upstream"]
+without.upstream = { env = { Upstream__Instance__Enabled = "false" } }
+
+[services.web]
+runtime = "npm"
+dir = "src/frontend/webapp-web"
+script = "dev"
+port_arg = "--port"          # Vite: `npm run dev -- --port {port} --strictPort`
+args = ["--strictPort"]
+preferred_port = 5199
+depends_on = ["api"]
+env = { WEBAPP_API_URL = "{services.api.url}" }
+ready = { http = "/", insecure_tls = true }
+
+[profiles.default]
+services = ["api", "web"]
+mode = "here"

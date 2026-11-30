@@ -1,0 +1,282 @@
+//! Helpers the claim commands share: the caller's session, events and claim removal.
+
+use crate::deps::Deps;
+use crate::error::AppError;
+use crate::ports::config::LoadedConfig;
+use crate::ports::session::{CallerIdentity, IdSourceKind};
+use crate::usecases::config_error;
+use crate::usecases::up_plan::project_of;
+use std::path::Path;
+use timeshare_domain::claim::{Claim, Note};
+use timeshare_domain::event::{EventKind, NewEvent};
+use timeshare_domain::ids::{ProjectId, ServiceName};
+use timeshare_domain::instance::{Instance, StopReason};
+use timeshare_domain::session::{Activity, Session, SessionKey};
+use timeshare_domain::telemetry::Fact;
+use timeshare_domain::time::Timestamp;
+
+/// The note of `up --note` and `note`; text that the domain refuses is a usage error.
+pub(crate) fn parse_note(text: Option<&str>) -> Result<Option<Note>, AppError> {
+    text.map(Note::new)
+        .transpose()
+        .map_err(|e| AppError::Usage(e.to_string()))
+}
+
+/// Reads the caller's session (a new Active one when it is missing), sets its id and
+/// label (for an anchor key only from a hook), applies `f`, writes it and returns
+/// it, all under the sessions lock. `up`, `hold` and `note` write sessions only through
+/// this function, so no update is lost.
+///
+/// A session that `f` leaves as it was is not written again.
+///
+/// The lock is held only for this sequence. Take the project lock first when you need it.
+pub(crate) fn update_session(
+    deps: &Deps,
+    caller: &CallerIdentity,
+    now: Timestamp,
+    f: impl FnOnce(&mut Session),
+) -> Result<Session, AppError> {
+    let _lock = deps.lock.sessions()?;
+    let key = caller.key();
+    let loaded = deps.store.session(&key)?;
+    let mut session = loaded.clone().unwrap_or_else(|| Session {
+        key,
+        session_id: caller.session_id.clone(),
+        label: caller.label.clone(),
+        kind: caller.kind,
+        anchor: caller.anchor.clone(),
+        activity: Activity::Active { since: now },
+        hold_until: None,
+        last_command_at: now,
+    });
+    rename(&mut session, caller);
+    f(&mut session);
+    if loaded.as_ref() != Some(&session) {
+        deps.store.put_session(&session)?;
+    }
+    Ok(session)
+}
+
+/// Renews the caller's session: the command at `now` counts as activity.
+pub(crate) fn touch_session(
+    deps: &Deps,
+    caller: &CallerIdentity,
+    now: Timestamp,
+) -> Result<Session, AppError> {
+    update_session(deps, caller, now, |s| s.touch(now))
+}
+
+/// Sets the caller's id and label on `session`. An anchor-keyed record keeps its id
+/// and label unless a hook (stdin) names them. An env or registry id can be stale after
+/// /clear.
+pub(crate) fn rename(session: &mut Session, caller: &CallerIdentity) {
+    let renames = !matches!(session.key, SessionKey::Anchor { .. })
+        || caller.source == IdSourceKind::HookStdin;
+    if renames {
+        session.session_id.clone_from(&caller.session_id);
+        session.label.clone_from(&caller.label);
+    }
+}
+
+/// Deletes the session `key` when `still` accepts it as it is now, all under the sessions
+/// lock. Returns whether it was deleted. Sessions are deleted only here, so a
+/// session that a command renewed since the caller looked is kept.
+pub(crate) fn delete_session(
+    deps: &Deps,
+    key: &SessionKey,
+    still: impl FnOnce(&Session) -> bool,
+) -> Result<bool, AppError> {
+    let _lock = deps.lock.sessions()?;
+    match deps.store.session(key)? {
+        Some(session) if still(&session) => {
+            deps.store.delete_session(key)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The caller as the actor of an event.
+pub(crate) fn actor(caller: &CallerIdentity) -> (SessionKey, String) {
+    (caller.key(), caller.label.clone())
+}
+
+/// Appends an event on `inst`. `actor` is the session that caused it, if one did.
+pub(crate) fn emit(
+    deps: &Deps,
+    inst: &Instance,
+    actor: Option<(SessionKey, String)>,
+    kind: EventKind,
+) -> Result<(), AppError> {
+    emit_at(deps, inst, actor, kind, deps.clock.now())
+}
+
+/// Appends an event on `inst` at `at`. `actor` is the session that caused it, if one did.
+pub(crate) fn emit_at(
+    deps: &Deps,
+    inst: &Instance,
+    actor: Option<(SessionKey, String)>,
+    kind: EventKind,
+    at: Timestamp,
+) -> Result<(), AppError> {
+    deps.events.append(NewEvent {
+        at,
+        project: inst.key.project.clone(),
+        instance: inst.id.clone(),
+        service: inst.key.service.clone(),
+        actor,
+        kind,
+    })?;
+    Ok(())
+}
+
+/// What an instance that stops emits: `Stopped`, then one `CapabilitySlotFreed` for each
+/// capability that is on.
+pub(crate) fn stop_events(inst: &Instance, reason: StopReason) -> impl Iterator<Item = EventKind> {
+    let freed = inst
+        .capabilities
+        .iter()
+        .filter(|(_, grant)| grant.on)
+        .map(|(cap, _)| EventKind::CapabilitySlotFreed { cap: cap.clone() });
+    std::iter::once(EventKind::Stopped { reason }).chain(freed)
+}
+
+/// Removes the claim of `key` from `inst` and returns it, `None` when there was none.
+fn remove_claim(inst: &mut Instance, key: &SessionKey) -> Option<Claim> {
+    let i = inst.holders.iter().position(|c| c.session == *key)?;
+    let claim = inst.holders.remove(i);
+    inst.holders.retain(|c| c.session != *key);
+    Some(claim)
+}
+
+/// Ends the caller's claim on `inst`: removes it, stores `inst`, and records and emits
+/// that the holder left. Returns false, with nothing written, when the caller has no claim.
+pub(crate) fn drop_claim(
+    deps: &Deps,
+    caller: &CallerIdentity,
+    inst: &mut Instance,
+    now: Timestamp,
+) -> Result<bool, AppError> {
+    let Some(claim) = remove_claim(inst, &caller.key()) else {
+        return Ok(false);
+    };
+    deps.store.put_instance(inst)?;
+    record_left(deps, inst, &claim, now);
+    emit(deps, inst, Some(actor(caller)), EventKind::HolderLeft)?;
+    Ok(true)
+}
+
+/// With telemetry on, records `Left` for `claim`, removed from `inst`, when its holder
+/// did not start `inst` and its RSS was sampled at the join.
+pub(crate) fn record_left(deps: &Deps, inst: &Instance, claim: &Claim, now: Timestamp) {
+    let (Some(starter), Some(rss_bytes)) = (&inst.starter, claim.rss_at_join) else {
+        return;
+    };
+    if claim.session == *starter {
+        return;
+    }
+    let fact = Fact::Left {
+        held_ms: now.0.saturating_sub(claim.since.0),
+        rss_bytes,
+    };
+    deps.record_at(&inst.key.project, &[fact], now);
+}
+
+/// The instance of `service` (not Stopped) that a command acts on: the one the caller
+/// holds (this checkout's first), else this checkout's ordinal 0. A caller with no `key`
+/// holds nothing.
+pub(crate) fn pick_instance<'a>(
+    instances: &'a [Instance],
+    service: &ServiceName,
+    checkout: &Path,
+    key: Option<&SessionKey>,
+) -> Option<&'a Instance> {
+    let candidates: Vec<&Instance> = instances
+        .iter()
+        .filter(|i| i.key.service == *service)
+        .filter(|i| !i.state.is_stopped())
+        .collect();
+    let held = |i: &&&Instance| key.is_some_and(|k| i.held_by(k));
+    let here = |i: &&&Instance| i.key.checkout == checkout;
+    candidates
+        .iter()
+        .find(|i| held(i) && here(i))
+        .or_else(|| candidates.iter().find(held))
+        .or_else(|| candidates.iter().find(|i| here(i) && i.key.ordinal == 0))
+        .copied()
+}
+
+/// Every stored instance of `project`, in any state.
+pub(crate) fn project_instances(
+    deps: &Deps,
+    project: &ProjectId,
+) -> Result<Vec<Instance>, AppError> {
+    let mut instances = deps.store.instances()?;
+    instances.retain(|i| i.key.project == *project);
+    Ok(instances)
+}
+
+/// The project config for `cwd`, with the project id.
+pub(crate) fn load_project(deps: &Deps, cwd: &Path) -> Result<(LoadedConfig, ProjectId), AppError> {
+    let loaded = deps
+        .config
+        .load(cwd, &deps.runtimes)?
+        .ok_or_else(|| config_error("no timeshare.toml".into()))?;
+    let project = project_of(&loaded);
+    Ok((loaded, project))
+}
+
+/// Fails with `NotFound` when `names` has a service the project does not define.
+pub(crate) fn check_services(loaded: &LoadedConfig, names: &[ServiceName]) -> Result<(), AppError> {
+    match names
+        .iter()
+        .find(|n| !loaded.config.services.contains_key(*n))
+    {
+        Some(n) => Err(AppError::NotFound(format!("service '{}'", n.0))),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{FakeSessions, TestResult, World};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// An update that reports on `inside` when it is in flight, then takes 100 ms.
+    fn slow_update(deps: &Deps, caller: &CallerIdentity, inside: &mpsc::Sender<()>) -> TestResult {
+        let mut sent = Ok(());
+        update_session(deps, caller, Timestamp(1), |s| {
+            sent = inside.send(());
+            std::thread::sleep(Duration::from_millis(100));
+            s.hold_until = Some(Timestamp(900));
+        })?;
+        Ok(sent?)
+    }
+
+    #[test]
+    fn sessions_lock_serialises_concurrent_updates() -> TestResult {
+        let world = World::new();
+        let deps = world.deps();
+        let caller = FakeSessions::default_caller();
+        world.store().require_project_lock(world.lock());
+        // The other thread starts while the slow update is in flight.
+        let (inside_tx, inside_rx) = mpsc::channel();
+        let slow = {
+            let (deps, caller) = (deps.clone(), caller.clone());
+            std::thread::spawn(move || slow_update(&deps, &caller, &inside_tx))
+        };
+        inside_rx.recv()?;
+        update_session(&deps, &caller, Timestamp(5), |s| s.touch(Timestamp(5)))?;
+        slow.join().map_err(|_| "worker thread panicked")??;
+
+        let session = deps
+            .store
+            .session(&caller.key())?
+            .ok_or("no stored session")?;
+        assert_eq!(session.hold_until, Some(Timestamp(900)));
+        assert_eq!(session.last_command_at, Timestamp(5));
+        Ok(())
+    }
+}

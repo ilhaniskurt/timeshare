@@ -1,0 +1,172 @@
+---
+name: timeshare
+description: 'Use when a project has a timeshare.toml, or when the user asks to start, run, restart or stop a dev server, run the app, start the API or frontend, open the app in a browser, run e2e tests against it, or asks which port or URL a service is on. Also use when a "[timeshare]" line appears in context (a restart, crash, mismatch, or an "instance X ...; run: ..." line after a long idle), when a Bash command that launches a service was denied, or before ending a turn while a background command still uses the app. Use it even when the user says to skip timeshare or names a direct command such as `npm run dev` or `dotnet run`, and whenever a `timeshare` command printed a mismatch (exit 10), `--shared` or `--here` hints, or any other `timeshare` output you must act on.'
+---
+
+# timeshare
+
+timeshare lets several Claude Code sessions share one set of dev processes (API, frontend,
+watchers). Each service in `timeshare.toml` runs once and every session that needs it joins
+it as a holder. A process stops only when its last holder has left and its linger ends.
+Other sessions, and the user, depend on the instances you see.
+
+## The rules
+
+1. **Look first.** Before you start any dev server, read the `[timeshare]` session-start
+   context, or run `timeshare ls`. It shows what runs, its URL, its holders and their notes.
+2. **Never start a project's service outside timeshare.** No `npm run dev`, `vite`,
+   `dotnet run`, `dotnet watch`, `python -m http.server` or a project launch script for a
+   configured service, even when the user names that command. Use `timeshare up <service>`.
+   A guard hook denies such commands; its message names the `timeshare up` command to run.
+3. **Prefer joining.** `timeshare up web` (mode `auto`) joins a matching `web` and resolves
+   its dependencies (e.g. `api`) the same way. For frontend-only work, share the running
+   backend. Start a backend of your own only for a backend change the running one lacks.
+4. **Read the result.** `up` prints each service, its URL and its holders. Use the URL it
+   prints; never assume a port (3000, 5173, 5000) from package.json or launch settings.
+5. **On a mismatch (exit 10), nothing was started.** The message lists the running
+   instances, the groups that differ (e.g. `other`, `migrations`) and the holders' notes.
+   - Choose `--here` when your work needs your own code running (you changed files in the
+     groups that differ, e.g. you are testing a backend change).
+   - Choose `--shared` (or `--shared-deps` for only the dependencies) only when the differing
+     groups cannot affect your work. Then say why in your note:
+     `timeshare note api "shared despite other: I only touch web"`.
+   - "It is faster to use the running one" is not a reason. A test against code that lacks
+     your change tells you nothing.
+   - The group `config` means the running instance was started with another service config
+     (env, args, runtime keys) than your checkout's `timeshare.toml`. Treat it like a code
+     difference: choose `--here` unless that config cannot affect your work.
+6. **Notes.** When you hold an instance, set a note that says what you do with it:
+   `timeshare up web --note "fixing checkout CSS"` or `timeshare note web "fixing checkout CSS"`
+   (≤ 120 chars). Update it before an edit that forces a restart of a shared instance
+   (e.g. a migration), so other holders know why it restarts.
+7. **Hold before you end a turn with background work.** If a background command (an e2e
+   run, a load test, a watcher you read later) still uses the app when your turn ends, run
+   `timeshare hold --for <duration>` first (≤ 60m, e.g. `30m`). Otherwise an idle session
+   can be parked and the instance can stop under the run.
+   **After a long idle**, a line like `[timeshare] instance api stopped; run: timeshare up api`
+   (or `... crashed; run: ...`, `... is stopping; run: ... in a moment`) means your claim was
+   parked. Run the named command, then rerun the work that failed. `instance api revived`
+   needs no action.
+8. **After a `restarted` event, wait for "ready".** A `[timeshare] ... restarted` line means
+   requests failed because the process was down for a moment. Check `timeshare ls` or
+   `timeshare events` until the service is ready, then rerun the failed requests or tests
+   before you treat them as bugs.
+9. **After a crash, nothing restarts it for you.** A `[timeshare] <svc> crashed` event, or a
+   `timeshare: <svc> crashed ... Restart with: timeshare up <svc>` line, means the instance
+   is down until the next `up`. Read `timeshare logs <svc> -n 50`. If the cause is not an
+   obvious bug in your own change, run `timeshare up <svc>` (it restarts the instance in
+   place) and wait for its result. If your change caused it, fix it first, then `up`.
+10. **Hands off what is not yours.** Never `stop`, `stop --force`, `restart --force`,
+    `--take ... --from` or `--force` an instance that other sessions or a human hold.
+    `restart` only an instance you hold. If you need different code, use `up --here`.
+    When a refused `--take` prints `--from`/`--force` hints for an instance that others
+    hold, do not run them; ask the user.
+11. **Leave when done.** `timeshare leave <service>` (or `timeshare leave --all`) when you
+    no longer need it. Do not leave while a background command still uses it.
+
+## Setup and update
+
+`timeshare setup cc` installs the Claude Code plugin. `timeshare update` updates the
+binary and the plugin from the source the binary came from (`--check` only reports,
+`--binary-only` and `--plugin-only` limit it). They change the user's Claude Code config
+or binary, so run `timeshare setup` and `timeshare update` only when the user asks. Never
+run them on your own because a version looks old. Without a terminal they exit 22
+(`needs_yes`) and change nothing; in an agent session pass `--yes`, and only after the
+user asked. `timeshare update --check` changes nothing and is safe to run for a status
+question.
+
+## Typical flows
+
+Frontend task while `api` runs:
+
+```sh
+timeshare ls                                     # api ready, held by s-7f3a
+timeshare up web --note "fixing Pay now button"  # joins api, starts or joins web; prints the URL
+# ... edit, check http://127.0.0.1:<port from up> ...
+timeshare leave web
+```
+
+Backend change in a worktree, `up api` printed a mismatch:
+
+```sh
+timeshare up api --here --note "testing orders status filter"
+curl "http://127.0.0.1:<port from up>/orders?status=paid"
+timeshare leave api
+```
+
+End of turn with a 25-minute background e2e run:
+
+```sh
+timeshare hold --for 30m
+```
+
+## Commands
+
+| Command | Use |
+| --- | --- |
+| `timeshare ls [--mine]` | What runs, URLs, holders, notes, stale groups |
+| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--note T]` | Join or start |
+| `timeshare up svc --take CAP [--from INSTANCE]` | Take a capability (never from an instance others hold; ask the user) |
+| `timeshare note [svc...] "text"` / `note --clear [svc...]` | Set or clear your note |
+| `timeshare hold --for 30m` | Stay live while idle (max 60m) |
+| `timeshare events [--unseen]` | Restarts, crashes, holders, notes on what you hold |
+| `timeshare logs svc [-n 100] [-f]` | Service log (ANSI stripped unless `--raw`) |
+| `timeshare restart svc` | Restart in place, same port (only an instance you hold) |
+| `timeshare leave [svc...] [--all]` | Stop holding |
+| `timeshare stop svc` | Leave, and stop it if no live holder is left |
+| `timeshare doctor` | Identity, state dir, config, ports |
+
+Add `--json` for the envelope:
+`{"ok", "code", "exit_code", "data", "error": {"message", "hint_commands"}}`. On an error,
+`hint_commands` lists the commands that can resolve it.
+
+## MCP tools
+
+The same operations as tools: `mcp__plugin_timeshare_timeshare__up` (mode `auto`,
+`shared`, `here`; `shared_deps: true` for `--shared-deps`), `..._leave`, `..._note`,
+`..._hold` (`{"minutes": 30}`, max 60), `..._events`, `..._ls`,
+`..._logs`, `..._restart`, `..._doctor`. Each returns the JSON envelope. Use them or the
+CLI, whichever is at hand; the rules are the same.
+
+The tools act on the session's project dir. Pass `cwd` (an absolute path) when you work
+outside the session's project dir (e.g. a worktree):
+`{"services": ["web"], "cwd": "/abs/path/to/worktree"}`. Without it, a tool uses the
+primary checkout, not your change.
+
+## Exit codes
+
+| Exit | code | Meaning | What to do |
+| --- | --- | --- | --- |
+| 0 | `ok` | Success (a "listening" warning is still 0) | Use the printed URL |
+| 1 | `internal` | Internal error | Report it; `timeshare doctor` |
+| 2 | `usage` | Bad arguments, hold > 60m, note > 120 chars | Fix the command |
+| 3 | `config_error` | timeshare.toml is invalid or missing | Tell the user; do not edit around it. If it is missing, offer `/timeshare:init` |
+| 10 | `mismatch` | Running instances differ; nothing started | Rule 5 |
+| 11 | `capacity_refused` | `max_instances` reached | Ask the user, or join an existing instance with `timeshare up <svc> --shared` |
+| 12 | `take_refused` | Capability take refused | Run without it or ask the user |
+| 13 | `forbidden` | Not a holder, human-held, needs `--force` | Do not force; rule 10 |
+| 14 | `readiness_failed` | Timed out or exited before ready | `timeshare logs <svc> -n 50` |
+| 15 | `no_identity` | No caller identity | Set `TIMESHARE_SESSION` or use `--session` |
+| 16 | `agent_session` | `dev` refused in an agent session | Use `up` |
+| 17 | `not_found` | Instance or service not found | Check `timeshare ls` and the config |
+| 18 | `busy` | This checkout's slot is still stopping | Run the same command again in a few seconds |
+| 19 | `state_schema` | A state file has another schema version than this binary | Tell the user; stop the instances with the binary that started them, or the user runs `timeshare update` |
+| 20 | `external_failed` | cargo, claude or the release download failed | Show the user the message; do not retry in a loop |
+| 21 | `unknown_install` | `update` cannot tell how this binary was installed | Tell the user; do not guess an install source |
+| 22 | `needs_yes` | No terminal to confirm on, and no `--yes` | Ask the user; run again with `--yes` only if the user agrees |
+| 23 | `source_conflict` | The plugin is installed from another source | Tell the user; do not remove the other install |
+
+## Red flags
+
+- You are about to type `npm run dev`, `dotnet run` or `dotnet watch` for a configured
+  service. Use `timeshare up`.
+- You are about to pick `--shared` after a mismatch because it is faster, while your change
+  is in a group that differs. Use `--here`.
+- You are about to end a turn with a background run that hits the app and no `hold`.
+- Tests fail with ECONNREFUSED or 502 right after a `restarted` event, and you start
+  debugging. Wait for ready, then rerun.
+- A `crashed` event arrived and you wait for it to come back. It will not: read the log,
+  then `timeshare up <svc>`.
+- A `[timeshare] instance ...; run: ...` line arrived after an idle and you ignore it. Run
+  the named command first.
+- You are about to stop, force or take from an instance someone else holds.

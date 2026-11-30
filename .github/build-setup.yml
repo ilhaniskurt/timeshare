@@ -1,0 +1,2 @@
+- name: Mark the build as a release build
+  run: echo "TIMESHARE_BUILD_KIND=release" >> "$GITHUB_ENV"

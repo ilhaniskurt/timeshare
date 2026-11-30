@@ -1,0 +1,364 @@
+# timeshare
+
+[![CI](https://github.com/ilhaniskurt/timeshare/actions/workflows/ci.yml/badge.svg)](https://github.com/ilhaniskurt/timeshare/actions/workflows/ci.yml)
+[![Coverage](docs/badges/coverage.svg)](#test-coverage)
+[![Release](https://img.shields.io/github/v/release/ilhaniskurt/timeshare)](https://github.com/ilhaniskurt/timeshare/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust 1.100](https://img.shields.io/badge/rust-1.100-orange.svg)](rust-toolchain.toml)
+![Platform: Linux and WSL2](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-lightgrey.svg)
+
+## What it is
+
+timeshare lets several Claude Code sessions share dev processes (API servers, frontends,
+watchers) on Linux/WSL2. Each service in a project's `timeshare.toml` runs once. A
+session that needs it joins it as a holder. The process stops when its last holder has
+left and its linger time has ended.
+
+It has four parts:
+
+- a CLI, `timeshare`
+- a stdio MCP server (`timeshare mcp`)
+- a supervisor for each instance
+- a Claude Code plugin (`plugin/`) with hooks, the MCP registration, the `timeshare` skill and
+  the `/timeshare:init` skill
+
+## Install
+
+1. Install the binary from the latest release (Linux, x86_64 or aarch64):
+
+   ```sh
+   curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ilhaniskurt/timeshare/releases/latest/download/timeshare-cli-installer.sh | sh
+   ```
+
+   Or build it from crates.io (the binary is still called `timeshare`):
+
+   ```sh
+   cargo install --locked timeshare-cli
+   ```
+
+2. Install the Claude Code plugin:
+
+   ```sh
+   timeshare setup cc
+   ```
+
+   It asks before it changes anything (`--yes` skips the question, `--status` only shows the
+   state, `--remove` undoes it). It runs `claude plugin marketplace add` and
+   `claude plugin install timeshare@timeshare` for you. Restart Claude Code afterwards. The
+   plugin then applies in every project that has a `timeshare.toml`. In other projects its
+   hooks do nothing.
+
+To try the plugin without installing it, run `claude --plugin-dir <path to this repo>/plugin`.
+The plugin's `bin/timeshare` shim finds the binary in this order: `$TIMESHARE_BIN`, then
+`~/.cargo/bin/timeshare`, then `timeshare` on `PATH`.
+
+## Update
+
+```sh
+timeshare update          # update the binary and the plugin from where they came from
+timeshare update --check  # show what would change, change nothing
+```
+
+`update` asks first (`--yes` skips the question). `--binary-only` and `--plugin-only` limit
+it to one part. It updates through the source the binary was installed from: a release
+(the installer above), crates.io (`cargo install timeshare-cli`), `cargo install --path`, or
+`cargo install --git`. A release or crates.io install pins the plugin to the tag of the
+binary's version (`v<version>`). Without a terminal
+it changes nothing and exits 22 unless you pass `--yes`.
+
+## Quick start
+
+Put a `timeshare.toml` at the root of your repo. In Claude Code, run `/timeshare:init`: the
+agent reads the project, proposes the services, ports and dependencies, asks what it cannot
+find out, and checks the file with `timeshare doctor`. You can add instructions, e.g.
+`/timeshare:init api and web only`. Without Claude Code, run `timeshare init` to get a
+commented template. A minimal file:
+
+```toml
+name = "my-app"
+
+[services.docs]
+runtime = "command"
+cmd = ["python3", "-m", "http.server", "{port}", "--bind", "127.0.0.1"]
+```
+
+Then:
+
+```sh
+timeshare up docs      # start it, or join it if it already runs; prints the URL
+timeshare ls           # what runs, where, who holds it
+timeshare leave docs   # stop holding it; it stops when the linger time ends
+```
+
+In Claude Code, ask the agent to "start the docs server". The skill makes it use
+`timeshare up`. If it tries `python3 -m http.server` directly, the guard hook denies the
+command.
+
+## Config reference
+
+The schema is [schema/timeshare.schema.json](schema/timeshare.schema.json).
+`timeshare schema` prints it. Full examples are in
+[examples/generic/timeshare.toml](examples/generic/timeshare.toml) and
+[examples/dotnet-vite/timeshare.toml](examples/dotnet-vite/timeshare.toml). An untracked
+`timeshare.local.toml` next to `timeshare.toml` is merged on top of it, for settings
+on one machine only.
+
+Key notes:
+
+- **Runtimes.** Each service has a `runtime`:
+  - `dotnet`: `project`, `watch`, `launch_profile`, `args`
+  - `npm`: `dir`, `script`, `package_manager`, `port_arg` or `port_env`
+  - `command`: `cmd` (an argv array) and `cwd`
+
+  A runtime path (`project` of `dotnet`, `dir` of `npm`, `cwd` of `command`) must stay inside the
+  repository. `port_arg` and `port_env` of `npm` are mutually exclusive.
+
+  Values reach the process only through argv and env. Argv is never run through a shell.
+  Templates: `{port}`, `{scheme}`, `{url}`, `{services.<name>.port}`,
+  `{services.<name>.url}`, `{checkout}`, `{state_dir}`.
+- **Capabilities.** `[capabilities.<name>]` with a `limit` (default 1) is the number of
+  instances that can hold an external resource at the same time. A service lists the
+  capabilities it can hold, and `without.<name>` gives the env or args to start it
+  without one.
+- **`linger`.** How long an instance with no holders stays up. The default is `"10m"`.
+- **`max_instances`.** The maximum number of running instances of a service on this
+  machine.
+- **`guard`.** Paths of extra scripts (e.g. `scripts/launch-dev.sh`) that the guard hook
+  refuses for agents. Each runtime's own launch commands are always guarded.
+- **`inputs`, `input_groups`.** The files whose fingerprint decides whether a running
+  instance runs the same code as your checkout. The service config itself also counts:
+  when another checkout's `timeshare.toml` (or `timeshare.local.toml`) gives the service
+  other `env`, `args`, `without`, runtime keys, `ready`, `scheme`, `depends_on` or
+  `capabilities`, the mismatch names the group `config`. Keys that only steer timeshare
+  (`linger`, `max_instances`, `guard`, `inputs`, `preferred_port`) do not count. The group
+  names `other` and `config` are reserved.
+- **Profiles.** `[profiles.<name>]` with `services` and `mode` (`here`, `auto` or
+  `shared`) is for the developer command `timeshare dev` (phase 2).
+
+## User config and telemetry
+
+Settings for the whole machine, not one project, live in
+`$XDG_CONFIG_HOME/timeshare/config.toml` (else `~/.config/timeshare/config.toml`):
+
+```toml
+[telemetry]
+enabled = true      # false turns telemetry off
+
+[limits]
+max_instances = -1  # most running instances over all projects; -1 is no limit
+
+[defaults]
+linger = "10m"      # the linger of a service that sets none
+```
+
+Environment variables win over the file: `TIMESHARE_TELEMETRY=0|1` (also `false`, `true`,
+`off`, `on`), `DO_NOT_TRACK=1` (off, unless `TIMESHARE_TELEMETRY` is set) and
+`TIMESHARE_MAX_INSTANCES=<n>` (`-1` is no limit).
+
+Telemetry is on by default. It counts what timeshare does (how often `up` joined a
+running instance, how long starts took, which commands were used) so that
+`timeshare report [--since <N>d|<N>w|<N>m|<N>y|YYYY-MM-DD] [--project <name>] [--json]`
+can show how much sharing saves. The counts are in `<state dir>/telemetry/`. They hold
+counts, durations and project names, not paths or the output of your processes.
+Telemetry stays on this machine and nothing is sent off it. With telemetry off,
+`report` says so and reads nothing.
+
+In the report, each `up` attempt for a service counts as one resolution, so a mismatch
+followed by a `--here` retry counts twice. An `up` by a session that already holds the
+instance shows as "repeat ups" and is left out of the share rate.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT]` | Join or start services. With no names, every enabled service |
+| `timeshare restart <svc> [--take CAP [--from INSTANCE]] [--force]` | Restart a service you hold, in place, on the same port (`--force` restarts one you do not hold) |
+| `timeshare ls [--mine] [--all-projects]` | List instances, URLs, holders, notes |
+| `timeshare leave [svc...] [--all]` | Stop holding services |
+| `timeshare hold --for <duration>` | Keep this session live while it is idle (at most 60 minutes) |
+| `timeshare note [svc...] "text"` / `note --clear [svc...]` | Set or clear your note (at most 120 characters) |
+| `timeshare logs <svc> [-n N] [-f] [--raw]` | Print a service's log (ANSI is stripped unless `--raw`) |
+| `timeshare stop <svc> [--force]` | Leave, and stop it when no live holder is left |
+| `timeshare events [--unseen]` | Events on the instances this session holds |
+| `timeshare sweep [--quiet]` | Release dead sessions, reap dead supervisors, delete old files |
+| `timeshare doctor` | Show identity, state dir, config, ports. Exits 3 when `timeshare.toml` does not load |
+| `timeshare report [--since S] [--project NAME]` | Print local usage and savings telemetry (see User config and telemetry) |
+| `timeshare init` | Write a commented `timeshare.toml` template |
+| `timeshare schema` | Print the JSON schema |
+| `timeshare setup cc [--yes] [--force] [--remove\|--status]` | Install the Claude Code plugin (asks first) |
+| `timeshare update [--check] [--binary-only\|--plugin-only] [--yes]` | Update the binary and the plugin from the install source (asks first) |
+| `timeshare mcp` | Run the stdio MCP server (Claude Code starts it) |
+| `timeshare dev [profile]` | Start or join a profile's services and watch their logs in a terminal viewer (humans only; needs a terminal) |
+| `timeshare dev down [profile\|--all]` | Leave the services of a profile (or all of yours), and stop those that no live holder keeps |
+
+Global options: `--json`, `--session <ID>`, `--as <LABEL>`.
+
+MCP tools (in Claude Code: `mcp__plugin_timeshare_timeshare__<tool>`): `up`, `leave`,
+`note`, `hold`, `events`, `ls`, `logs`, `restart`, `doctor`.
+
+## Exit codes
+
+Every command exits with one of these codes. With `--json`, the envelope carries the same number in `exit_code` and a `code` string.
+
+| Exit | `code` | Meaning |
+| --- | --- | --- |
+| 0 | `ok` | Success (a service that listens but does not answer is a warning, not an error) |
+| 1 | `internal` | Internal error |
+| 2 | `usage` | Usage error (bad arguments, a hold over 60 minutes, a note over 120 characters, `init` over an existing file) |
+| 3 | `config_error` | Config error |
+| 10 | `mismatch` | Fingerprint mismatch; nothing started |
+| 11 | `capacity_refused` | `max_instances` refused |
+| 12 | `take_refused` | Capability take refused |
+| 13 | `forbidden` | Forbidden (not a holder, human-held, needs `--force`) |
+| 14 | `readiness_failed` | Readiness failed (timed out or exited) |
+| 15 | `no_identity` | No caller identity |
+| 16 | `agent_session` | `dev` refused in an agent session |
+| 17 | `not_found` | Instance or service not found |
+| 18 | `busy` | The instance slot is still stopping; run the command again in a few seconds |
+| 19 | `state_schema` | A state file has another schema version than this binary uses; stop the running instances with the binary that started them, or run `timeshare update` |
+| 20 | `external_failed` | cargo, claude or the release download failed |
+| 21 | `unknown_install` | `update` cannot tell how this binary was installed |
+| 22 | `needs_yes` | No terminal to confirm on, and no `--yes` |
+| 23 | `source_conflict` | The plugin is installed from another source |
+
+## JSON envelope
+
+`--json` and every MCP tool result use one shape:
+
+```json
+{
+  "ok": false,
+  "code": "mismatch",
+  "exit_code": 10,
+  "data": null,
+  "error": {
+    "message": "running instances differ from this checkout: api",
+    "hint_commands": ["timeshare up api --shared", "timeshare up api --here"]
+  }
+}
+```
+
+On success, `ok` is true, `error` is null and `data` holds the command's result.
+
+## Known limits
+
+- Worktree sharing needs git. Outside a git checkout timeshare works without git: the
+  directory that holds `timeshare.toml` is the project, and sessions in that directory
+  share its instances. Inside a checkout, commands that need the project say to install
+  git when it is missing. `ls --all-projects`, `hold`, `events`, `sweep`, `init`, `schema`
+  and the hooks still work.
+- `dotnet watch` can miss an edit made in the first seconds after `up`.
+- Agents other than Claude Code must set `TIMESHARE_SESSION` (or pass `--session`).
+  Session detection from the agent process tree comes in phase 3.
+- A `timeshare` command with the Claude Code env (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`)
+  but no visible `claude` ancestor counts as that agent session, keyed by its id, with no
+  anchor. A sandboxed Bash hides the ancestor, so this keeps agents agents. A side
+  effect: a terminal or tmux pane started from Claude Code also counts as that agent.
+  Unset those variables (or use `--session`) to act as yourself there. With `CLAUDECODE`
+  set but no id, the command fails with exit 15: set `TIMESHARE_SESSION`.
+- The MCP tools act on the session's project dir. An agent that works in another
+  worktree passes `cwd`.
+- The guard matches command text only. A command that a script or alias wraps is not
+  seen.
+- Instances share external state, e.g. the database. Two instances of an API on different
+  ports still use the same DB.
+
+## Contributing
+
+Build and install from a checkout, then connect the plugin:
+
+```sh
+cargo install --path crates/timeshare-cli
+timeshare setup cc
+```
+
+## Releases
+
+Releases are built by [cargo-dist](https://opensource.axo.dev/cargo-dist/) (pinned in
+`dist-workspace.toml`; the workflow is `.github/workflows/release.yml`) when a version tag
+such as `v0.1.0` is pushed. Each release carries the Linux binaries (`x86_64-unknown-linux-gnu`
+and `aarch64-unknown-linux-gnu`), the shell installer and `release-meta.json`
+(`{"version", "state_schema"}`, made by `scripts/release-meta.sh`), which `timeshare update`
+reads before it replaces the binary. `setup` and `update` find the releases and the plugin
+marketplace through `repository` in the root `Cargo.toml`. A fork sets its own URL there. An
+owner of `OWNER` counts as no repository.
+The six crates are also published to crates.io with `cargo publish --workspace` (cargo publishes
+them in dependency order). For a new version, change `version` in `[workspace.package]` and the
+`version` of each `timeshare-*` entry in `[workspace.dependencies]` together. Push the tag
+`v<version>` before `cargo publish`: `setup` and `update` pin the plugin of a crates.io install
+to that tag.
+The aarch64 build is checked in CI only (the release workflow builds it); a local build needs
+an aarch64 cross toolchain.
+
+## Development
+
+```sh
+cargo install cargo-nextest --locked
+cargo nextest run --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --check
+claude plugin validate plugin
+```
+
+[cargo-nextest](https://nexte.st) is the test runner. It runs each test in its own process,
+so the tests that use real processes, signals and locks cannot disturb each other, and it is
+faster. `cargo test --workspace` also works. The workspace has no doc tests.
+
+The e2e tests are off by default. To run them:
+
+```sh
+npm ci --prefix fixtures/vite-min
+TIMESHARE_E2E=1 cargo nextest run -p timeshare-cli -E 'binary(/^e2e_/)'
+```
+
+CI must set `TIMESHARE_E2E=1`, or the e2e tests do not run.
+
+### Timing tests
+
+Three tests have a time limit, so they are `#[ignore]` and CI does not run them: the hook
+must answer in under 20 ms (release build), and a fingerprint of a 5,000-file repository must
+take under 150 ms. Run them by hand on a quiet machine:
+
+```sh
+cargo nextest run --workspace --run-ignored only -E 'test(/_under_20ms$|^perf_large_tree_sized$/)'
+```
+
+### Property tests
+
+`timeshare-domain` and `timeshare-infra` use [proptest](https://proptest-rs.github.io/proptest/)
+for code that reads open-ended input (shell command splitting, path normalisation, capability
+limits, the event log, fingerprints). They run like any other test. When one fails, proptest prints the smallest
+failing input and saves it in a `proptest-regressions/` file next to the source. Commit
+that file so the case stays covered.
+
+### Test coverage
+
+```sh
+cargo install cargo-llvm-cov --locked
+rustup component add llvm-tools-preview
+scripts/coverage.sh          # add --html for a browsable report
+```
+
+The script measures line coverage with the tests excluded (`tests/`, `testing/` fakes and
+`fixtures/`), writes `target/llvm-cov/lcov.info` and refreshes `docs/badges/coverage.svg`,
+the badge at the top of this file. Commit the new badge with the change that moved the
+number. CI uploads the same report as an artifact and fails when line coverage is below 90%
+(`scripts/coverage.sh --min 90`).
+
+### Mutation testing
+
+[cargo-mutants](https://mutants.rs) changes the code in small ways and checks that a test
+fails. A change that no test notices points to a missing test. It is slow, so it is a manual
+check and not part of CI:
+
+```sh
+cargo install cargo-mutants --locked
+cargo mutants -p timeshare-domain -p timeshare-app --jobs 2
+```
+
+`.cargo/mutants.toml` leaves out the `testing/` fakes. Limit a run to one file with
+`--file crates/timeshare-domain/src/shell.rs`. Do not run it on `timeshare-platform-linux`
+or `timeshare-cli`: those tests need real processes and signals.
+
+The plugin's eval cases are in `plugin/evals/`. Run them with `claude plugin eval .` from
+`plugin/`.

@@ -1,0 +1,511 @@
+//! The command line.
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::time::Duration;
+use timeshare_app::error::AppError;
+use timeshare_app::ports::session::CallerHint;
+use timeshare_app::usecases::take::Take;
+use timeshare_domain::ids::InstanceId;
+use timeshare_domain::install::UpdateScope;
+use timeshare_domain::resolution::Mode;
+use timeshare_domain::telemetry::Since;
+
+/// The log lines `logs` prints when the caller gives no number.
+pub(crate) const DEFAULT_LOG_LINES: usize = 100;
+
+/// Share dev processes between Claude Code sessions.
+#[derive(Debug, Parser)]
+#[command(name = "timeshare", version)]
+pub(crate) struct Cli {
+    #[command(flatten)]
+    pub global: Global,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Flags every command takes.
+#[derive(Debug, Args)]
+pub(crate) struct Global {
+    /// Print the JSON envelope instead of text.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Act as this session id.
+    #[arg(long, global = true, value_name = "ID")]
+    pub session: Option<String>,
+    /// The label other sessions see for this caller.
+    #[arg(long = "as", global = true, value_name = "LABEL")]
+    pub label: Option<String>,
+}
+
+impl Global {
+    /// What the CLI knows about its caller.
+    pub(crate) fn hint(&self) -> CallerHint {
+        CallerHint {
+            explicit_session: self.session.clone(),
+            hook_session: None,
+            label: self.label.clone(),
+        }
+    }
+}
+
+/// Every subcommand, in the two stages that `run` dispatches.
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    #[command(flatten)]
+    User(UserCommand),
+    #[command(flatten)]
+    Edge(EdgeCommand),
+}
+
+/// The subcommands that run before the composition root exists.
+#[derive(Debug, Subcommand)]
+pub(crate) enum EdgeCommand {
+    /// The entry point of every Claude Code hook: one JSON object on stdin.
+    #[command(name = "__hook", hide = true)]
+    Hook {
+        /// Use this event name instead of `hook_event_name` (for tests).
+        #[arg(long, hide = true)]
+        event: Option<String>,
+    },
+    /// Run the stdio MCP server (started by Claude Code).
+    // The display order of `doctor` (clap counts the global flags too): on a tie clap
+    // sorts by name, so `mcp` stays between `doctor` and `events` in `--help`.
+    #[command(display_order = 14)]
+    Mcp,
+}
+
+/// The subcommands that run with the composed dependencies.
+#[derive(Debug, Subcommand)]
+pub(crate) enum UserCommand {
+    /// Join or start services (every enabled service when none is named).
+    Up(UpArgs),
+    /// Restart a service you hold, in place, on the same port.
+    Restart {
+        service: String,
+        #[command(flatten)]
+        take: TakeArgs,
+    },
+    /// Start your profile's services as a human holder and watch their logs (your
+    /// terminal only; agents use `up`).
+    Dev(DevArgs),
+    /// Run the supervisor of one instance (started by `up`).
+    #[command(name = "__supervise", hide = true)]
+    Supervise { id: String },
+    /// List the instances of this project.
+    Ls {
+        /// Only instances this session holds.
+        #[arg(long)]
+        mine: bool,
+        /// Instances of every project.
+        #[arg(long)]
+        all_projects: bool,
+        /// Print the `SessionStart` context block (or nothing).
+        #[arg(long)]
+        context: bool,
+    },
+    /// Leave services (this session no longer holds them).
+    Leave {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        services: Vec<String>,
+        /// Leave every instance this session holds, in every project.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Keep this session live while it is idle, for a while.
+    Hold {
+        /// How long, at most 60 minutes (e.g. `30m`).
+        #[arg(long = "for", value_name = "DURATION", value_parser = humantime::parse_duration)]
+        duration: Duration,
+    },
+    /// Set or clear this session's note on the services it holds.
+    Note {
+        /// Service names first, then the note text as the last argument
+        /// (`note web api "fixing login"`). A single argument is the note text for every
+        /// claim of this session in this project. With `--clear`, every argument is a service.
+        #[arg(value_name = "SERVICE|TEXT", required_unless_present = "clear")]
+        words: Vec<String>,
+        /// Clear the note instead of setting one.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Print the log of a service.
+    Logs {
+        service: String,
+        /// How many lines.
+        #[arg(short = 'n', default_value_t = DEFAULT_LOG_LINES)]
+        lines: usize,
+        /// Keep printing new output until Ctrl+C.
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Keep ANSI escape sequences.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Leave a service and stop it when no live holder is left.
+    Stop {
+        service: String,
+        /// Stop it now, even with other holders.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Release dead sessions, reap dead supervisors and delete old files.
+    Sweep {
+        /// Print nothing on success.
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Show what timeshare sees: identity, state dir, config, ports.
+    Doctor,
+    /// Events on the instances this session holds.
+    Events {
+        /// Only events not shown before (moves the cursor).
+        #[arg(long)]
+        unseen: bool,
+        /// Print the hook context text (or nothing).
+        #[arg(long)]
+        context: bool,
+    },
+    /// Connect timeshare to a harness: install the plugin (asks first unless `--yes`).
+    Setup(SetupArgs),
+    /// Replace the binary and the plugin from the install source (asks first unless `--yes`).
+    Update(UpdateArgs),
+    /// Print local usage and savings telemetry (stays on this machine).
+    Report {
+        /// Only this far back: 30d, 2w, 3m, 1y or YYYY-MM-DD (default: everything).
+        #[arg(long, value_parser = parse_since)]
+        since: Option<Since>,
+        /// Only the project with this name.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Write a commented timeshare.toml template in this directory.
+    Init,
+    /// Print the JSON schema of timeshare.toml.
+    Schema,
+}
+
+/// The harnesses `setup` knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum HarnessArg {
+    /// Claude Code.
+    Cc,
+}
+
+impl HarnessArg {
+    /// The name the harness registry knows.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Cc => "cc",
+        }
+    }
+}
+
+impl UserCommand {
+    /// The subcommand name as typed.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Up(_) => "up",
+            Self::Restart { .. } => "restart",
+            Self::Dev(_) => "dev",
+            Self::Supervise { .. } => "__supervise",
+            Self::Ls { .. } => "ls",
+            Self::Leave { .. } => "leave",
+            Self::Hold { .. } => "hold",
+            Self::Note { .. } => "note",
+            Self::Logs { .. } => "logs",
+            Self::Stop { .. } => "stop",
+            Self::Sweep { .. } => "sweep",
+            Self::Doctor => "doctor",
+            Self::Events { .. } => "events",
+            Self::Report { .. } => "report",
+            Self::Setup(_) => "setup",
+            Self::Update(_) => "update",
+            Self::Init => "init",
+            Self::Schema => "schema",
+        }
+    }
+}
+
+/// `up` flags.
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one bool for each `up` flag; clap rejects the combinations that conflict"
+)]
+pub(crate) struct UpArgs {
+    pub services: Vec<String>,
+    /// Join a matching instance, else start one here (the default).
+    #[arg(long, conflicts_with_all = ["shared", "here"])]
+    pub auto: bool,
+    /// Join a running instance even when it differs from this checkout.
+    #[arg(long, conflicts_with = "here")]
+    pub shared: bool,
+    /// Use or start the instance of this checkout.
+    #[arg(long)]
+    pub here: bool,
+    /// Join running dependencies even when they differ from this checkout.
+    #[arg(long)]
+    pub shared_deps: bool,
+    #[command(flatten)]
+    pub take: TakeArgs,
+    /// Your note on the services, shown to other holders.
+    #[arg(long, value_name = "TEXT")]
+    pub note: Option<String>,
+}
+
+impl UpArgs {
+    /// The resolution mode the flags ask for.
+    pub(crate) const fn mode(&self) -> Mode {
+        match (self.auto, self.shared, self.here) {
+            (false, true, _) => Mode::Shared,
+            (false, false, true) => Mode::Here,
+            (true, _, _) | (false, false, false) => Mode::Auto,
+        }
+    }
+}
+
+/// `setup` flags.
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one bool for each `setup` flag; clap rejects `--remove` with `--status`"
+)]
+pub(crate) struct SetupArgs {
+    pub harness: HarnessArg,
+    /// Do not ask before changing the harness.
+    #[arg(long)]
+    pub yes: bool,
+    /// Replace a plugin that is installed from another source.
+    #[arg(long)]
+    pub force: bool,
+    /// Uninstall the plugin and remove its marketplace.
+    #[arg(long, conflicts_with = "status")]
+    pub remove: bool,
+    /// Show the plugin state only.
+    #[arg(long)]
+    pub status: bool,
+}
+
+/// What `setup` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetupMode {
+    Status,
+    Remove,
+    Install { force: bool },
+}
+
+impl SetupArgs {
+    /// What the flags ask for.
+    pub(crate) const fn mode(&self) -> SetupMode {
+        match (self.status, self.remove) {
+            (true, _) => SetupMode::Status,
+            (false, true) => SetupMode::Remove,
+            (false, false) => SetupMode::Install { force: self.force },
+        }
+    }
+}
+
+/// `update` flags.
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one bool for each `update` flag; clap rejects `--binary-only` with `--plugin-only`"
+)]
+pub(crate) struct UpdateArgs {
+    /// Show what would change and change nothing.
+    #[arg(long)]
+    pub check: bool,
+    /// Update the binary only.
+    #[arg(long, conflicts_with = "plugin_only")]
+    pub binary_only: bool,
+    /// Update the plugin only.
+    #[arg(long)]
+    pub plugin_only: bool,
+    /// Do not ask before changing anything.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+impl UpdateArgs {
+    /// The parts the flags ask to update.
+    pub(crate) const fn scope(&self) -> UpdateScope {
+        match (self.binary_only, self.plugin_only) {
+            (true, _) => UpdateScope::BinaryOnly,
+            (false, true) => UpdateScope::PluginOnly,
+            (false, false) => UpdateScope::All,
+        }
+    }
+}
+
+/// `dev [profile]` and `dev down [profile | --all]`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct DevArgs {
+    #[command(subcommand)]
+    pub action: Option<DevAction>,
+    /// The profile (`default` when omitted).
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DevAction {
+    /// End your human claims; services that nobody else holds stop at once.
+    Down {
+        /// The profile (`default` when omitted).
+        #[arg(conflicts_with = "all")]
+        profile: Option<String>,
+        /// Every human claim of yours in this project.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+/// Capability takes, shared by `up` and `restart`.
+#[derive(Debug, Args)]
+pub(crate) struct TakeArgs {
+    /// Take this capability (repeatable; `all` takes every one the service lists).
+    #[arg(long = "take", value_name = "CAP")]
+    pub take: Vec<String>,
+    /// Take it from this instance.
+    #[arg(long, value_name = "INSTANCE")]
+    pub from: Option<String>,
+    /// Go ahead although others hold the instance (a take from it, or a restart of an
+    /// instance you do not hold).
+    #[arg(long)]
+    pub force: bool,
+}
+
+impl TakeArgs {
+    /// The take that the flags ask for. A `--from` that cannot be an instance id is a
+    /// usage error.
+    pub(crate) fn take(&self) -> Result<Take, AppError> {
+        let from = self.from.as_deref().map(InstanceId::parse).transpose()?;
+        Ok(Take::parse(&self.take, from, self.force))
+    }
+}
+
+fn parse_since(text: &str) -> Result<Since, String> {
+    Since::parse(text)
+        .ok_or_else(|| format!("bad --since value {text:?}: use 30d, 2w, 3m, 1y or YYYY-MM-DD"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use timeshare_app::testing::TestResult;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn help_lists_mcp_between_doctor_and_events() {
+        let help = Cli::command().render_help().to_string();
+        let names: Vec<&str> = help
+            .lines()
+            .filter_map(|l| l.strip_prefix("  ")?.split(' ').next())
+            .collect();
+        assert!(names.windows(3).any(|w| w == ["doctor", "mcp", "events"]));
+        assert!(!help.contains("__hook") && !help.contains("__supervise"));
+    }
+
+    #[test]
+    fn global_flags_become_hint() {
+        let cli = Cli::parse_from(["timeshare", "ls", "--session", "s1", "--as", "alice"]);
+        assert_eq!(
+            cli.global.hint(),
+            CallerHint {
+                explicit_session: Some("s1".into()),
+                hook_session: None,
+                label: Some("alice".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn note_splits_into_services_and_text() -> TestResult {
+        let cli = Cli::parse_from(["timeshare", "note", "web", "api", "on it"]);
+        let Command::User(UserCommand::Note { words, clear }) = cli.command else {
+            return Err("not note".into());
+        };
+        assert_eq!(words, ["web", "api", "on it"]);
+        assert!(!clear);
+        assert!(Cli::try_parse_from(["timeshare", "note"]).is_err());
+        assert!(Cli::try_parse_from(["timeshare", "note", "--clear"]).is_ok());
+        assert!(Cli::try_parse_from(["timeshare", "leave"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dev_takes_a_profile_or_down() {
+        let dev = |argv: &[&str]| {
+            let full: Vec<&str> = ["timeshare", "dev"].iter().chain(argv).copied().collect();
+            match Cli::try_parse_from(full).map(|c| c.command) {
+                Ok(Command::User(UserCommand::Dev(args))) => Some((args.profile, args.action)),
+                _ => None,
+            }
+        };
+        assert!(matches!(dev(&[]), Some((None, None))));
+        assert!(matches!(dev(&["front"]), Some((Some(p), None)) if p == "front"));
+        assert!(matches!(
+            dev(&["down"]),
+            Some((
+                None,
+                Some(DevAction::Down {
+                    profile: None,
+                    all: false
+                })
+            ))
+        ));
+        assert!(matches!(
+            dev(&["down", "front"]),
+            Some((None, Some(DevAction::Down { profile: Some(p), all: false }))) if p == "front"
+        ));
+        assert!(matches!(
+            dev(&["down", "--all"]),
+            Some((
+                None,
+                Some(DevAction::Down {
+                    profile: None,
+                    all: true
+                })
+            ))
+        ));
+        assert!(dev(&["down", "front", "--all"]).is_none());
+    }
+
+    #[test]
+    fn up_modes_exclude_each_other_and_take_repeats() -> TestResult {
+        for pair in [
+            ["--auto", "--shared"],
+            ["--shared", "--here"],
+            ["--auto", "--here"],
+        ] {
+            let argv = ["timeshare", "up", "api", pair[0], pair[1]];
+            assert!(Cli::try_parse_from(argv).is_err(), "{pair:?}");
+        }
+        let cli = Cli::parse_from([
+            "timeshare",
+            "up",
+            "api",
+            "web",
+            "--take",
+            "pay",
+            "--take",
+            "all",
+            "--note",
+            "hi",
+        ]);
+        let Command::User(UserCommand::Up(up)) = cli.command else {
+            return Err("not up".into());
+        };
+        assert_eq!(up.services, ["api", "web"]);
+        assert_eq!(up.take.take, ["pay", "all"]);
+        assert_eq!(up.note.as_deref(), Some("hi"));
+        assert!(Cli::try_parse_from(["timeshare", "up", "--new"]).is_err());
+        assert!(Cli::try_parse_from(["timeshare", "restart"]).is_err());
+        Ok(())
+    }
+}

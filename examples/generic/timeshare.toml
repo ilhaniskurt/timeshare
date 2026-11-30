@@ -1,0 +1,41 @@
+name = "my-app"
+
+[capabilities.payments-sandbox]
+description = "Vendor allows one webhook listener per key"   # limit = 1 (default)
+
+[capabilities.mail-relay]
+limit = 3
+
+[services.api]
+runtime = "dotnet"
+project = "src/Api"
+watch = true
+preferred_port = 5000
+max_instances = 2
+linger = "10m"
+guard = ["scripts/launch-dev.sh"]
+ready = { http = "/health" }
+capabilities = ["payments-sandbox", "mail-relay"]
+without.payments-sandbox = { env = { Payments__Enabled = "false" } }
+without.mail-relay       = { args = ["--no-mail"] }
+
+[services.web]
+runtime = "npm"
+dir = "web"
+script = "dev"
+port_arg = "--port"
+preferred_port = 3000
+depends_on = ["api"]
+env = { API_URL = "{services.api.url}" }
+
+[services.docs]
+runtime = "command"
+cmd = ["python3", "-m", "http.server", "{port}"]
+
+[profiles.default]          # `timeshare dev`
+services = ["api", "web"]
+mode = "here"               # here | auto | shared (same meaning as `up`)
+
+[profiles.front]            # `timeshare dev front`
+services = ["web"]
+mode = "auto"

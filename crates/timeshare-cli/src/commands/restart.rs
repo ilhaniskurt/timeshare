@@ -1,0 +1,28 @@
+//! `timeshare restart <service> [--take <cap>]… [--from <instance>] [--force]`.
+
+use super::Ctx;
+use super::up::{ServiceView, service_text, up_error_text};
+use crate::args::TakeArgs;
+use crate::output::Done;
+use timeshare_app::deps::Deps;
+use timeshare_app::error::AppError;
+use timeshare_app::usecases::restart::{RestartRequest, restart};
+use timeshare_domain::ids::ServiceName;
+
+pub(crate) fn run(ctx: &Ctx, service: &str, take: &TakeArgs) -> Done {
+    let result = take.take().and_then(|take| {
+        let req = RestartRequest {
+            cwd: ctx.cwd.clone(),
+            hint: ctx.hint.clone(),
+            service: ServiceName(service.to_owned()),
+            take,
+        };
+        view(&ctx.deps, &req)
+    });
+    ctx.emit_with(&result, service_text, up_error_text)
+}
+
+/// Runs `restart` and returns its JSON view.
+pub(crate) fn view(deps: &Deps, req: &RestartRequest) -> Result<ServiceView, AppError> {
+    restart(deps, req).map(|r| ServiceView::from(&r))
+}

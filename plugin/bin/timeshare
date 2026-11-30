@@ -1,0 +1,68 @@
+#!/bin/sh
+# Finds the real timeshare binary and runs it with all arguments.
+# Order: $TIMESHARE_BIN, $HOME/.cargo/bin/timeshare, the first other `timeshare` on PATH.
+# This file is itself named `timeshare` and may be on PATH, so it never runs itself:
+# every candidate is compared with this file (`-ef` follows symlinks), and
+# TIMESHARE_SHIM_ACTIVE stops any chain that still leads back here.
+# Only absolute candidates are used, so a file in the project dir is never run.
+
+self=$0
+
+usable() {
+    case $1 in
+    /*) ;;
+    *) return 1 ;;
+    esac
+    [ -f "$1" ] && [ -x "$1" ] && ! [ "$1" -ef "$self" ]
+}
+
+run() {
+    TIMESHARE_SHIM_ACTIVE=1
+    export TIMESHARE_SHIM_ACTIVE
+    if [ "${1:-}" = "__hook" ]; then
+        # Hooks must never break a session: a binary that cannot run is not an error.
+        "$candidate" "$@"
+        exit 0
+    fi
+    exec "$candidate" "$@"
+}
+
+find_binary() {
+    [ -z "${TIMESHARE_SHIM_ACTIVE:-}" ] || return 1
+    candidate=${TIMESHARE_BIN:-}
+    if usable "$candidate"; then return 0; fi
+    candidate=${HOME:-.}/.cargo/bin/timeshare
+    if usable "$candidate"; then return 0; fi
+    old_ifs=$IFS
+    IFS=:
+    set -f
+    for dir in $PATH; do
+        case $dir in
+        /*) ;;
+        *) continue ;;
+        esac
+        candidate=${dir%/}/timeshare
+        if usable "$candidate"; then
+            set +f
+            IFS=$old_ifs
+            return 0
+        fi
+    done
+    set +f
+    IFS=$old_ifs
+    return 1
+}
+
+if find_binary; then
+    run "$@"
+fi
+
+if [ "${1:-}" = "__hook" ]; then
+    exit 0
+fi
+if [ -n "${TIMESHARE_SHIM_ACTIVE:-}" ]; then
+    echo "timeshare: the plugin shim was called by itself; check TIMESHARE_BIN and PATH" >&2
+else
+    echo "timeshare: binary not found; install with: cargo install --locked timeshare-cli" >&2
+fi
+exit 127

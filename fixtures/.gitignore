@@ -1,0 +1,5 @@
+bin/
+obj/
+# No slash: the e2e tests replace node_modules with a symlink.
+node_modules
+.vite/

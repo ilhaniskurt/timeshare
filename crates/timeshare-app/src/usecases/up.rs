@@ -1,0 +1,79 @@
+//! `up`: join or start the services a caller asks for, all or nothing.
+
+use crate::deps::Deps;
+use crate::error::AppError;
+use crate::ports::session::CallerHint;
+use crate::usecases::caller::load_project;
+use crate::usecases::claims_view::HolderLine;
+use crate::usecases::take::Take;
+use crate::usecases::up_exec::execute_plan;
+use crate::usecases::up_plan::{UpCtx, plan_up};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+use timeshare_domain::instance::ReadinessOutcome;
+use timeshare_domain::resolution::Mode;
+
+/// What the caller asked `up` for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpRequest {
+    pub cwd: PathBuf,
+    /// Empty means every enabled service.
+    pub services: Vec<ServiceName>,
+    pub mode: Mode,
+    pub shared_deps: bool,
+    pub take: Take,
+    pub note: Option<String>,
+    pub hint: CallerHint,
+}
+
+/// What `up` did for one service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpAction {
+    Joined,
+    JoinedDespiteMismatch {
+        groups: Vec<String>,
+    },
+    Started,
+    RestartedCrashed,
+    /// Restarted in place by `restart`.
+    Restarted,
+}
+
+/// The outcome for one service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceReport {
+    pub service: ServiceName,
+    pub instance: InstanceId,
+    pub url: String,
+    pub port: u16,
+    pub action: UpAction,
+    pub readiness: Option<ReadinessOutcome>,
+    pub holders: Vec<HolderLine>,
+    pub capabilities: BTreeMap<CapabilityName, bool>,
+    pub stale: Option<Vec<String>>,
+    pub warnings: Vec<String>,
+}
+
+/// The outcome of `up`, dependencies first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpReport {
+    pub services: Vec<ServiceReport>,
+}
+
+/// Resolves every service and plans all starts, then starts the layers in order and
+/// waits for each layer to be ready before the next one starts.
+pub fn up(deps: &Deps, req: &UpRequest) -> Result<UpReport, AppError> {
+    let caller = deps.sessions.resolve(&req.hint)?;
+    let (loaded, project) = load_project(deps, &req.cwd)?;
+    // One lock acquisition covers the plan and the first layer.
+    let guard = deps.lock.project(&project)?;
+    let cx = UpCtx {
+        deps,
+        req,
+        loaded: &loaded,
+        caller: &caller,
+    };
+    let plan = plan_up(&cx, deps.clock.now(), &guard)?;
+    execute_plan(&cx, plan, guard)
+}

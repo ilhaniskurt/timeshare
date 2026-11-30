@@ -1,0 +1,538 @@
+//! The one error type use cases return, with its exit code and JSON code.
+
+use crate::ports::config::ConfigError;
+use crate::ports::fingerprint::FingerprintError;
+use crate::ports::git::GitError;
+use crate::ports::install::InstallError;
+use crate::ports::lock::LockError;
+use crate::ports::process::{SignalError, SpawnError};
+use crate::ports::session::IdentityError;
+use crate::ports::store::StoreError;
+use crate::runtime::RuntimeError;
+use std::fmt;
+use timeshare_domain::capability::TakeRefusal;
+use timeshare_domain::capacity::{CapacityRefusal, CapacityScope};
+use timeshare_domain::ids::{CapabilityName, IdError, InstanceId, ServiceName};
+use timeshare_domain::instance::{ReadinessOutcome, TransitionError};
+use timeshare_domain::resolution::MismatchReport;
+
+/// Why a use case failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppError {
+    /// Argument-level error, such as a hold that is too long.
+    Usage(String),
+    Config(ConfigError),
+    /// `requested` are the services the caller named; other reports are dependencies.
+    Unresolved {
+        reports: Vec<MismatchReport>,
+        requested: Vec<ServiceName>,
+    },
+    Capacity {
+        service: ServiceName,
+        refusal: CapacityRefusal,
+    },
+    /// `service` asked for `cap` with `--take`.
+    TakeRefused {
+        service: ServiceName,
+        cap: CapabilityName,
+        refusal: TakeRefusal,
+    },
+    Forbidden(String),
+    Readiness {
+        service: ServiceName,
+        outcome: ReadinessOutcome,
+        log_tail: Vec<String>,
+    },
+    NoIdentity(String),
+    AgentSession,
+    NotFound(String),
+    /// The instance slot is still stopping; the caller may retry soon.
+    Busy(String),
+    Internal(String),
+    /// A state file has another schema version than this binary uses.
+    StateSchema {
+        found: u32,
+        ours: u32,
+    },
+    /// cargo, claude or the release download failed.
+    External {
+        tool: String,
+        message: String,
+    },
+    /// `update` cannot tell how this binary was installed.
+    UnknownInstall(String),
+    /// No terminal to confirm on, and no `--yes`.
+    NeedsYes(String),
+    /// The plugin is installed from another source.
+    SourceConflict(String),
+}
+
+impl AppError {
+    /// The process exit code (README table).
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Internal(_) => 1,
+            Self::Usage(_) => 2,
+            Self::Config(_) => 3,
+            Self::Unresolved { .. } => 10,
+            Self::Capacity { .. } => 11,
+            Self::TakeRefused { .. } => 12,
+            Self::Forbidden(_) => 13,
+            Self::Readiness { .. } => 14,
+            Self::NoIdentity(_) => 15,
+            Self::AgentSession => 16,
+            Self::NotFound(_) => 17,
+            Self::Busy(_) => 18,
+            Self::StateSchema { .. } => 19,
+            Self::External { .. } => 20,
+            Self::UnknownInstall(_) => 21,
+            Self::NeedsYes(_) => 22,
+            Self::SourceConflict(_) => 23,
+        }
+    }
+
+    /// The `snake_case` `code` of the JSON envelope.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Internal(_) => "internal",
+            Self::Usage(_) => "usage",
+            Self::Config(_) => "config_error",
+            Self::Unresolved { .. } => "mismatch",
+            Self::Capacity { .. } => "capacity_refused",
+            Self::TakeRefused { .. } => "take_refused",
+            Self::Forbidden(_) => "forbidden",
+            Self::Readiness { .. } => "readiness_failed",
+            Self::NoIdentity(_) => "no_identity",
+            Self::AgentSession => "agent_session",
+            Self::NotFound(_) => "not_found",
+            Self::Busy(_) => "busy",
+            Self::StateSchema { .. } => "state_schema",
+            Self::External { .. } => "external_failed",
+            Self::UnknownInstall(_) => "unknown_install",
+            Self::NeedsYes(_) => "needs_yes",
+            Self::SourceConflict(_) => "source_conflict",
+        }
+    }
+
+    /// Commands that would get past this error, without duplicates, in report order.
+    pub fn hint_commands(&self) -> Vec<String> {
+        if let Self::TakeRefused {
+            service,
+            cap,
+            refusal,
+        } = self
+        {
+            let take = |from: &InstanceId| {
+                format!(
+                    "timeshare up {} --take {} --from {}",
+                    service.0, cap.0, from.0
+                )
+            };
+            return match refusal {
+                TakeRefusal::LimitReached { holders } => holders.iter().map(take).collect(),
+                TakeRefusal::NeedsForce { instance, .. } => {
+                    vec![format!("{} --force", take(instance))]
+                }
+                TakeRefusal::HumanHeld { .. } => Vec::new(),
+            };
+        }
+        let Self::Unresolved { reports, requested } = self else {
+            return Vec::new();
+        };
+        let named: Vec<&str> = requested.iter().map(|s| s.0.as_str()).collect();
+        let mut hints: Vec<String> = Vec::new();
+        for r in reports {
+            let svc = &r.service.0;
+            let first = if requested.contains(&r.service) {
+                format!("timeshare up {svc} --shared")
+            } else {
+                format!("timeshare up {} --shared-deps", named.join(" "))
+            };
+            push_unique(&mut hints, first);
+            push_unique(&mut hints, format!("timeshare up {svc} --here"));
+        }
+        hints
+    }
+}
+
+/// Appends `item` unless `list` has it already.
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(m)
+            | Self::Forbidden(m)
+            | Self::NoIdentity(m)
+            | Self::NotFound(m)
+            | Self::Busy(m)
+            | Self::UnknownInstall(m)
+            | Self::NeedsYes(m)
+            | Self::SourceConflict(m)
+            | Self::Internal(m) => f.write_str(m),
+            Self::StateSchema { found, ours } => write!(
+                f,
+                "state files have schema {found}, this timeshare uses schema {ours}; stop the running instances with the binary that started them, or run timeshare update"
+            ),
+            Self::External { tool, message } => write!(f, "{tool}: {message}"),
+            Self::Config(e) => write!(f, "config error: {e}"),
+            Self::Unresolved { reports, .. } => {
+                let names: Vec<&str> = reports.iter().map(|r| r.service.0.as_str()).collect();
+                write!(
+                    f,
+                    "running instances differ from this checkout: {}",
+                    names.join(", ")
+                )
+            }
+            Self::Capacity { service, refusal } => match refusal.scope {
+                CapacityScope::Service => write!(
+                    f,
+                    "{}: max_instances reached and every instance has a live holder ({} running)",
+                    service.0,
+                    refusal.instances.len()
+                ),
+                CapacityScope::Global => write!(
+                    f,
+                    "every one of the {} instances across all projects (global max_instances) \
+                     has a live holder",
+                    refusal.instances.len()
+                ),
+            },
+            Self::TakeRefused { refusal, .. } => match refusal {
+                TakeRefusal::LimitReached { .. } => {
+                    f.write_str("capability limit reached and no slot can be taken")
+                }
+                TakeRefusal::HumanHeld { instance } => {
+                    write!(f, "{} is held by a human", instance.0)
+                }
+                TakeRefusal::NeedsForce { instance, .. } => {
+                    write!(f, "{} has other holders; use --force", instance.0)
+                }
+            },
+            Self::Readiness {
+                service, outcome, ..
+            } => write!(
+                f,
+                "{} did not become ready: {}",
+                service.0,
+                outcome_text(*outcome)
+            ),
+            Self::AgentSession => f.write_str("`dev` cannot run inside an agent session"),
+        }
+    }
+}
+
+fn outcome_text(outcome: ReadinessOutcome) -> String {
+    match outcome {
+        ReadinessOutcome::Answered => "answered".into(),
+        ReadinessOutcome::Listening => "listening but not answering".into(),
+        ReadinessOutcome::TimedOut => "timed out".into(),
+        ReadinessOutcome::Exited { code: Some(n) } => format!("exited with code {n}"),
+        ReadinessOutcome::Exited { code: None } => "exited".into(),
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<ConfigError> for AppError {
+    fn from(e: ConfigError) -> Self {
+        Self::Config(e)
+    }
+}
+
+impl From<IdError> for AppError {
+    fn from(e: IdError) -> Self {
+        Self::Usage(e.to_string())
+    }
+}
+
+impl From<RuntimeError> for AppError {
+    fn from(e: RuntimeError) -> Self {
+        Self::Config(ConfigError::message(e.to_string()))
+    }
+}
+
+impl From<StoreError> for AppError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::Schema { found, ours } => Self::StateSchema { found, ours },
+            StoreError::Io(m) => Self::Internal(m),
+        }
+    }
+}
+
+impl From<InstallError> for AppError {
+    fn from(e: InstallError) -> Self {
+        match e {
+            InstallError::Tool { tool, message } => Self::External { tool, message },
+            InstallError::Parse(message) => Self::External {
+                tool: "timeshare".into(),
+                message,
+            },
+            InstallError::Io(m) => Self::Internal(m),
+            InstallError::NotFound(m) => Self::UnknownInstall(m),
+        }
+    }
+}
+
+impl From<IdentityError> for AppError {
+    fn from(e: IdentityError) -> Self {
+        Self::NoIdentity(e.to_string())
+    }
+}
+
+macro_rules! internal_from {
+    ($($t:ty),*) => {
+        $(impl From<$t> for AppError {
+            fn from(e: $t) -> Self {
+                AppError::Internal(e.to_string())
+            }
+        })*
+    };
+}
+
+internal_from!(
+    LockError,
+    SpawnError,
+    SignalError,
+    GitError,
+    FingerprintError,
+    TransitionError
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timeshare_domain::ids::InstanceId;
+
+    fn svc() -> ServiceName {
+        ServiceName("web".into())
+    }
+
+    #[test]
+    fn app_error_exit_codes_match_table() {
+        let cases = [
+            (AppError::Internal("x".into()), 1, "internal"),
+            (AppError::Usage("x".into()), 2, "usage"),
+            (
+                AppError::Config(ConfigError::message("x".into())),
+                3,
+                "config_error",
+            ),
+            (
+                AppError::Unresolved {
+                    reports: Vec::new(),
+                    requested: Vec::new(),
+                },
+                10,
+                "mismatch",
+            ),
+            (
+                AppError::Capacity {
+                    service: svc(),
+                    refusal: CapacityRefusal {
+                        scope: CapacityScope::Service,
+                        instances: Vec::new(),
+                    },
+                },
+                11,
+                "capacity_refused",
+            ),
+            (
+                refused(TakeRefusal::HumanHeld {
+                    instance: InstanceId("i".into()),
+                }),
+                12,
+                "take_refused",
+            ),
+            (AppError::Forbidden("x".into()), 13, "forbidden"),
+            (
+                AppError::Readiness {
+                    service: svc(),
+                    outcome: ReadinessOutcome::TimedOut,
+                    log_tail: Vec::new(),
+                },
+                14,
+                "readiness_failed",
+            ),
+            (AppError::NoIdentity("x".into()), 15, "no_identity"),
+            (AppError::AgentSession, 16, "agent_session"),
+            (AppError::NotFound("x".into()), 17, "not_found"),
+            (AppError::Busy("x".into()), 18, "busy"),
+        ];
+        for (err, exit, code) in cases {
+            assert_eq!((err.exit_code(), err.code()), (exit, code), "{err:?}");
+        }
+    }
+
+    fn report(name: &str) -> MismatchReport {
+        MismatchReport {
+            service: ServiceName(name.into()),
+            candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unresolved_hints_shared_and_here_per_service() {
+        let err = AppError::Unresolved {
+            reports: vec![report("web")],
+            requested: vec![svc()],
+        };
+        assert_eq!(
+            err.hint_commands(),
+            vec!["timeshare up web --shared", "timeshare up web --here"]
+        );
+        assert_eq!(AppError::AgentSession.hint_commands(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn unresolved_dependency_hints_shared_deps() {
+        let err = AppError::Unresolved {
+            reports: vec![report("api"), report("db"), report("web")],
+            requested: vec![svc(), ServiceName("admin".into())],
+        };
+        assert_eq!(
+            err.hint_commands(),
+            vec![
+                "timeshare up web admin --shared-deps",
+                "timeshare up api --here",
+                "timeshare up db --here",
+                "timeshare up web --shared",
+                "timeshare up web --here",
+            ]
+        );
+    }
+
+    fn refused(refusal: TakeRefusal) -> AppError {
+        AppError::TakeRefused {
+            service: svc(),
+            cap: CapabilityName("pay".into()),
+            refusal,
+        }
+    }
+
+    #[test]
+    fn take_refused_hints_take_from_each_holder() {
+        let err = refused(TakeRefusal::LimitReached {
+            holders: vec![
+                InstanceId("a.web.1.0".into()),
+                InstanceId("a.web.2.0".into()),
+            ],
+        });
+        assert_eq!(
+            err.hint_commands(),
+            vec![
+                "timeshare up web --take pay --from a.web.1.0",
+                "timeshare up web --take pay --from a.web.2.0",
+            ]
+        );
+        let human = refused(TakeRefusal::HumanHeld {
+            instance: InstanceId("a.web.1.0".into()),
+        });
+        assert_eq!(human.hint_commands(), Vec::<String>::new());
+        let force = refused(TakeRefusal::NeedsForce {
+            instance: InstanceId("a.web.1.0".into()),
+            others: Vec::new(),
+        });
+        assert_eq!(
+            force.hint_commands(),
+            vec!["timeshare up web --take pay --from a.web.1.0 --force"]
+        );
+    }
+
+    #[test]
+    fn readiness_message_is_readable() {
+        let err = AppError::Readiness {
+            service: svc(),
+            outcome: ReadinessOutcome::Exited { code: Some(3) },
+            log_tail: Vec::new(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "web did not become ready: exited with code 3"
+        );
+    }
+
+    #[test]
+    fn new_codes() {
+        for (e, n, c) in [
+            (
+                AppError::StateSchema { found: 2, ours: 1 },
+                19,
+                "state_schema",
+            ),
+            (
+                AppError::External {
+                    tool: "cargo".into(),
+                    message: "x".into(),
+                },
+                20,
+                "external_failed",
+            ),
+            (AppError::UnknownInstall("x".into()), 21, "unknown_install"),
+            (AppError::NeedsYes("x".into()), 22, "needs_yes"),
+            (AppError::SourceConflict("x".into()), 23, "source_conflict"),
+        ] {
+            assert_eq!((e.exit_code(), e.code()), (n, c));
+        }
+    }
+
+    #[test]
+    fn store_schema_maps_to_state_schema() {
+        assert_eq!(
+            AppError::from(StoreError::Schema { found: 2, ours: 1 }).exit_code(),
+            19
+        );
+    }
+
+    #[test]
+    fn state_schema_text_names_both_versions_and_the_fix() {
+        let t = AppError::StateSchema { found: 2, ours: 1 }.to_string();
+        assert!(t.contains("schema 2") && t.contains("schema 1") && t.contains("timeshare update"));
+    }
+
+    #[test]
+    fn install_errors_map_to_exit_codes() {
+        let tool = InstallError::Tool {
+            tool: "cargo".into(),
+            message: "x".into(),
+        };
+        assert_eq!(AppError::from(tool).exit_code(), 20);
+        assert_eq!(
+            AppError::from(InstallError::Parse("x".into())).exit_code(),
+            20
+        );
+        assert_eq!(AppError::from(InstallError::Io("x".into())).exit_code(), 1);
+        assert_eq!(
+            AppError::from(InstallError::NotFound("x".into())).exit_code(),
+            21
+        );
+    }
+
+    #[test]
+    fn port_errors_map_to_internal_config_or_identity() {
+        assert_eq!(
+            AppError::from(StoreError::Schema { found: 2, ours: 1 }).exit_code(),
+            19
+        );
+        let unsafe_id = AppError::from(IdError("../x".into()));
+        assert_eq!((unsafe_id.exit_code(), unsafe_id.code()), (2, "usage"));
+        assert_eq!(
+            AppError::from(RuntimeError::Invalid {
+                service: ServiceName("api".into()),
+                key: None,
+                message: "x".into(),
+            })
+            .exit_code(),
+            3
+        );
+        assert_eq!(
+            AppError::from(IdentityError::NotFound("x".into())).exit_code(),
+            15
+        );
+    }
+}

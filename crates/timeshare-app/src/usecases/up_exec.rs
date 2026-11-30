@@ -1,0 +1,587 @@
+//! Execution for `up`: commits each layer under the project lock, then waits for it.
+
+use crate::config::ServiceConfig;
+use crate::deps::Deps;
+use crate::error::AppError;
+use crate::ports::config::LoadedConfig;
+use crate::ports::lock::LockGuard;
+use crate::ports::store::SupervisorRequest;
+use crate::usecases::caller::emit;
+use crate::usecases::claims_view::holder_lines;
+use crate::usecases::launch::{allocate_port, launch_plan};
+use crate::usecases::requests::Requests;
+use crate::usecases::up::{ServiceReport, UpAction, UpReport};
+use crate::usecases::up_plan::{
+    PlannedAction, PlannedService, PlannedTake, UpCtx, UpPlan, plan_layer, primary_slot,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+use timeshare_domain::capability::{Grant, TakePlan, VictimAction};
+use timeshare_domain::claim::{Claim, Note};
+use timeshare_domain::event::EventKind;
+use timeshare_domain::fingerprint::Fingerprint;
+use timeshare_domain::ids::{CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName};
+use timeshare_domain::instance::{
+    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason, local_url,
+};
+use timeshare_domain::session::{HolderKind, SessionKey};
+use timeshare_domain::telemetry::Fact;
+
+const POLL: Duration = Duration::from_millis(250);
+/// Extra time on top of the runtime's readiness timeout before `up` gives up.
+const GRACE: Duration = Duration::from_secs(5);
+const LOG_TAIL: usize = 20;
+const LISTENING_WARNING: &str = "listening but not answering yet";
+
+/// Everything one execution needs about the caller and the project.
+pub(super) struct Exec<'a> {
+    pub(super) deps: &'a Deps,
+    pub(super) loaded: &'a LoadedConfig,
+    pub(super) project: ProjectId,
+    pub(super) key: SessionKey,
+    pub(super) label: String,
+    pub(super) note: Option<Note>,
+}
+
+impl Exec<'_> {
+    /// The caller as the actor of an event.
+    pub(super) fn actor(&self) -> (SessionKey, String) {
+        (self.key.clone(), self.label.clone())
+    }
+}
+
+/// One service after its layer is committed.
+pub(super) struct Committed {
+    pub(super) service: ServiceName,
+    pub(super) instance: InstanceId,
+    pub(super) action: UpAction,
+    pub(super) stale: Option<Vec<String>>,
+    /// Started or restarted: wait this long for readiness. None for a join.
+    pub(super) wait: Option<Duration>,
+}
+
+/// Runs `plan` layer by layer. `guard` is the project lock taken for planning; it covers
+/// the first layer. Each later layer takes the lock again and is planned again.
+/// Started layers stay running when a later layer fails.
+pub(super) fn execute_plan(
+    cx: &UpCtx<'_>,
+    plan: UpPlan,
+    guard: LockGuard,
+) -> Result<UpReport, AppError> {
+    let UpCtx { deps, caller, .. } = *cx;
+    let ex = Exec {
+        deps,
+        loaded: cx.loaded,
+        project: plan.project.clone(),
+        key: caller.key(),
+        label: caller.label.clone(),
+        note: plan.note.clone(),
+    };
+    let order: Vec<Vec<ServiceName>> = plan
+        .layers
+        .iter()
+        .map(|l| l.iter().map(|p| p.service.clone()).collect())
+        .collect();
+    // Later layers are planned again, takes included.
+    let first_layer = plan.layers.into_iter().next().unwrap_or_default();
+    let first_takes = plan
+        .takes
+        .into_iter()
+        .filter(|t| first_layer.iter().any(|p| p.service == t.service))
+        .collect();
+    let mut first = Some((first_layer, first_takes, plan.global_evictions));
+    let mut guard = Some(guard);
+    let mut services = Vec::new();
+    for layer in order {
+        let lock = match guard.take() {
+            Some(g) => g,
+            None => deps.lock.project(&ex.project)?,
+        };
+        let (planned, takes, global) = if let Some(first) = first.take() {
+            first
+        } else {
+            let (planned, takes) = plan_layer(cx, &plan.requested, layer, &lock)?;
+            (planned, takes, Vec::new())
+        };
+        record_resolved(&ex, caller.kind, &planned);
+        let committed = commit_layer(&ex, &planned, &takes, &global)?;
+        record_takes(ex.deps, &ex.project, gained_takes(&takes));
+        drop(lock);
+        let outcomes = wait_ready(&ex, &committed)?;
+        for c in committed {
+            services.push(report(&ex, c, &outcomes)?);
+        }
+    }
+    Ok(UpReport { services })
+}
+
+/// Records how each planned service resolved.
+fn record_resolved(ex: &Exec<'_>, caller: HolderKind, planned: &[PlannedService]) {
+    let facts: Vec<Fact> = planned
+        .iter()
+        .map(PlannedService::outcome)
+        .map(|outcome| Fact::Resolved { caller, outcome })
+        .collect();
+    ex.deps.record(&ex.project, &facts);
+}
+
+/// How many of `takes` gain a grant. A capability the requester already holds is not
+/// an overtake.
+pub(super) fn gained_takes(takes: &[PlannedTake]) -> usize {
+    takes
+        .iter()
+        .filter(|t| t.plan != TakePlan::AlreadyHeld)
+        .count()
+}
+
+/// Records `granted` granted `--take` requests.
+pub(super) fn record_takes(deps: &Deps, project: &ProjectId, granted: usize) {
+    deps.record(project, &vec![Fact::Take { granted: true }; granted]);
+}
+
+/// Commits one layer under the project lock. `global` are the global-limit victims.
+///
+/// The victim requests are written first, so that no new instance takes a slot whose
+/// request is not written. When a later step fails, the queued restarts are still
+/// sent, then the error is returned. A failed notify does not stop the commit. The first
+/// one is returned at the end.
+fn commit_layer(
+    ex: &Exec<'_>,
+    planned: &[PlannedService],
+    takes: &[PlannedTake],
+    global: &[(ProjectId, InstanceId)],
+) -> Result<Vec<Committed>, AppError> {
+    let mut notify_errors = free_slots(ex, planned, takes, global)?;
+    let mut own = Requests::default();
+    let result = commit_services(ex, planned, takes, &mut own);
+    let sent = own.send(ex.deps);
+    let committed = result?;
+    notify_errors.extend(sent?);
+    match notify_errors.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(committed),
+    }
+}
+
+/// Writes the requests of the capacity and take victims. Then it stores each Stop victim
+/// of this project as Stopping, so that no later command joins it, stores the capability
+/// of each relaunched victim as off, and emits `CapabilityTaken`.
+/// A `global` victim in another project only gets its Stop request: that project's lock
+/// is not held, so its supervisor writes the state. Such a victim that is gone, Stopping
+/// or Stopped by now has freed its slot already and is skipped.
+/// Returns the notify errors.
+pub(super) fn free_slots(
+    ex: &Exec<'_>,
+    planned: &[PlannedService],
+    takes: &[PlannedTake],
+    global: &[(ProjectId, InstanceId)],
+) -> Result<Vec<AppError>, AppError> {
+    let mut victims = Requests::default();
+    let mut elsewhere = Requests::default();
+    let own = planned.iter().flat_map(PlannedService::evictions).chain(
+        global
+            .iter()
+            .filter(|(p, _)| *p == ex.project)
+            .map(|(_, id)| id),
+    );
+    for victim in own {
+        let inst = load(ex, victim)?;
+        victims.queue(&inst, evict(&inst));
+    }
+    for (_, victim) in global.iter().filter(|(p, _)| *p != ex.project) {
+        let leaving = |i: &Instance| i.state.is_leaving();
+        if let Some(inst) = ex.deps.store.instance(victim)?.filter(|i| !leaving(i)) {
+            elsewhere.queue(&inst, evict(&inst));
+        }
+    }
+    let mut take_victims = Vec::new();
+    let mut relaunched = Vec::new();
+    for t in takes {
+        let TakePlan::Evict { victim, action } = &t.plan else {
+            continue;
+        };
+        let inst = load(ex, victim)?;
+        let req = match action {
+            VictimAction::RelaunchWithout => {
+                relaunched.push((victim.clone(), t.cap.clone()));
+                restart_request(ex, &inst, BTreeSet::from([t.cap.clone()]))
+            }
+            VictimAction::Stop => SupervisorRequest::Stop {
+                generation: inst.generation.clone(),
+                reason: StopReason::CapabilityEvicted,
+            },
+        };
+        victims.queue(&inst, req);
+        take_victims.push((inst, t));
+    }
+    let stops = victims.stops();
+    let mut notify_errors = elsewhere.send(ex.deps)?;
+    notify_errors.extend(victims.send(ex.deps)?);
+    for (id, reason) in stops {
+        let mut inst = load(ex, &id)?;
+        inst.apply(InstanceEvent::StopRequested(reason), ex.deps.clock.now())?;
+        ex.deps.store.put_instance(&inst)?;
+    }
+    // The store must never show more grants than the limit.
+    for (id, cap) in relaunched {
+        let mut inst = load(ex, &id)?;
+        inst.capabilities.insert(cap, Grant::off());
+        ex.deps.store.put_instance(&inst)?;
+    }
+    for (inst, t) in take_victims {
+        let kind = EventKind::CapabilityTaken {
+            cap: t.cap.clone(),
+            to: t.requester.clone(),
+        };
+        emit(ex.deps, &inst, Some(ex.actor()), kind)?;
+    }
+    Ok(notify_errors)
+}
+
+/// Joins, restarts and starts the layer's services. Restart requests go to `requests`.
+fn commit_services(
+    ex: &Exec<'_>,
+    planned: &[PlannedService],
+    takes: &[PlannedTake],
+    requests: &mut Requests,
+) -> Result<Vec<Committed>, AppError> {
+    let mut committed = Vec::new();
+    for p in planned {
+        let svc = &ex.loaded.config.services[&p.service];
+        let (instance, action, stale, wait) = match &p.action {
+            PlannedAction::Join {
+                instance,
+                despite,
+                stale,
+                ..
+            } => {
+                join(ex, instance, despite.clone())?;
+                let action = match despite {
+                    Some(groups) => UpAction::JoinedDespiteMismatch {
+                        groups: groups.clone(),
+                    },
+                    None => UpAction::Joined,
+                };
+                (instance.clone(), action, stale.clone(), None)
+            }
+            PlannedAction::RestartCrashed { instance } => {
+                restart_crashed(ex, instance, requests)?;
+                let wait = launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout;
+                (
+                    instance.clone(),
+                    UpAction::RestartedCrashed,
+                    None,
+                    Some(wait),
+                )
+            }
+            PlannedAction::Start {
+                key,
+                caller_fp,
+                grants,
+                ..
+            } => {
+                let wait = start(ex, svc, key, caller_fp, grants)?;
+                (key.id(), UpAction::Started, None, Some(wait))
+            }
+        };
+        committed.push(Committed {
+            service: p.service.clone(),
+            instance,
+            action,
+            stale,
+            wait,
+        });
+    }
+    for t in takes {
+        let gained = t.plan != TakePlan::AlreadyHeld;
+        // A started instance got its grant at start; an existing one relaunches with it.
+        if gained
+            && let Some(c) = committed
+                .iter_mut()
+                .find(|c| c.instance == t.requester && c.action != UpAction::Started)
+        {
+            c.wait = Some(grant_existing(ex, t, requests)?);
+        }
+    }
+    Ok(committed)
+}
+
+/// Turns the taken capability on for a joined or restarted instance and asks its
+/// supervisor to relaunch it. Returns the readiness timeout.
+fn grant_existing(
+    ex: &Exec<'_>,
+    t: &PlannedTake,
+    requests: &mut Requests,
+) -> Result<Duration, AppError> {
+    let mut inst = load(ex, &t.requester)?;
+    let grant = Grant::on(ex.deps.clock.now());
+    inst.capabilities.insert(t.cap.clone(), grant);
+    inst.forget_readiness();
+    ex.deps.store.put_instance(&inst)?;
+    let kind = EventKind::CapabilityGranted { cap: t.cap.clone() };
+    emit(ex.deps, &inst, Some(ex.actor()), kind)?;
+    requests.queue(&inst, restart_request(ex, &inst, BTreeSet::new()));
+    let svc = &ex.loaded.config.services[&t.service];
+    Ok(launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout)
+}
+
+pub(super) fn restart_request(
+    ex: &Exec<'_>,
+    inst: &Instance,
+    caps_off: BTreeSet<CapabilityName>,
+) -> SupervisorRequest {
+    SupervisorRequest::Restart {
+        generation: inst.generation.clone(),
+        caps_off,
+        by: Some(ex.key.clone()),
+        note: ex.note.as_ref().map(|n| n.as_str().to_owned()),
+    }
+}
+
+fn evict(inst: &Instance) -> SupervisorRequest {
+    SupervisorRequest::Stop {
+        generation: inst.generation.clone(),
+        reason: StopReason::Evicted,
+    }
+}
+
+pub(super) fn load(ex: &Exec<'_>, id: &InstanceId) -> Result<Instance, AppError> {
+    ex.deps
+        .store
+        .instance(id)?
+        .ok_or_else(|| AppError::Internal(format!("instance {} disappeared", id.0)))
+}
+
+/// Adds the caller's claim to `inst` and returns true. When the caller already holds
+/// `inst`, only a given note replaces the old one, and it returns false.
+fn add_claim(
+    ex: &Exec<'_>,
+    inst: &mut Instance,
+    mismatch: Option<Vec<String>>,
+) -> Result<bool, AppError> {
+    if let Some(claim) = inst.holders.iter_mut().find(|c| c.session == ex.key) {
+        if ex.note.is_some() {
+            claim.note.clone_from(&ex.note);
+        }
+        return Ok(false);
+    }
+    inst.holders.push(Claim {
+        session: ex.key.clone(),
+        since: ex.deps.clock.now(),
+        note: ex.note.clone(),
+        mismatch,
+        event_cursor: ex.deps.events.last_seq()?,
+        rss_at_join: None,
+    });
+    Ok(true)
+}
+
+/// Adds the caller's claim to `id`. With telemetry on, a new claim on a ready instance
+/// stores the group's RSS, and every new claim records `Joined`.
+fn join(ex: &Exec<'_>, id: &InstanceId, despite: Option<Vec<String>>) -> Result<(), AppError> {
+    let mut inst = load(ex, id)?;
+    let added = add_claim(ex, &mut inst, despite)?;
+    let telemetry = ex.deps.telemetry.as_ref().filter(|_| added);
+    if let Some(t) = telemetry
+        && inst.state == InstanceState::Ready
+        && let Some(pgid) = inst.child_pgid
+        && let Some(usage) = t.probe.sample_group(pgid)
+        && let Some(claim) = inst.holders.last_mut()
+    {
+        claim.rss_at_join = Some(usage.rss_bytes);
+    }
+    ex.deps.store.put_instance(&inst)?;
+    if added {
+        emit(ex.deps, &inst, Some(ex.actor()), EventKind::HolderJoined)?;
+    }
+    if let Some(t) = telemetry {
+        let fact = Fact::Joined {
+            saved_cold_ms: inst.cold_ms,
+            saved_cpu_ms: inst.cold_cpu_ms,
+        };
+        t.record(ex.deps.clock.now(), Some(&ex.project), &fact);
+    }
+    Ok(())
+}
+
+fn restart_crashed(
+    ex: &Exec<'_>,
+    id: &InstanceId,
+    requests: &mut Requests,
+) -> Result<(), AppError> {
+    let mut inst = load(ex, id)?;
+    let added = add_claim(ex, &mut inst, None)?;
+    // The old outcome must not count as the restart's readiness.
+    inst.forget_readiness();
+    ex.deps.store.put_instance(&inst)?;
+    if added {
+        emit(ex.deps, &inst, Some(ex.actor()), EventKind::HolderJoined)?;
+    }
+    requests.queue(&inst, restart_request(ex, &inst, BTreeSet::new()));
+    Ok(())
+}
+
+/// Writes the new instance and spawns its supervisor. The victims of `max_instances`
+/// already have their requests. Returns the readiness timeout.
+fn start(
+    ex: &Exec<'_>,
+    svc: &ServiceConfig,
+    key: &InstanceKey,
+    caller_fp: &Fingerprint,
+    grants: &BTreeMap<CapabilityName, bool>,
+) -> Result<Duration, AppError> {
+    let deps = ex.deps;
+    let checkout = &ex.loaded.checkout;
+    let is_primary = primary_slot(ex.loaded, key);
+    let plan = launch_plan(deps, &ex.loaded.config, svc)?;
+    let now = deps.clock.now();
+    let (port, ports_lock) = allocate_port(deps, svc, is_primary, now, &ex.project)?;
+    let scheme = svc.scheme.clone().unwrap_or_else(|| "http".into());
+    let id = key.id();
+    let mut inst = Instance {
+        id: id.clone(),
+        key: key.clone(),
+        generation: deps.ids.generation(),
+        state: InstanceState::Starting,
+        port,
+        url: local_url(&scheme, port),
+        scheme,
+        branch: checkout.branch.clone(),
+        worktree: !checkout.is_primary,
+        is_primary,
+        head_at_start: checkout.head.clone(),
+        dirty_at_start: checkout.dirty,
+        fingerprint_at_start: caller_fp.clone(),
+        fingerprint_at_ready: None,
+        config_hash: Some(svc.launch_hash()),
+        reload: plan.reload,
+        last_ready_at: None,
+        readiness: None,
+        log_path: deps.logs.path(&id),
+        supervisor: None,
+        child: None,
+        child_pgid: None,
+        capabilities: grants
+            .iter()
+            .map(|(cap, on)| {
+                let grant = if *on { Grant::on(now) } else { Grant::off() };
+                (cap.clone(), grant)
+            })
+            .collect(),
+        holders: Vec::new(),
+        started_at: now,
+        linger: svc.linger.unwrap_or(deps.settings.default_linger),
+        linger_since: None,
+        exit_code: None,
+        orphan_since: None,
+        starter: deps.telemetry.as_ref().map(|_| ex.key.clone()),
+        cold_ms: None,
+        cold_cpu_ms: None,
+    };
+    add_claim(ex, &mut inst, None)?;
+    deps.store.put_instance(&inst)?;
+    drop(ports_lock);
+    emit(deps, &inst, Some(ex.actor()), EventKind::Started)?;
+    for (cap, _) in grants.iter().filter(|(_, on)| **on) {
+        let kind = EventKind::CapabilityGranted { cap: cap.clone() };
+        emit(deps, &inst, Some(ex.actor()), kind)?;
+    }
+    // The supervisor also records itself when it boots (it waits for the project lock),
+    // so a `up` that dies here leaves no healthy instance without a supervisor.
+    inst.supervisor = Some(deps.spawner.spawn_supervisor(&id)?);
+    deps.store.put_instance(&inst)?;
+    Ok(plan.ready.timeout)
+}
+
+/// Polls until every started or restarted instance has a readiness outcome or its
+/// deadline (timeout + 5 s) passes. Fails on the first `TimedOut` or Exited, in layer order.
+/// An instance that is deleted during the wait counts as Exited with no log tail.
+pub(super) fn wait_ready(
+    ex: &Exec<'_>,
+    committed: &[Committed],
+) -> Result<BTreeMap<InstanceId, ReadinessOutcome>, AppError> {
+    let deps = ex.deps;
+    let begin = deps.clock.now();
+    let mut outcomes = BTreeMap::new();
+    let mut gone = BTreeSet::new();
+    loop {
+        let now = deps.clock.now();
+        for c in committed {
+            let Some(wait) = c.wait else { continue };
+            if outcomes.contains_key(&c.instance) {
+                continue;
+            }
+            let Some(inst) = deps.store.instance(&c.instance)? else {
+                gone.insert(c.instance.clone());
+                outcomes.insert(c.instance.clone(), ReadinessOutcome::Exited { code: None });
+                continue;
+            };
+            let settled = inst.readiness.filter(|r| {
+                inst.state == InstanceState::Ready
+                    || matches!(
+                        r,
+                        ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. }
+                    )
+            });
+            if let Some(outcome) = settled {
+                outcomes.insert(c.instance.clone(), outcome);
+            } else if now >= begin.plus(wait + GRACE) {
+                outcomes.insert(c.instance.clone(), ReadinessOutcome::TimedOut);
+            }
+        }
+        if committed
+            .iter()
+            .all(|c| c.wait.is_none() || outcomes.contains_key(&c.instance))
+        {
+            break;
+        }
+        deps.clock.sleep(POLL);
+    }
+    for c in committed {
+        if let Some(outcome @ (ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. })) =
+            outcomes.get(&c.instance).copied()
+        {
+            let log_tail = if gone.contains(&c.instance) {
+                Vec::new()
+            } else {
+                deps.logs.tail(&c.instance, LOG_TAIL)?
+            };
+            return Err(AppError::Readiness {
+                service: c.service.clone(),
+                outcome,
+                log_tail,
+            });
+        }
+    }
+    Ok(outcomes)
+}
+
+pub(super) fn report(
+    ex: &Exec<'_>,
+    c: Committed,
+    outcomes: &BTreeMap<InstanceId, ReadinessOutcome>,
+) -> Result<ServiceReport, AppError> {
+    let inst = load(ex, &c.instance)?;
+    let readiness = outcomes.get(&c.instance).copied().or(inst.readiness);
+    let warnings = match readiness {
+        Some(ReadinessOutcome::Listening) => vec![LISTENING_WARNING.to_owned()],
+        _ => Vec::new(),
+    };
+    let capabilities: BTreeMap<CapabilityName, bool> = inst
+        .capabilities
+        .iter()
+        .map(|(cap, g)| (cap.clone(), g.on))
+        .collect();
+    Ok(ServiceReport {
+        service: c.service,
+        holders: holder_lines(ex.deps, &inst, Some(&ex.key), ex.deps.clock.now()),
+        instance: inst.id,
+        url: inst.url,
+        port: inst.port,
+        action: c.action,
+        readiness,
+        capabilities,
+        stale: c.stale,
+        warnings,
+    })
+}

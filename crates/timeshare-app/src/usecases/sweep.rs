@@ -1,0 +1,132 @@
+//! `sweep`: tidy up what dead sessions and dead supervisors left behind.
+
+use crate::deps::Deps;
+use crate::error::AppError;
+use crate::usecases::caller::{delete_session, emit_at, record_left};
+use crate::usecases::claims_view::{Holder, holders, reap_dead_supervisors, session_liveness};
+use std::collections::BTreeSet;
+use std::time::Duration;
+use timeshare_domain::event::EventKind;
+use timeshare_domain::ids::{InstanceId, ProjectId};
+use timeshare_domain::session::Liveness;
+use timeshare_domain::telemetry::{Fact, ReapKind};
+
+/// A log with no instance is deleted when it is older than this.
+const LOG_MAX_AGE: Duration = Duration::from_hours(168);
+
+/// What `sweep` did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    pub released_sessions: usize,
+    /// Instances removed because their supervisor was dead.
+    pub reaped: Vec<InstanceId>,
+    /// Instances whose proven child was killed.
+    pub killed_orphans: Vec<InstanceId>,
+    /// Logs deleted: one per instance, whatever its rotated copies.
+    pub deleted_files: usize,
+    /// Possible orphan groups and instances that could not be reaped.
+    pub warnings: Vec<String>,
+}
+
+/// Reaps dead supervisors, drops the claims of released sessions and deletes those
+/// sessions, deletes old logs and forgets expired bad ports.
+///
+/// Each project is locked on its own, never two at once. Dropping a claim stops nothing:
+/// the supervisor's holder check lets an instance with no live holder linger.
+pub fn sweep(deps: &Deps) -> Result<SweepReport, AppError> {
+    let mut report = SweepReport::default();
+    let projects: BTreeSet<ProjectId> = deps
+        .store
+        .instances()?
+        .into_iter()
+        .map(|i| i.key.project)
+        .collect();
+    for project in projects {
+        let _lock = deps.lock.project(&project)?;
+        let reaped = reap_dead_supervisors(deps, &project)?;
+        record_reaps(deps, &project, reaped.removed.len(), reaped.killed.len());
+        report.reaped.extend(reaped.removed);
+        report.killed_orphans.extend(reaped.killed);
+        report.warnings.extend(
+            reaped
+                .errors
+                .into_iter()
+                .map(|(id, e)| format!("could not reap {}: {e}", id.0)),
+        );
+        drop_released_claims(deps, &project)?;
+    }
+    report.released_sessions = delete_released_sessions(deps)?;
+    report.deleted_files = delete_old_logs(deps)?;
+    {
+        // The bad-port list is machine-global: it is written under the ports lock.
+        let _ports = deps.lock.ports()?;
+        deps.store.purge_bad_ports(deps.clock.now())?;
+    }
+    Ok(report)
+}
+
+/// With telemetry on, records one `Reaped` per removed instance and per killed orphan.
+fn record_reaps(deps: &Deps, project: &ProjectId, dead: usize, orphans: usize) {
+    let facts: Vec<Fact> = [(ReapKind::Dead, dead), (ReapKind::Orphan, orphans)]
+        .into_iter()
+        .flat_map(|(kind, n)| std::iter::repeat_n(Fact::Reaped { kind }, n))
+        .collect();
+    deps.record(project, &facts);
+}
+
+/// Removes the claims of Released holders from the project's instances. The caller holds
+/// the project lock.
+fn drop_released_claims(deps: &Deps, project: &ProjectId) -> Result<(), AppError> {
+    let now = deps.clock.now();
+    for mut inst in deps.store.instances()? {
+        if inst.key.project != *project || inst.state.is_stopped() {
+            continue;
+        }
+        let released: Vec<Holder> = holders(deps, &inst, now)
+            .into_iter()
+            .filter(|h| h.liveness == Liveness::Released)
+            .collect();
+        if released.is_empty() {
+            continue;
+        }
+        inst.holders
+            .retain(|c| !released.iter().any(|gone| gone.claim.session == c.session));
+        deps.store.put_instance(&inst)?;
+        for gone in &released {
+            record_left(deps, &inst, &gone.claim, now);
+        }
+        for gone in released {
+            let actor = Some((gone.claim.session, gone.session.label));
+            emit_at(deps, &inst, actor, EventKind::HolderLeft, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes every session that is Released now. Each is judged again under the sessions
+/// lock, so a session that a command renewed meanwhile stays.
+fn delete_released_sessions(deps: &Deps) -> Result<usize, AppError> {
+    let mut deleted = 0;
+    for session in deps.store.sessions()? {
+        let now = deps.clock.now();
+        let released = |s: &_| session_liveness(deps, s, now) == Liveness::Released;
+        if delete_session(deps, &session.key, released)? {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+/// Deletes the logs older than [`LOG_MAX_AGE`] that no instance owns.
+fn delete_old_logs(deps: &Deps) -> Result<usize, AppError> {
+    let now = deps.clock.now();
+    let mut deleted = 0;
+    for (id, modified) in deps.logs.list()? {
+        // Read the instance last, to shorten the window in which one starts with this id.
+        if now.since(modified) > LOG_MAX_AGE && deps.store.instance(&id)?.is_none() {
+            deps.logs.delete(&id, modified)?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}

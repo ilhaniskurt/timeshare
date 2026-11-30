@@ -1,0 +1,333 @@
+#![cfg(feature = "testing")]
+//! `up` records its resolutions, joins, takes and port reassignments as telemetry facts.
+
+mod common;
+
+use common::{MAIN, WT, grant, hold, project, req, running, running_elsewhere, svc, take, world};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use timeshare_app::ports::session::{CallerHint, CallerIdentity};
+use timeshare_app::ports::store::StateStore;
+use timeshare_app::ports::telemetry::Usage;
+use timeshare_app::testing::{CallbackLog, FakeSessions, TestResult, World, expect_err};
+use timeshare_app::usecases::restart::{RestartRequest, restart};
+use timeshare_app::usecases::up::up;
+use timeshare_domain::fingerprint::Fingerprint;
+use timeshare_domain::ids::{CapabilityName, InstanceId, InstanceKey, ServiceName, SessionId};
+use timeshare_domain::instance::{InstanceEvent, ReadinessOutcome};
+use timeshare_domain::resolution::Mode;
+use timeshare_domain::session::HolderKind;
+use timeshare_domain::telemetry::Tally;
+
+fn new_id(service: &str, checkout: &str) -> InstanceId {
+    InstanceKey::new(project(), ServiceName(service.into()), checkout.into(), 0).id()
+}
+
+/// The tally of project `demo`; empty when nothing was recorded for it.
+fn demo(world: &World) -> Tally {
+    world
+        .telemetry()
+        .projects
+        .get(&project())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Plays the supervisor of every spawned instance: it reports the instance ready.
+#[must_use]
+fn answer(world: &World) -> CallbackLog {
+    let deps = world.deps();
+    let clock = world.clock().clone();
+    let played = CallbackLog::default();
+    let log = played.clone();
+    let event = Arc::new(|| InstanceEvent::Readiness(ReadinessOutcome::Answered));
+    world
+        .spawner()
+        .on_spawn_supervisor(Box::new(move |id: &InstanceId| {
+            clock.hold_sleeps();
+            let (deps, clock, event, id) =
+                (deps.clone(), clock.clone(), Arc::clone(&event), id.clone());
+            let log = log.clone();
+            std::thread::spawn(move || {
+                log.record(|| {
+                    let _lock = deps.lock.project(&project())?;
+                    let mut inst = deps
+                        .store
+                        .instance(&id)?
+                        .ok_or("the spawned instance is not stored")?;
+                    inst.apply(event(), deps.clock.now())?;
+                    deps.store.put_instance(&inst)?;
+                    Ok(())
+                });
+                clock.release_sleeps();
+            });
+        }));
+    played
+}
+
+fn agent(id: &str) -> CallerIdentity {
+    CallerIdentity {
+        session_id: SessionId(id.into()),
+        label: id.into(),
+        ..FakeSessions::default_caller()
+    }
+}
+
+/// Session A starts `web` in MAIN; the supervisor reaches Ready and stores its cold
+/// start; the child's group gets a resource sample. Returns the instance id.
+#[track_caller]
+fn start_ready_web(world: &World) -> TestResult<InstanceId> {
+    let played = answer(world);
+    world.sessions().set_caller(Ok(agent("a")));
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+    played.check()?;
+    let id = new_id("web", MAIN);
+    let mut inst = world.stored(&id)?;
+    inst.cold_ms = Some(1234);
+    inst.cold_cpu_ms = Some(567);
+    inst.child_pgid = Some(4242);
+    world.store().put_instance(&inst)?;
+    world.resources().set(
+        4242,
+        Usage {
+            rss_bytes: 50_000_000,
+            cpu_ms: 900,
+        },
+    );
+    Ok(id)
+}
+
+#[test]
+fn cold_start_then_join_counts_both() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+
+    let id = start_ready_web(&world)?;
+
+    assert_eq!(demo(&world).get("up.started_cold"), 1);
+    assert_eq!(demo(&world).get("up.by.agent"), 1);
+    assert_eq!(world.stored(&id)?.starter, Some(agent("a").key()));
+
+    world.sessions().set_caller(Ok(agent("b")));
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+
+    let t = demo(&world);
+    assert_eq!(t.get("up.joined"), 1);
+    assert_eq!(t.get("up.started_cold"), 1);
+    assert_eq!(t.get("saved.joins"), 1);
+    assert_eq!(t.get("saved.wall_ms"), 1234);
+    assert_eq!(t.get("saved.cpu_ms"), 567);
+    let inst = world.stored(&id)?;
+    assert_eq!(
+        inst.starter,
+        Some(agent("a").key()),
+        "a join keeps the starter"
+    );
+    let b = inst
+        .holders
+        .iter()
+        .find(|c| c.session == agent("b").key())
+        .ok_or("b holds web")?;
+    assert_eq!(b.rss_at_join, Some(50_000_000));
+    assert_eq!(world.resources().calls(), 1);
+
+    // A repeat `up` by a holder adds no claim, so it counts no join.
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+    let t = demo(&world);
+    assert_eq!(t.get("up.already_holding"), 1);
+    assert_eq!(t.get("up.joined"), 1);
+    assert_eq!(t.get("up.by.agent"), 3);
+    assert_eq!(t.get("saved.joins"), 1);
+    assert_eq!(world.resources().calls(), 1);
+    Ok(())
+}
+
+#[test]
+fn join_to_lingering_and_despite_are_told_apart() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let mut inst = running(&world, "web", MAIN, 100)?;
+    inst.linger_since = Some(world.deps().clock.now());
+    world.store().put_instance(&inst)?;
+
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+    world.sessions().set_caller(Ok(agent("other")));
+    up(&world.deps(), &req(WT, &["web"], Mode::Shared))?;
+
+    let t = demo(&world);
+    assert_eq!(t.get("up.joined_lingering"), 1);
+    assert_eq!(t.get("up.joined_despite"), 1);
+    assert_eq!(t.get("miss.group.other"), 1);
+    assert_eq!(t.get("up.joined"), 0);
+    assert_eq!(t.get("saved.joins"), 2);
+    assert_eq!(t.get("saved.wall_ms"), 0, "no cold start was stored");
+    Ok(())
+}
+
+#[test]
+fn mismatch_records_unresolved_with_groups() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let print = |src: &str| Fingerprint {
+        groups: BTreeMap::from([
+            ("src".to_owned(), src.to_owned()),
+            ("deps".to_owned(), "same".to_owned()),
+        ]),
+        full: format!("full-{src}"),
+    };
+    world.fingerprinter().set(MAIN, print("a"));
+    world.fingerprinter().set(WT, print("b"));
+    let mut inst = running(&world, "web", MAIN, 100)?;
+    inst.fingerprint_at_start = print("a");
+    world.store().put_instance(&inst)?;
+
+    expect_err(up(&world.deps(), &req(WT, &["web"], Mode::Auto)))?;
+
+    let t = demo(&world);
+    assert_eq!(t.get("up.unresolved"), 1);
+    assert_eq!(t.get("miss.group.src"), 1);
+    assert_eq!(t.get("miss.group.deps"), 0);
+    assert_eq!(t.get("up.by.agent"), 1);
+    Ok(())
+}
+
+#[test]
+fn forced_here_is_told_apart() -> TestResult {
+    let world = world(&[svc("web"), svc("api")], &[]).with_telemetry();
+    running(&world, "web", MAIN, 100)?;
+    let played = answer(&world);
+
+    up(&world.deps(), &req(WT, &["web"], Mode::Here))?;
+    up(&world.deps(), &req(WT, &["api"], Mode::Here))?;
+
+    let t = demo(&world);
+    assert_eq!(t.get("up.forced_here"), 1);
+    assert_eq!(t.get("up.started_cold"), 1, "api had no other instance");
+    played.check()
+}
+
+#[test]
+fn capacity_refusal_records_scope() -> TestResult {
+    let mut web = svc("web");
+    web.max_instances = Some(1);
+    let service = world(&[web], &[]).with_telemetry();
+    let mut inst = running(&service, "web", MAIN, 100)?;
+    hold(&service, &mut inst, "other", HolderKind::Agent)?;
+
+    expect_err(up(&service.deps(), &req(WT, &["web"], Mode::Here)))?;
+
+    let t = demo(&service);
+    assert_eq!(t.get("up.refused_capacity.service"), 1);
+    assert_eq!(
+        t.get("up.forced_here"),
+        0,
+        "a refused start is not a resolution"
+    );
+
+    let mut global = world(&[svc("web")], &[]).with_telemetry();
+    global.settings_mut().max_instances = Some(1);
+    let mut a = running_elsewhere(&global, "x", 100)?;
+    hold(&global, &mut a, "s1", HolderKind::Agent)?;
+
+    expect_err(up(&global.deps(), &req(MAIN, &["web"], Mode::Here)))?;
+
+    let t = demo(&global);
+    assert_eq!(t.get("up.refused_capacity.global"), 1);
+    assert_eq!(t.get("up.started_cold"), 0);
+    Ok(())
+}
+
+#[test]
+fn take_records_granted_and_refused() -> TestResult {
+    let mut web = svc("web");
+    web.capabilities = vec![CapabilityName("pay".into())];
+    let world = world(&[web], &[("pay", 1)]).with_telemetry();
+    let mut main = running(&world, "web", MAIN, 100)?;
+    grant(&world, &mut main, "pay")?;
+    hold(&world, &mut main, "human", HolderKind::Human)?;
+    let played = answer(&world);
+    let mut r = req(WT, &["web"], Mode::Here);
+    r.take = take(&["pay"]);
+
+    expect_err(up(&world.deps(), &r))?;
+    assert_eq!(demo(&world).get("take.refused"), 1);
+
+    let mut main = world.stored(&main.id)?;
+    main.holders.clear();
+    world.store().put_instance(&main)?;
+    up(&world.deps(), &r)?;
+
+    let t = demo(&world);
+    assert_eq!(t.get("take.granted"), 1);
+    assert_eq!(t.get("take.refused"), 1);
+
+    // The caller's instance already has `pay`: a repeat take is not an overtake.
+    up(&world.deps(), &r)?;
+
+    let t = demo(&world);
+    assert_eq!(t.get("take.granted"), 1);
+    assert_eq!(t.get("take.refused"), 1);
+    assert_eq!(t.get("up.already_holding"), 1);
+    played.check()
+}
+
+#[test]
+fn preferred_port_busy_records_reassigned() -> TestResult {
+    let mut web = svc("web");
+    web.preferred_port = Some(5173);
+    let world = world(&[web, svc("api")], &[]).with_telemetry();
+    world.ports().set_bound(5173, true);
+    let played = answer(&world);
+
+    let report = up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+    up(&world.deps(), &req(MAIN, &["api"], Mode::Auto))?;
+
+    assert_ne!(report.services[0].port, 5173);
+    assert_eq!(
+        demo(&world).get("port.reassigned"),
+        1,
+        "api has no preferred port"
+    );
+    played.check()
+}
+
+#[test]
+fn telemetry_off_records_nothing_and_samples_nothing() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+
+    let id = start_ready_web(&world)?;
+    world.sessions().set_caller(Ok(agent("b")));
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+
+    assert_eq!(world.resources().calls(), 0);
+    let inst = world.stored(&id)?;
+    assert_eq!(inst.starter, None);
+    assert!(inst.holders.iter().all(|c| c.rss_at_join.is_none()));
+    let tallies = world.telemetry();
+    assert!(tallies.projects.is_empty());
+    assert_eq!(tallies.global, Tally::default());
+    Ok(())
+}
+
+#[test]
+fn restart_take_refusal_records_refused() -> TestResult {
+    let mut web = svc("web");
+    web.capabilities = vec![CapabilityName("pay".into())];
+    let world = world(&[web], &[("pay", 1)]).with_telemetry();
+    let mut main = running(&world, "web", MAIN, 100)?;
+    grant(&world, &mut main, "pay")?;
+    hold(&world, &mut main, "other", HolderKind::Agent)?;
+    let mut wt = running(&world, "web", WT, 200)?;
+    hold(&world, &mut wt, "sess-test", HolderKind::Agent)?;
+
+    let mut take = take(&["pay"]);
+    take.from = Some(main.id.clone());
+    let req = RestartRequest {
+        cwd: WT.into(),
+        hint: CallerHint::default(),
+        service: ServiceName("web".into()),
+        take,
+    };
+    expect_err(restart(&world.deps(), &req))?;
+
+    assert_eq!(demo(&world).get("take.refused"), 1);
+    assert_eq!(demo(&world).get("take.granted"), 0);
+    Ok(())
+}

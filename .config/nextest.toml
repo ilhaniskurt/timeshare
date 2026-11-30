@@ -1,0 +1,21 @@
+# cargo-nextest: https://nexte.st
+# Each test runs in its own process, so the tests that use real processes,
+# signals and flock cannot disturb each other. nextest does not run doc tests;
+# the workspace has none.
+
+[profile.default]
+fail-fast = false
+# Real-process tests are slow, but none should hang.
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# The e2e tests wait up to 200 s for a first `dotnet` build (RUN_WAIT in
+# crates/timeshare-cli/tests/support/mod.rs). The limit here must be longer.
+[[profile.default.overrides]]
+filter = 'binary(/^e2e_/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.ci]
+fail-fast = false
+# A flaky test is a bug. Do not retry it.
+retries = 0
+failure-output = "immediate-final"

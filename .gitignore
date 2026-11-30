@@ -1,0 +1,7 @@
+/target
+/mutants.out*
+/.claude/*
+!/.claude/skills
+/docs/superpowers/
+/docs/notes/
+*.profraw

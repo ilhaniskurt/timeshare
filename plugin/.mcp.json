@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "timeshare": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/timeshare",
+      "args": ["mcp"]
+    }
+  }
+}

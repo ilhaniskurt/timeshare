@@ -1,0 +1,231 @@
+//! `timeshare ls`.
+
+use super::{Call, ContextView, Ctx, HolderView, holders_text, millis, warning_lines};
+use crate::output::Done;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use timeshare_app::deps::Deps;
+use timeshare_app::error::AppError;
+use timeshare_app::ports::port_probe::ListenerInfo;
+use timeshare_app::usecases::list::{
+    InstanceView, ListReport, ListRequest, context_block, foreign_listener_text, list,
+};
+use timeshare_domain::time::duration_text;
+
+/// `ls` as JSON.
+#[derive(Serialize)]
+pub(crate) struct ListView {
+    instances: Vec<InstanceLine>,
+    foreign: Vec<ForeignLine>,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct InstanceLine {
+    id: String,
+    project: String,
+    service: String,
+    checkout: String,
+    ordinal: u16,
+    state: &'static str,
+    url: String,
+    port: u16,
+    branch: Option<String>,
+    worktree: bool,
+    is_primary: bool,
+    holders: Vec<HolderView>,
+    stale: Option<Vec<String>>,
+    lingering_left_ms: Option<u64>,
+    human_time_left_ms: Option<u64>,
+    free_slots: BTreeMap<String, u32>,
+    uptime_ms: u64,
+}
+
+#[derive(Serialize)]
+struct ForeignLine {
+    port: u16,
+    pid: Option<u32>,
+    cmd: Option<String>,
+}
+
+impl From<&InstanceView> for InstanceLine {
+    fn from(v: &InstanceView) -> Self {
+        let i = &v.instance;
+        Self {
+            id: i.id.0.clone(),
+            project: i.key.project.0.clone(),
+            service: i.key.service.0.clone(),
+            checkout: i.key.checkout.display().to_string(),
+            ordinal: i.key.ordinal,
+            state: i.state.as_str(),
+            url: i.url.clone(),
+            port: i.port,
+            branch: i.branch.clone(),
+            worktree: i.worktree,
+            is_primary: i.is_primary,
+            holders: v.holders.iter().map(HolderView::from).collect(),
+            stale: v.stale.clone(),
+            lingering_left_ms: v.lingering_left.map(millis),
+            human_time_left_ms: v.human_time_left.map(millis),
+            free_slots: v
+                .free_slots
+                .iter()
+                .map(|(cap, n)| (cap.0.clone(), *n))
+                .collect(),
+            uptime_ms: millis(v.uptime),
+        }
+    }
+}
+
+impl From<ListReport> for ListView {
+    fn from(r: ListReport) -> Self {
+        Self {
+            instances: r.instances.iter().map(InstanceLine::from).collect(),
+            foreign: r
+                .foreign
+                .into_iter()
+                .map(|(port, info)| ForeignLine {
+                    port,
+                    pid: info.pid,
+                    cmd: info.cmd,
+                })
+                .collect(),
+            warnings: r.warnings,
+        }
+    }
+}
+
+pub(crate) fn run(ctx: &Ctx, mine: bool, all_projects: bool, context: bool) -> Done {
+    let req = request(&ctx.call(), mine, all_projects, context);
+    let report = list(&ctx.deps, &req);
+    if context {
+        let view = report.map(|r| ContextView {
+            context: context_block(&r),
+        });
+        return ctx.emit(&view, |v| v.context.clone().unwrap_or_default());
+    }
+    ctx.emit(&report.map(ListView::from), human)
+}
+
+/// The `ls` request of `call`.
+pub(crate) fn request(
+    call: &Call<'_>,
+    mine: bool,
+    all_projects: bool,
+    context: bool,
+) -> ListRequest {
+    ListRequest {
+        cwd: call.cwd.to_path_buf(),
+        mine,
+        all_projects,
+        context,
+        hint: call.hint.clone(),
+    }
+}
+
+/// Runs `ls` without `--context` and returns its JSON view.
+pub(crate) fn view(deps: &Deps, req: &ListRequest) -> Result<ListView, AppError> {
+    list(deps, req).map(ListView::from)
+}
+
+fn human(v: &ListView) -> String {
+    let mut out: Vec<String> = v.instances.iter().map(instance_text).collect();
+    if out.is_empty() {
+        out.push("no instances".into());
+    }
+    out.extend(v.foreign.iter().map(|f| {
+        let info = ListenerInfo {
+            pid: f.pid,
+            cmd: f.cmd.clone(),
+        };
+        foreign_listener_text(f.port, &info)
+    }));
+    warning_lines(&mut out, &v.warnings);
+    out.join("\n")
+}
+
+fn instance_text(i: &InstanceLine) -> String {
+    let mut parts = vec![format!("{}  {}  {}", i.service, i.state, i.url)];
+    if i.holders.is_empty() {
+        parts.push("no holders".into());
+    } else {
+        parts.push(format!("held by {}", holders_text(&i.holders)));
+    }
+    if let Some(left) = i.lingering_left_ms {
+        parts.push(format!("lingering, {} left", time_left(left)));
+    }
+    if let Some(left) = i.human_time_left_ms {
+        parts.push(format!("human hold, {} left", time_left(left)));
+    }
+    if let Some(groups) = &i.stale {
+        parts.push(format!("stale: {}", groups.join(", ")));
+    }
+    let place = match (&i.branch, i.worktree) {
+        (Some(branch), true) => format!("worktree {branch}"),
+        _ => i.checkout.clone(),
+    };
+    parts.push(place);
+    parts.join("  ")
+}
+
+fn time_left(ms: u64) -> String {
+    duration_text(Duration::from_millis(ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(lingering_left_ms: Option<u64>, human_time_left_ms: Option<u64>) -> InstanceLine {
+        InstanceLine {
+            id: "p-1.web.0f0f0f0f.0".into(),
+            project: "p-1".into(),
+            service: "web".into(),
+            checkout: "/w/p".into(),
+            ordinal: 0,
+            state: "ready",
+            url: "http://localhost:3000".into(),
+            port: 3000,
+            branch: None,
+            worktree: false,
+            is_primary: true,
+            holders: Vec::new(),
+            stale: None,
+            lingering_left_ms,
+            human_time_left_ms,
+            free_slots: BTreeMap::new(),
+            uptime_ms: 0,
+        }
+    }
+
+    #[test]
+    fn time_left_shows_hours_from_60_minutes() {
+        assert_eq!(
+            instance_text(&line(Some(59 * 60_000), Some(680 * 60_000))),
+            "web  ready  http://localhost:3000  no holders  lingering, 59m left  \
+             human hold, 11h 20m left  /w/p"
+        );
+        assert_eq!(
+            instance_text(&line(Some(20_000), None)),
+            "web  ready  http://localhost:3000  no holders  lingering, <1m left  /w/p"
+        );
+    }
+
+    #[test]
+    fn foreign_listener_line_has_no_prefix() {
+        let view = ListView {
+            instances: Vec::new(),
+            foreign: vec![ForeignLine {
+                port: 3000,
+                pid: Some(4242),
+                cmd: Some("node".into()),
+            }],
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            human(&view),
+            "no instances\nport 3000 is in use by node (pid 4242), not by timeshare"
+        );
+    }
+}

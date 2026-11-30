@@ -1,0 +1,22 @@
+# typos configuration. Run: typos
+[files]
+extend-exclude = ["Cargo.lock", "fixtures/vite-min/package-lock.json", "docs/badges/*.svg"]
+
+[default]
+extend-ignore-re = [
+    # sha256("abc") prefix used as a known hash in tests
+    "ba7816bf[0-9a-f]*",
+]
+
+[default.extend-words]
+# `ab` / `ba`: the two orders in commutativity properties
+ba = "ba"
+
+[type.rust.extend-words]
+# intended misspellings in tests for unknown config keys
+enabeld = "enabeld"
+limt = "limt"
+# "caf\u{e9}" and b"caf\xe9": test data for a non-ASCII file name
+caf = "caf"
+# `Nd`, `Nw`, `Nm`, `Ny`: the --since forms in a doc comment
+Nd = "Nd"

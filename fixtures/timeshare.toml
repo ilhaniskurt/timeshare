@@ -1,0 +1,22 @@
+name = "fixtures"
+
+[capabilities.demo]
+description = "Stands in for a vendor that allows one live integration"
+
+[services.api]
+runtime = "dotnet"
+project = "aspnet-min/AspnetMin.csproj"
+watch = true
+scheme = "https"
+ready = { http = "/health", timeout_s = 180, insecure_tls = true }
+capabilities = ["demo"]
+without.demo = { env = { Demo__Enabled = "false" } }
+
+[services.web]
+runtime = "npm"
+dir = "vite-min"
+script = "dev"
+port_arg = "--port"
+args = ["--strictPort"]
+depends_on = ["api"]
+env = { API_URL = "{services.api.url}" }

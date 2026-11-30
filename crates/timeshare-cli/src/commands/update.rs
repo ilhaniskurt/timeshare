@@ -1,0 +1,542 @@
+//! `timeshare update`: replace the binary and the plugin from the install source.
+
+use super::confirm::confirm;
+use super::{Ctx, id_strings, plural};
+use crate::args::UpdateArgs;
+use crate::compose::{EnvSnapshot, install_deps};
+use crate::output::{Done, say};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use timeshare_app::deps::InstallDeps;
+use timeshare_app::error::AppError;
+use timeshare_app::usecases::setup::describe_source;
+use timeshare_app::usecases::update::{
+    UpdateCheck, UpdateReport, probe_schema, update_apply, update_check,
+};
+use timeshare_domain::install::{BinaryStep, HarnessStatus, PluginStep, SchemaCheck};
+
+const RERUN: &str = "timeshare update --plugin-only";
+const FINISH: &str = "run timeshare setup cc to finish the plugin install";
+
+/// What `update` found or did, as JSON.
+#[derive(Serialize)]
+pub(crate) struct UpdateView {
+    result: UpdateResult,
+    install: String,
+    version: String,
+    /// The version of the new binary, when the binary step ran.
+    new_version: Option<String>,
+    binary: String,
+    plugin: String,
+    state: String,
+    /// Instances that were running before the update.
+    running: Vec<String>,
+    /// Instances that still run the old binary.
+    still_running: Vec<String>,
+    /// Instance files with another state schema: schema to number of files.
+    other_schema_files: BTreeMap<String, usize>,
+    /// Why the plugin step failed, after the binary step worked.
+    plugin_error: Option<String>,
+    /// Why the plugin step was skipped: the plugin state could not be read.
+    plugin_skipped: Option<String>,
+    /// True when the user has to restart the harness to load the change.
+    restart: bool,
+}
+
+/// How an `update` ended. `Partial`: the binary changed and the plugin step failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpdateResult {
+    Checked,
+    NothingToDo,
+    Declined,
+    Cancelled,
+    Updated,
+    Partial,
+}
+
+/// What `update` prints: the view, its human text and the failure of a partial update.
+struct Outcome {
+    view: UpdateView,
+    text: String,
+    error: Option<AppError>,
+}
+
+impl Outcome {
+    fn ended(mut view: UpdateView, result: UpdateResult, text: String) -> Self {
+        view.result = result;
+        Self {
+            view,
+            text,
+            error: None,
+        }
+    }
+}
+
+pub(super) fn run(ctx: &Ctx, args: &UpdateArgs) -> Done {
+    let install = install_deps(&EnvSnapshot::capture());
+    match execute(ctx, &install, args) {
+        Ok(Outcome { view, text, error }) => match error {
+            None => ctx.emit(&Ok(view), |_| text.clone()),
+            Some(err) => ctx.emit_failed_report(&view, &err, |_| text.clone()),
+        },
+        Err(e) => ctx.emit_error(e),
+    }
+}
+
+fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcome, AppError> {
+    let yes = args.yes;
+    let check = update_check(&ctx.deps, install, args.scope())?;
+    let block = check_block(&check).join("\n");
+    let mut view = view_of(&check);
+    if args.check {
+        return Ok(Outcome::ended(view, UpdateResult::Checked, block));
+    }
+    if let BinaryStep::Refuse(msg) = &check.plan.binary {
+        return Err(AppError::UnknownInstall(msg.clone()));
+    }
+    let changes = changes(&check);
+    if changes.is_empty() {
+        let text = format!("{block}\nnothing to update");
+        return Ok(Outcome::ended(view, UpdateResult::NothingToDo, text));
+    }
+    if !ctx.json {
+        say(&format!("{block}\n"));
+    }
+    if !confirm(&changes, yes)? {
+        let text = "nothing changed".to_owned();
+        return Ok(Outcome::ended(view, UpdateResult::Declined, text));
+    }
+    match &check.plan.binary {
+        BinaryStep::CargoPath { .. } | BinaryStep::CargoGit { .. } | BinaryStep::CratesIo => {
+            say("building timeshare with cargo; this can take a minute\n");
+        }
+        BinaryStep::Release => say("downloading the latest release\n"),
+        BinaryStep::Skip | BinaryStep::Refuse(_) => {}
+    }
+    // Reading the schema of the new binary can build it, so it waits for the confirmation.
+    let check = probe_schema(install, &check)?;
+    view.state = schema_text(&check.schema);
+    let stop_running = match decide_stop_first(&check, |what| confirm(what, yes))? {
+        StopFirst::Stop => true,
+        StopFirst::NotNeeded => false,
+        StopFirst::Cancel(message) => {
+            return Ok(Outcome::ended(view, UpdateResult::Cancelled, message));
+        }
+    };
+    let report = update_apply(&ctx.deps, install, &check, stop_running)?;
+    let summary = summarize(&check, &report);
+    let error = plugin_failure(&summary)?;
+    view.result = if summary.failed_after_binary {
+        UpdateResult::Partial
+    } else {
+        UpdateResult::Updated
+    };
+    view.new_version = summary.new_version;
+    view.still_running = id_strings(&report.still_running);
+    view.restart = summary.restart;
+    view.plugin_error = summary.plugin_error;
+    Ok(Outcome {
+        view,
+        text: summary.lines.join("\n"),
+        error,
+    })
+}
+
+/// The failure that a partial update reports next to its view. A plugin step that
+/// failed with no new binary is the error of the whole command.
+fn plugin_failure(summary: &Summary) -> Result<Option<AppError>, AppError> {
+    let tool = "timeshare".to_owned();
+    match &summary.plugin_error {
+        Some(e) if summary.failed_after_binary => Ok(Some(AppError::External {
+            tool,
+            message: format!(
+                "the binary was updated, but the plugin update failed ({e}); \
+                 rerun `{RERUN}`"
+            ),
+        })),
+        Some(e) => Err(AppError::External {
+            tool,
+            message: e.clone(),
+        }),
+        None => Ok(None),
+    }
+}
+
+/// The lines `update` prints after it ran, and what they rest on.
+#[derive(Debug)]
+struct Summary {
+    lines: Vec<String>,
+    restart: bool,
+    /// The version of the new binary; `None` when the binary did not change.
+    new_version: Option<String>,
+    plugin_error: Option<String>,
+    failed_after_binary: bool,
+}
+
+fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
+    let new_version = report
+        .binary
+        .as_ref()
+        .filter(|b| b.changed)
+        .map(|b| b.version.clone());
+    let plugin_error = report.plugin.clone().err();
+    let restart = new_version.is_some()
+        || (plugin_error.is_none()
+            && matches!(
+                check.plan.plugin,
+                PluginStep::Reinstall | PluginStep::Update { .. }
+            ));
+    let mut lines = Vec::new();
+    match (&report.binary, &new_version) {
+        (_, Some(new)) => lines.push(format!("binary: {} → {new}", check.version)),
+        (Some(b), None) => lines.push(format!("binary: already up to date ({})", b.version)),
+        (None, None) => lines.push("binary: not changed".into()),
+    }
+    if !matches!(check.schema, SchemaCheck::Unknown) {
+        lines.push(format!("state: {}", schema_text(&check.schema)));
+    }
+    match (&plugin_error, &check.plan.plugin) {
+        (Some(e), _) => lines.push(format!("plugin: failed: {e}")),
+        (None, PluginStep::Reinstall) => lines.push("plugin: reinstalled".into()),
+        (None, PluginStep::Update { .. }) => lines.push("plugin: updated".into()),
+        (None, PluginStep::NotSetUp) => {
+            lines.push("plugin: not set up (run timeshare setup cc)".into());
+        }
+        (None, PluginStep::Unfinished) => {
+            lines.push(format!("plugin: not installed ({FINISH})"));
+        }
+        (None, PluginStep::Skip) => {
+            if let Some(why) = &check.harness_error {
+                lines.push(format!("plugin: skipped ({why})"));
+            }
+        }
+    }
+    if restart {
+        lines.push("restart Claude Code".into());
+    }
+    // Instances keep the old binary only when there is a new one.
+    let still = report.still_running.len();
+    if still > 0 && new_version.is_some() {
+        lines.push(format!(
+            "{still} running instance{} keep{} the old binary until restarted: \
+             restart them with `timeshare restart <service>`",
+            plural(still),
+            if still == 1 { "s" } else { "" }
+        ));
+    }
+    let failed_after_binary = new_version.is_some() && plugin_error.is_some();
+    if failed_after_binary {
+        lines.push(format!(
+            "the binary is updated; rerun `{RERUN}` to retry the plugin"
+        ));
+    }
+    Summary {
+        lines,
+        restart,
+        new_version,
+        plugin_error,
+        failed_after_binary,
+    }
+}
+
+/// What to do about the running instances before the binary changes.
+#[derive(Debug, PartialEq, Eq)]
+enum StopFirst {
+    /// Nothing to ask: the state format is the same or unknown, or nothing runs.
+    NotNeeded,
+    Stop,
+    /// The user declined: change nothing. The text says what to do.
+    Cancel(String),
+}
+
+/// When the new binary has another state schema and instances run, asks (through `ask`)
+/// whether to stop them first. A "no" cancels the update, because the new binary would
+/// refuse to read the state of the instances that still run.
+fn decide_stop_first(
+    check: &UpdateCheck,
+    ask: impl FnOnce(&[String]) -> Result<bool, AppError>,
+) -> Result<StopFirst, AppError> {
+    let SchemaCheck::Differs { ours, new } = check.schema else {
+        return Ok(StopFirst::NotNeeded);
+    };
+    let n = check.running.len();
+    if n == 0 {
+        return Ok(StopFirst::NotNeeded);
+    }
+    let question = format!(
+        "the new binary uses state schema {new}, this one uses {ours}; \
+         stop {n} running instance{} first?",
+        plural(n)
+    );
+    if ask(&[question])? {
+        Ok(StopFirst::Stop)
+    } else {
+        Ok(StopFirst::Cancel(format!(
+            "update cancelled: the new version uses state schema {new}, and {n} running \
+             instances use schema {ours}; stop them first or rerun and answer yes"
+        )))
+    }
+}
+
+fn view_of(check: &UpdateCheck) -> UpdateView {
+    UpdateView {
+        result: UpdateResult::Checked,
+        install: check.install_line.clone(),
+        version: check.version.clone(),
+        new_version: None,
+        binary: binary_action(&check.plan.binary),
+        plugin: plugin_action(&check.plan.plugin),
+        state: schema_text(&check.schema),
+        running: id_strings(&check.running),
+        still_running: Vec::new(),
+        other_schema_files: check
+            .other_schema
+            .iter()
+            .map(|(schema, n)| (schema.to_string(), *n))
+            .collect(),
+        plugin_error: None,
+        plugin_skipped: check.harness_error.clone(),
+        restart: false,
+    }
+}
+
+fn binary_action(step: &BinaryStep) -> String {
+    match step {
+        BinaryStep::CargoPath { .. } => "cargo install from the working tree".into(),
+        BinaryStep::CargoGit { url } => format!("cargo install from {url}"),
+        BinaryStep::CratesIo => "cargo install the newest version from crates.io".into(),
+        BinaryStep::Release => "download the latest release".into(),
+        BinaryStep::Skip => "skipped".into(),
+        BinaryStep::Refuse(msg) => format!("refused: {msg}"),
+    }
+}
+
+fn plugin_action(step: &PluginStep) -> String {
+    match step {
+        PluginStep::Reinstall => "marketplace update, then reinstall".into(),
+        PluginStep::Update { .. } => "marketplace update, then plugin update".into(),
+        PluginStep::NotSetUp => "nothing to update (run timeshare setup cc)".into(),
+        PluginStep::Unfinished => format!("nothing to update ({FINISH})"),
+        PluginStep::Skip => "skipped".into(),
+    }
+}
+
+fn schema_text(schema: &SchemaCheck) -> String {
+    match schema {
+        SchemaCheck::Same(n) => format!("schema {n} → {n} (compatible)"),
+        SchemaCheck::Differs { ours, new } => {
+            format!("schema {ours} → {new} (differs: running instances must stop)")
+        }
+        SchemaCheck::Unknown => "checked during update".into(),
+    }
+}
+
+/// The `--check` block: one row per part, with what `update` would do under it.
+fn check_block(check: &UpdateCheck) -> Vec<String> {
+    let mut lines = vec![
+        format!("binary   {}   {}", check.install_line, check.version),
+        format!("         update: {}", binary_action(&check.plan.binary)),
+    ];
+    let plugin_row = match &check.harness {
+        Some((
+            name,
+            HarnessStatus::Installed {
+                marketplace,
+                plugin_version,
+            },
+        )) => format!(
+            "plugin   {name}: {}   (marketplace: {})",
+            plugin_version.as_deref().unwrap_or("unknown version"),
+            describe_source(marketplace)
+        ),
+        Some((name, HarnessStatus::Partial { marketplace })) => format!(
+            "plugin   {name}: not installed   (marketplace: {})",
+            describe_source(marketplace)
+        ),
+        _ if check.harness_error.is_some() => format!(
+            "plugin   skipped ({})",
+            check.harness_error.as_deref().unwrap_or_default()
+        ),
+        _ if check.plan.plugin == PluginStep::Skip => "plugin   skipped".into(),
+        _ => "plugin   not set up".into(),
+    };
+    lines.push(plugin_row);
+    lines.push(format!(
+        "         update: {}",
+        plugin_action(&check.plan.plugin)
+    ));
+    if check.other_schema.is_empty() {
+        lines.push(format!("state    {}", schema_text(&check.schema)));
+    } else {
+        let found: Vec<String> = check.other_schema.keys().map(u32::to_string).collect();
+        lines.push(format!(
+            "state    found schema {} files; this timeshare uses schema {}",
+            found.join(", "),
+            check.state_schema
+        ));
+        lines.push(format!("         update: {}", schema_text(&check.schema)));
+    }
+    let n = check.running.len();
+    let mut running = Vec::new();
+    if n > 0 {
+        running.push(format!(
+            "{n} instance{} (they keep the old binary until restarted)",
+            plural(n)
+        ));
+    }
+    running.extend(
+        check
+            .other_schema
+            .iter()
+            .map(|(schema, k)| format!("{k} unreadable, schema {schema}")),
+    );
+    lines.push(if running.is_empty() {
+        "running  none".into()
+    } else {
+        format!("running  {}", running.join(", "))
+    });
+    lines
+}
+
+/// What the prompt lists: the parts that change.
+fn changes(check: &UpdateCheck) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !matches!(check.plan.binary, BinaryStep::Skip) {
+        lines.push(format!("binary: {}", binary_action(&check.plan.binary)));
+    }
+    if !matches!(
+        check.plan.plugin,
+        PluginStep::Skip | PluginStep::NotSetUp | PluginStep::Unfinished
+    ) {
+        lines.push(format!("plugin: {}", plugin_action(&check.plan.plugin)));
+    }
+    if !lines.is_empty() {
+        lines.insert(0, "timeshare will update:".into());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use timeshare_app::ports::install::UpdatedBinary;
+    use timeshare_domain::ids::InstanceId;
+    use timeshare_domain::install::{InstallSource, UpdatePlan};
+
+    fn check(schema: SchemaCheck, running: usize) -> UpdateCheck {
+        UpdateCheck {
+            plan: UpdatePlan {
+                source: InstallSource::LocalPath {
+                    checkout: "/src/ts".into(),
+                },
+                binary: BinaryStep::CargoPath {
+                    checkout: "/src/ts".into(),
+                },
+                plugin: PluginStep::Skip,
+            },
+            install_line: "local checkout /src/ts".into(),
+            version: "0.1.0".into(),
+            harness: None,
+            harness_error: None,
+            schema,
+            running: (0..running).map(|i| InstanceId(format!("i{i}"))).collect(),
+            other_schema: BTreeMap::new(),
+            state_schema: 1,
+        }
+    }
+
+    const DIFFERS: SchemaCheck = SchemaCheck::Differs { ours: 1, new: 2 };
+
+    fn report(version: &str, changed: bool) -> UpdateReport {
+        UpdateReport {
+            binary: Some(UpdatedBinary {
+                version: version.into(),
+                changed,
+            }),
+            plugin: Ok(()),
+            still_running: vec![InstanceId("i0".into())],
+        }
+    }
+
+    #[test]
+    fn an_unchanged_binary_is_already_up_to_date() {
+        let mut c = check(SchemaCheck::Unknown, 1);
+        c.plan.binary = BinaryStep::Release;
+        let s = summarize(&c, &report("0.1.0", false));
+        assert_eq!(s.lines, ["binary: already up to date (0.1.0)"]);
+        assert!(!s.restart);
+        assert_eq!(s.new_version, None);
+        assert!(!s.failed_after_binary);
+    }
+
+    #[test]
+    fn a_changed_binary_names_both_versions_and_asks_for_a_restart() {
+        let s = summarize(&check(SchemaCheck::Unknown, 1), &report("0.2.0", true));
+        assert_eq!(s.lines[0], "binary: 0.1.0 → 0.2.0");
+        assert!(
+            s.lines.contains(&"restart Claude Code".to_owned()),
+            "{:?}",
+            s.lines
+        );
+        assert!(s.restart);
+        assert_eq!(s.new_version, Some("0.2.0".into()));
+    }
+
+    /// Runs the decision with an answer, and returns what it asked.
+    fn decide(
+        check: &UpdateCheck,
+        answer: &Result<bool, AppError>,
+    ) -> (Result<StopFirst, AppError>, Vec<String>) {
+        let asked = RefCell::new(Vec::new());
+        let result = decide_stop_first(check, |what| {
+            asked.borrow_mut().extend(what.iter().cloned());
+            answer.clone()
+        });
+        (result, asked.into_inner())
+    }
+
+    #[test]
+    fn no_question_unless_the_schema_differs_and_instances_run() {
+        for c in [
+            check(SchemaCheck::Same(1), 2),
+            check(SchemaCheck::Unknown, 2),
+            check(DIFFERS, 0),
+        ] {
+            let (result, asked) = decide(&c, &Err(AppError::Internal("asked".into())));
+            assert_eq!(result, Ok(StopFirst::NotNeeded));
+            assert_eq!(asked, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn yes_stops_first() {
+        let (result, asked) = decide(&check(DIFFERS, 2), &Ok(true));
+        assert_eq!(result, Ok(StopFirst::Stop));
+        assert_eq!(
+            asked,
+            ["the new binary uses state schema 2, this one uses 1; \
+                 stop 2 running instances first?"]
+        );
+    }
+
+    #[test]
+    fn no_cancels_the_update_with_the_exact_message() {
+        let (result, _) = decide(&check(DIFFERS, 3), &Ok(false));
+        assert_eq!(
+            result,
+            Ok(StopFirst::Cancel(
+                "update cancelled: the new version uses state schema 2, and 3 running \
+                 instances use schema 1; stop them first or rerun and answer yes"
+                    .into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_failed_prompt_is_the_error() {
+        let (result, _) = decide(&check(DIFFERS, 1), &Err(AppError::NeedsYes("rerun".into())));
+        assert_eq!(result, Err(AppError::NeedsYes("rerun".into())));
+    }
+}

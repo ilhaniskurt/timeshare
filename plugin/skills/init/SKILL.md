@@ -1,0 +1,188 @@
+---
+name: init
+description: 'Use when the user asks to set up, initialise or configure timeshare for a project, to create, regenerate or fill in a timeshare.toml, or to add a service, capability or profile to one. Also use when a `timeshare` command printed "config error: no timeshare.toml" (exit 3) and the user wants timeshare in this repo. Not for starting or joining services: that is the `timeshare` skill.'
+argument-hint: '[instructions, e.g. "api and web only; the payments sandbox allows one listener"]'
+---
+
+# timeshare init
+
+You write the project's `timeshare.toml`: the dev processes that Claude Code sessions in
+this repo share. Read the project, propose sensible defaults, follow the user's
+instructions, and finish with a file that `timeshare doctor` accepts.
+
+User instructions for this run: $ARGUMENTS
+
+The user's instructions win over every default below. If they name services, configure
+only those services.
+
+## Boundaries
+
+- Write only `timeshare.toml` (and `timeshare.local.toml` when the user asks for a
+  machine-only setting). Do not edit any other project file. timeshare supplies values only
+  through argv and env, and it never edits project files.
+- Do not start, stop or join services. Do not run the project's dev commands to test them.
+- If a `timeshare.toml` exists, read it and change only what the user asked for. Show the
+  diff before you write. Never replace the file without the user's OK.
+
+## Steps
+
+1. **Find the root.** Run `git rev-parse --show-toplevel`. The file goes there. `name` is
+   the repo directory name in lowercase, unless the user gives one.
+2. **Get the reference.** Run `timeshare schema` once for the exact keys. If the
+   `timeshare` CLI is missing, tell the user to install it and stop.
+3. **Find the services.** Search the repo (skip `node_modules`, `bin`, `obj`, `dist`,
+   `.git`, test and sample directories):
+   - `*.csproj` with `Sdk="Microsoft.NET.Sdk.Web"`, or with `Properties/launchSettings.json`
+     → a `dotnet` service. Class libraries and test projects are not services.
+   - `package.json` with a `dev`, `start` or `serve` script that runs a server (vite, next,
+     nuxt, astro, webpack serve, react-scripts start, node/tsx server) → an `npm` service.
+   - Other servers (`manage.py runserver`, `uvicorn`, `flask run`, `cargo run` of a web
+     binary, `go run`) → a `command` service.
+   - Existing launch scripts (`scripts/*.sh`, `Makefile` targets, `Procfile`,
+     `docker-compose*.yml` app services, `.vscode/launch.json`, README "getting started")
+     tell you what the team runs and in which order.
+4. **Fill each service** with the rules below.
+5. **Find capabilities.** Look for external resources that allow only a few users at a time:
+   a webhook listener, a vendor sandbox with one session per credential, a message queue
+   consumer, a single shared test account. Check appsettings, `.env.example` and config
+   classes for `Enabled` flags or keys that turn the integration off. Propose a capability
+   only when you find such a resource or the user names one. If you cannot find how to
+   turn it off, ask the user. Do not guess a `without` value.
+6. **Write a draft** with a short comment on each non-obvious value (where it came from).
+   Show it to the user with a list of what you could not decide.
+7. **Ask** only what the repo cannot answer, in one message: capabilities and their
+   limits, which services belong together in a profile, and choices between two plausible
+   commands. Use the user's answers and continue.
+8. **Validate.** Write the file and run `timeshare doctor`. It exits 3 when the file does
+   not load, and its `config:` line names the file, the key and the error. Fix it and run
+   `doctor` again until it exits 0 and the `config:` line shows `<name> (<N> services)`.
+   Report the warnings it prints (for example a preferred port that is in use).
+9. **Report**: the services, their runtimes and preferred ports, the capabilities, the
+   profiles, any project file that needs a change you did not make (see "Hard-coded URLs"),
+   and the next command: `timeshare up <service>`.
+
+## Service rules
+
+Common keys:
+
+- `preferred_port`: the port the project uses now (launchSettings `applicationUrl`, the
+  script's `--port`, `server.port` in `vite.config.*`, `PORT` in `.env.example`). timeshare
+  uses it when it is free and picks another port when it is not.
+- `depends_on`: a frontend that calls an API depends on it. Order follows the launch
+  scripts or docker-compose `depends_on`.
+- `env`: pass other services' addresses with templates, e.g.
+  `API_URL = "{services.api.url}"`. Use the env name the project already reads. Other
+  templates: `{port}`, `{scheme}`, `{url}`, `{services.<name>.port}`, `{checkout}`,
+  `{state_dir}` (for per-instance state such as data-protection keys).
+- `ready`: the default is an HTTP GET of `/`. Set `ready = { http = "/health" }` when the
+  service has a health endpoint (`MapHealthChecks`, a `/health` route). For a service that
+  is slow to build, add `timeout_s` (dotnet default 120, npm default 60). For https with a
+  dev certificate, add `insecure_tls = true`.
+- `guard`: list the repo's own launch scripts for this service (e.g.
+  `["scripts/run-api.sh"]`), so agents use `timeshare up` instead. Each entry is one script
+  path, relative to the repo root, with no arguments. Each runtime's own commands
+  (`npm run dev`, `dotnet watch`) are always guarded. Do not list them.
+- Leave `linger` (10m) and `max_instances` (no limit) at their defaults unless the user or
+  the machine's resources call for a limit. A heavy service (a large dotnet solution, an
+  emulator) gets `max_instances = 2`.
+
+### dotnet
+
+- `project`: the project directory or the `.csproj` path, relative to the root.
+- `watch = true` (the default) for `dotnet watch`. Use `watch = false` only when the user
+  says hot reload breaks the project.
+- timeshare passes `--urls {scheme}://localhost:{port}` and `--no-launch-profile`. So the
+  launch profile's `environmentVariables` do not apply. Copy the needed ones into `env`,
+  at least `ASPNETCORE_ENVIRONMENT = "Development"`. Or set `launch_profile` to the profile
+  name when the user prefers it.
+- `scheme = "https"` only when the project needs https in development (it redirects to
+  https, or the frontend calls it over https). Then add `insecure_tls = true` to `ready`.
+- **Inputs.** By default only the project directory decides whether a running instance has
+  the same code. If the project has `<ProjectReference>` entries outside its directory,
+  set `inputs` to cover all of them (setting `inputs` replaces the default):
+  `inputs = ["src/Api/**", "src/Domain/**", "!**/bin/**", "!**/obj/**"]`. Add
+  `Directory.Build.props` and `Directory.Packages.props` when they exist.
+
+### npm
+
+- `dir`: the package directory. `script`: the script name. `package_manager`: `pnpm` when
+  `pnpm-lock.yaml` exists, `yarn` when `yarn.lock` exists, else leave the default `npm`.
+- Port delivery depends on the tool the script runs:
+  - Vite (vite, nuxt, astro, sveltekit): `port_arg = "--port"` and
+    `args = ["--strictPort"]`. Vite ignores `PORT`, and without `--strictPort` it moves to
+    another port silently.
+  - Next.js: `port_arg = "-p"`.
+  - react-scripts, most node servers, anything that reads `process.env.PORT`: leave both
+    keys out (the default is env `PORT`).
+  - A script that hard-codes its port and takes no flag: tell the user. timeshare cannot
+    move it without a project change.
+- In a monorepo with workspaces, configure each app package that runs a server as its own
+  service.
+
+### command
+
+- `cmd`: an argv array, never a shell string. Put `{port}` where the port goes, e.g.
+  `["uv", "run", "uvicorn", "app.main:app", "--port", "{port}"]`.
+- `cwd`: the working directory, relative to the root.
+- `ready` defaults to a TCP connect. Set `ready = { http = "/..." }` when there is an HTTP
+  endpoint.
+- Set `inputs` to the source directories of the service.
+
+### Inputs and input groups
+
+- Leave `inputs` at the default unless a rule above says otherwise.
+- `input_groups` names sets of inputs, so a mismatch message says what differs. Propose a
+  `migrations` group when the project has a migrations directory
+  (`input_groups.migrations = ["src/Infrastructure/Migrations/**"]`), because a schema change
+  decides whether another session can share the instance. Files in no group count as
+  `other`. Never name a group `other` or `config`: both are reserved (`config` reports a
+  difference in the service config itself).
+
+## Hard-coded URLs
+
+timeshare cannot change a value the project hard-codes. If a frontend calls the API through
+a fixed URL (a `vite.config.*` proxy target `http://localhost:5000`, a hard-coded base URL),
+a frontend instance always talks to that port, not to the API instance timeshare gives it.
+Do not edit the project file. Report the file and line, and propose the change: read an env
+var (e.g. `process.env.API_URL ?? 'http://localhost:5000'`), then set that var in the
+service's `env` with `{services.api.url}`. Make the change only if the user asks.
+
+## Profiles
+
+`[profiles.<name>]` lists services for the developer command `timeshare dev`. Add
+`[profiles.default]` with the services a developer usually runs together (often all of
+them) and `mode = "here"`. Add more profiles only when the user asks or the launch scripts
+show distinct sets (e.g. `front` for the frontend alone).
+
+## Example
+
+A repo with `src/Api/Api.csproj` (web SDK, launchSettings `http://localhost:5080`,
+`MapHealthChecks("/health")`, references `src/Core`) and `web/` (Vite, `"dev": "vite"`,
+pnpm, reads `VITE_API_URL`):
+
+```toml
+name = "shop"
+
+[services.api]
+runtime = "dotnet"
+project = "src/Api"
+preferred_port = 5080                       # launchSettings applicationUrl
+env = { ASPNETCORE_ENVIRONMENT = "Development" }
+ready = { http = "/health" }                # MapHealthChecks in Program.cs
+inputs = ["src/Api/**", "src/Core/**", "!**/bin/**", "!**/obj/**"]   # ProjectReference src/Core
+
+[services.web]
+runtime = "npm"
+dir = "web"
+script = "dev"
+package_manager = "pnpm"                    # pnpm-lock.yaml
+port_arg = "--port"                         # Vite ignores PORT
+args = ["--strictPort"]
+preferred_port = 5173
+depends_on = ["api"]
+env = { VITE_API_URL = "{services.api.url}" }
+
+[profiles.default]
+services = ["api", "web"]
+mode = "here"
+```

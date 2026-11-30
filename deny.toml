@@ -1,0 +1,41 @@
+# cargo-deny configuration. Run: cargo deny check
+# timeshare targets Linux (WSL2) only; the release builds are the two targets below.
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # humantime: reported unmaintained; no fixed version exists. Used for
+    # parse_duration and format_rfc3339_seconds only. Remove this entry when
+    # humantime is replaced.
+    { id = "RUSTSEC-2026-0542", reason = "no safe upgrade; replacement is tracked separately" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# The workspace is Apache-2.0. Only permissive licenses are allowed; no copyleft.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "ISC",                  # rustls-webpki, untrusted, ring, aws-lc-rs, aws-lc-sys
+    "BSD-3-Clause",         # subtle, aws-lc-sys
+    "Unicode-3.0",          # icu_*, zerovec, yoke, unicode-ident (via url/idna)
+    "Zlib",                 # foldhash (via hashbrown)
+    "CDLA-Permissive-2.0",  # webpki-roots (via ureq): data license for the CA list
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

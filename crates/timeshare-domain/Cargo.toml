@@ -1,0 +1,24 @@
+[package]
+name = "timeshare-domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Domain types and rules of timeshare. Internal crate of timeshare-cli."
+
+[lints]
+workspace = true
+
+[features]
+# Test support for the other crates: `TestResult` and builders.
+testing = []
+
+[dependencies]
+serde = { workspace = true }
+shell-words = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }

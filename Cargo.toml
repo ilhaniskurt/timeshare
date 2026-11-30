@@ -1,0 +1,94 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/ilhaniskurt/timeshare"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.lints.cargo]
+# Versions are pinned up front; crates add each dependency when they first use it.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+elided_lifetimes_in_paths = "warn"
+trivial_casts = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# The crates are not published as libraries.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# nursery: only the lints with few false positives
+use_self = "warn"
+redundant_clone = "warn"
+or_fun_call = "warn"
+significant_drop_in_scrutinee = "warn"
+needless_pass_by_ref_mut = "warn"
+collection_is_never_read = "warn"
+# restriction: each one chosen on its own. Tests are not exempt: they return TestResult.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+allow_attributes_without_reason = "warn"
+wildcard_enum_match_arm = "warn"
+string_slice = "warn"
+str_to_string = "warn"
+clone_on_ref_ptr = "warn"
+let_underscore_must_use = "warn"
+excessive_nesting = "warn"
+
+[workspace.dependencies]
+timeshare-domain = { path = "crates/timeshare-domain", version = "0.1.0" }
+timeshare-app = { path = "crates/timeshare-app", version = "0.1.0" }
+timeshare-runtimes = { path = "crates/timeshare-runtimes", version = "0.1.0" }
+timeshare-infra = { path = "crates/timeshare-infra", version = "0.1.0" }
+timeshare-platform-linux = { path = "crates/timeshare-platform-linux", version = "0.1.0" }
+clap = "4.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+rmcp = { version = "3.11", features = ["server", "macros", "transport-io", "schemars"] }
+schemars = "1.2"
+tokio = "1.54"
+nix = "0.32"
+libc = "0.2"
+fd-lock = "4"
+# exact: readiness uses ureq::unversioned
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+# exact: newest release at least two weeks old (published 2026-10-21)
+axoupdater = "=0.10.3"
+# exact: the version and features that axoupdater 0.10.3 (through axoasset 2.0.2) resolves
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "default-tls"] }
+globset = "0.4"
+ignore = "0.4"
+sha1 = "0.11"
+sha2 = "0.11"
+uuid = "1"
+humantime = "2.4"
+shell-words = "1"
+strip-ansi-escapes = "0.2"
+crossterm = "0.29"
+tempfile = "3"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+jsonschema = { version = "0.60.2", default-features = false }
+assert_cmd = "2"
+proptest = "1.12"
+# exact: 0.13.1 is under two weeks old
+yaml-rust2 = "=0.13.0"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

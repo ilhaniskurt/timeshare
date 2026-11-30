@@ -1,0 +1,454 @@
+{
+  "$defs": {
+    "capability": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "limit": {
+          "default": 1,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "profile": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "default": "here",
+          "enum": [
+            "here",
+            "auto",
+            "shared"
+          ]
+        },
+        "services": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "services"
+      ],
+      "type": "object"
+    },
+    "ready": {
+      "additionalProperties": false,
+      "properties": {
+        "http": {
+          "type": "string"
+        },
+        "insecure_tls": {
+          "type": "boolean"
+        },
+        "tcp": {
+          "type": "boolean"
+        },
+        "timeout_s": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "service": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "cmd": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "color_env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "depends_on": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "guard": {
+              "description": "Script paths that agents must not run directly.",
+              "items": {
+                "pattern": "^\\S+$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "input_groups": {
+              "additionalProperties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            "inputs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "linger": {
+              "default": "10m",
+              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "type": "string"
+            },
+            "max_instances": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "preferred_port": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "ready": {
+              "$ref": "#/$defs/ready"
+            },
+            "respect_gitignore": {
+              "default": true,
+              "type": "boolean"
+            },
+            "runtime": {
+              "const": "command"
+            },
+            "scheme": {
+              "enum": [
+                "http",
+                "https"
+              ]
+            },
+            "without": {
+              "$ref": "#/$defs/without"
+            }
+          },
+          "required": [
+            "runtime",
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "depends_on": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "guard": {
+              "description": "Script paths that agents must not run directly.",
+              "items": {
+                "pattern": "^\\S+$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "input_groups": {
+              "additionalProperties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            "inputs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "launch_profile": {
+              "type": "string"
+            },
+            "linger": {
+              "default": "10m",
+              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "type": "string"
+            },
+            "max_instances": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "preferred_port": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "project": {
+              "type": "string"
+            },
+            "ready": {
+              "$ref": "#/$defs/ready"
+            },
+            "respect_gitignore": {
+              "default": true,
+              "type": "boolean"
+            },
+            "runtime": {
+              "const": "dotnet"
+            },
+            "scheme": {
+              "enum": [
+                "http",
+                "https"
+              ]
+            },
+            "watch": {
+              "type": "boolean"
+            },
+            "without": {
+              "$ref": "#/$defs/without"
+            }
+          },
+          "required": [
+            "runtime",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "not": {
+            "required": [
+              "port_arg",
+              "port_env"
+            ]
+          },
+          "properties": {
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "depends_on": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "dir": {
+              "type": "string"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "guard": {
+              "description": "Script paths that agents must not run directly.",
+              "items": {
+                "pattern": "^\\S+$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "input_groups": {
+              "additionalProperties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            "inputs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "linger": {
+              "default": "10m",
+              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "type": "string"
+            },
+            "max_instances": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "package_manager": {
+              "enum": [
+                "npm",
+                "pnpm",
+                "yarn"
+              ]
+            },
+            "port_arg": {
+              "type": "string"
+            },
+            "port_env": {
+              "type": "string"
+            },
+            "preferred_port": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "ready": {
+              "$ref": "#/$defs/ready"
+            },
+            "respect_gitignore": {
+              "default": true,
+              "type": "boolean"
+            },
+            "runtime": {
+              "const": "npm"
+            },
+            "scheme": {
+              "enum": [
+                "http",
+                "https"
+              ]
+            },
+            "script": {
+              "type": "string"
+            },
+            "without": {
+              "$ref": "#/$defs/without"
+            }
+          },
+          "required": [
+            "runtime",
+            "dir"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "without": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "args": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "capabilities": {
+      "additionalProperties": {
+        "$ref": "#/$defs/capability"
+      },
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "type": "object"
+    },
+    "name": {
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "profiles": {
+      "additionalProperties": {
+        "$ref": "#/$defs/profile"
+      },
+      "type": "object"
+    },
+    "services": {
+      "additionalProperties": {
+        "$ref": "#/$defs/service"
+      },
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "timeshare.toml",
+  "type": "object"
+}

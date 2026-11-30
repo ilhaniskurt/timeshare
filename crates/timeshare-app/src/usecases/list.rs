@@ -1,0 +1,478 @@
+//! `ls`: the instances of a project, with who holds them, and the `SessionStart` block.
+
+use crate::config::ProjectConfig;
+use crate::deps::Deps;
+use crate::error::AppError;
+use crate::ports::config::LoadedConfig;
+use crate::ports::port_probe::ListenerInfo;
+use crate::ports::session::{CallerHint, CallerIdentity};
+use crate::usecases::TAG;
+use crate::usecases::caller::touch_session;
+use crate::usecases::claims_view::{HolderLine, holder_lines, orphan_warning};
+use crate::usecases::up_plan::{input_spec, project_of};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::Duration;
+use timeshare_domain::fingerprint::{
+    Comparison, Fingerprint, ReloadMode, stale_groups, with_config,
+};
+use timeshare_domain::ids::{CapabilityName, ProjectId};
+use timeshare_domain::instance::{Instance, InstanceState};
+use timeshare_domain::session::{HolderKind, Liveness, Session, SessionKey};
+use timeshare_domain::time::{Timestamp, duration_text};
+
+/// The most lines `context_block` returns.
+const CONTEXT_LINES: usize = 15;
+
+/// What `ls` is asked for.
+#[derive(Clone, Debug)]
+pub struct ListRequest {
+    pub cwd: PathBuf,
+    pub mine: bool,
+    /// Every project in the store. Only instances of the cwd's project get a stale check
+    /// and `free_slots`, because the config of the other projects is not loaded.
+    pub all_projects: bool,
+    /// Set by the `SessionStart` hook: skips the fingerprints, which are slow to compute.
+    /// Use [`ListRequest::session_start`].
+    pub context: bool,
+    pub hint: CallerHint,
+}
+
+impl ListRequest {
+    /// The request of the `SessionStart` hook: this project, no fingerprints.
+    pub fn session_start(cwd: PathBuf, hint: CallerHint) -> Self {
+        Self {
+            cwd,
+            mine: false,
+            all_projects: false,
+            context: true,
+            hint,
+        }
+    }
+}
+
+/// One instance, ready to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceView {
+    pub instance: Instance,
+    pub holders: Vec<HolderLine>,
+    /// The fingerprint of the instance's checkout now; computed only for `NoReload` instances.
+    pub fingerprint_now: Option<Fingerprint>,
+    pub stale: Option<Vec<String>>,
+    pub lingering_left: Option<Duration>,
+    /// For an instance that the caller holds as a human: the time before the session expires.
+    pub human_time_left: Option<Duration>,
+    /// Per capability of the project: the limit minus the instances that have it on.
+    /// Empty for an instance of a project whose config is not loaded (`all_projects`).
+    pub free_slots: BTreeMap<CapabilityName, u32>,
+    pub uptime: Duration,
+}
+
+/// The result of `ls`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListReport {
+    pub instances: Vec<InstanceView>,
+    /// Listeners on a service's preferred port that no instance owns.
+    pub foreign: Vec<(u16, ListenerInfo)>,
+    pub warnings: Vec<String>,
+}
+
+/// Lists instances. It changes nothing, except that `mine` renews the caller's session
+/// after the list is built. It does not reap dead supervisors and takes no project
+/// lock.
+///
+/// Outside a project, and without `all_projects`, the report is empty.
+pub fn list(deps: &Deps, req: &ListRequest) -> Result<ListReport, AppError> {
+    let caller = deps.sessions.resolve(&req.hint);
+    let caller = if req.mine { Some(caller?) } else { caller.ok() };
+    let report = build_report(deps, req, caller.as_ref())?;
+    if req.mine
+        && let Some(c) = &caller
+    {
+        let now = deps.clock.now();
+        touch_session(deps, c, now)?;
+    }
+    Ok(report)
+}
+
+fn build_report(
+    deps: &Deps,
+    req: &ListRequest,
+    caller: Option<&CallerIdentity>,
+) -> Result<ListReport, AppError> {
+    let now = deps.clock.now();
+    let key = caller.map(CallerIdentity::key);
+    let key = key.as_ref();
+    // Every project's instances can be listed without this directory's config.
+    let (loaded, load_warning) = match deps.config.load(&req.cwd, &deps.runtimes) {
+        Ok(loaded) => (loaded, None),
+        Err(e) if req.all_projects => (
+            None,
+            Some(format!("the config of this directory did not load: {e}")),
+        ),
+        Err(e) => return Err(e.into()),
+    };
+    let project = loaded.as_ref().map(project_of);
+    if project.is_none() && !req.all_projects {
+        return Ok(ListReport::default());
+    }
+    let cfg = loaded.as_ref().map(|l| &l.config);
+
+    let live: Vec<Instance> = deps
+        .store
+        .instances()?
+        .into_iter()
+        .filter(|i| !i.state.is_stopped())
+        .collect();
+    let rows = Rows {
+        deps,
+        now,
+        key,
+        loaded: loaded.as_ref(),
+        project: project.as_ref(),
+        fingerprints: !req.context,
+        free_slots: project
+            .as_ref()
+            .zip(cfg)
+            .map_or_default(|(p, cfg)| free_slots(&live, p, cfg)),
+        human_session: match (caller, key) {
+            (Some(c), Some(k)) if c.kind == HolderKind::Human => deps.store.session(k)?,
+            _ => None,
+        },
+    };
+
+    let mut shown: Vec<&Instance> = live
+        .iter()
+        .filter(|i| req.all_projects || Some(&i.key.project) == project.as_ref())
+        .filter(|i| !req.mine || rows.held_by_caller(i))
+        .collect();
+    shown.sort_by_key(|i| {
+        (
+            i.key.project.0.clone(),
+            i.key.service.0.clone(),
+            i.key.checkout.clone(),
+            i.key.ordinal,
+        )
+    });
+
+    let mut instances = Vec::new();
+    let mut warnings: Vec<String> = load_warning.into_iter().collect();
+    for inst in shown {
+        warnings.extend(orphan_warning(inst));
+        let (view, warning) = rows.view(inst);
+        warnings.extend(warning);
+        instances.push(view);
+    }
+
+    let mut foreign = Vec::new();
+    if let (Some(p), Some(cfg)) = (&project, cfg) {
+        foreign = foreign_listeners(deps, cfg, &live);
+        warnings.extend(same_name_warnings(deps, cfg, p, &live));
+    }
+    Ok(ListReport {
+        instances,
+        foreign,
+        warnings,
+    })
+}
+
+/// What the rows of one `ls` share.
+struct Rows<'a> {
+    deps: &'a Deps,
+    now: Timestamp,
+    /// The caller's session key.
+    key: Option<&'a SessionKey>,
+    /// The config of the caller's directory and its project.
+    loaded: Option<&'a LoadedConfig>,
+    project: Option<&'a ProjectId>,
+    /// Whether to fingerprint the checkouts of the project's instances.
+    fingerprints: bool,
+    free_slots: BTreeMap<CapabilityName, u32>,
+    /// The caller's session, when the caller is a human.
+    human_session: Option<Session>,
+}
+
+impl Rows<'_> {
+    fn held_by_caller(&self, inst: &Instance) -> bool {
+        self.key.is_some_and(|k| inst.held_by(k))
+    }
+
+    /// The row of `inst`, and a warning when its checkout cannot be fingerprinted.
+    fn view(&self, inst: &Instance) -> (InstanceView, Option<String>) {
+        let Self { deps, now, .. } = *self;
+        let own = Some(&inst.key.project) == self.project;
+        let cfg = self.loaded.map(|l| &l.config);
+        let mut warning = None;
+        let (fingerprint_now, stale) = match cfg {
+            Some(cfg) if own && self.fingerprints => fingerprint_state(deps, cfg, inst)
+                .unwrap_or_else(|e| {
+                    warning = Some(format!(
+                        "could not fingerprint {} in {}: {e}",
+                        inst.key.service.0,
+                        inst.key.checkout.display()
+                    ));
+                    (None, None)
+                }),
+            _ => (None, None),
+        };
+        // Only in the caller's checkout is the loaded config the one the instance's
+        // checkout has now. The hash is cheap, so the SessionStart context gets it too.
+        let here = self
+            .loaded
+            .filter(|l| own && inst.key.checkout == l.checkout.root);
+        let stale = match here.and_then(|l| l.config.services.get(&inst.key.service)) {
+            Some(svc) => {
+                let running = inst.config_hash.as_deref();
+                with_config(Comparison::Match, stale, running, &svc.launch_hash(), true).1
+            }
+            None => stale,
+        };
+        let human_time_left = self
+            .human_session
+            .as_ref()
+            .filter(|_| self.held_by_caller(inst))
+            .map(|s| {
+                let idle = now.since(s.last_command_at);
+                deps.settings
+                    .liveness
+                    .human_idle_expiry
+                    .saturating_sub(idle)
+            });
+        let view = InstanceView {
+            holders: holder_lines(deps, inst, self.key, now),
+            fingerprint_now,
+            stale,
+            lingering_left: inst
+                .linger_since
+                .map(|since| inst.linger.saturating_sub(now.since(since))),
+            human_time_left,
+            free_slots: if own {
+                self.free_slots.clone()
+            } else {
+                BTreeMap::new()
+            },
+            uptime: now.since(inst.started_at),
+            instance: inst.clone(),
+        };
+        (view, warning)
+    }
+}
+
+fn free_slots(
+    live: &[Instance],
+    project: &ProjectId,
+    cfg: &ProjectConfig,
+) -> BTreeMap<CapabilityName, u32> {
+    cfg.capabilities
+        .iter()
+        .map(|(name, c)| {
+            let used = live
+                .iter()
+                .filter(|i| i.key.project == *project)
+                .filter(|i| i.capabilities.get(name).is_some_and(|g| g.on))
+                .count();
+            let used = u32::try_from(used).unwrap_or(u32::MAX);
+            (name.clone(), c.decl.limit.saturating_sub(used))
+        })
+        .collect()
+}
+
+/// The fingerprint now and the stale groups.
+type FingerprintState = (Option<Fingerprint>, Option<Vec<String>>);
+
+/// The fingerprint of a `NoReload` instance's checkout now, and the groups that changed
+/// since it started. `Err` when the checkout cannot be fingerprinted: `ls` shows a warning
+/// and goes on.
+fn fingerprint_state(
+    deps: &Deps,
+    cfg: &ProjectConfig,
+    inst: &Instance,
+) -> Result<FingerprintState, AppError> {
+    if inst.reload != ReloadMode::NoReload {
+        return Ok((None, None));
+    }
+    let Some(svc) = cfg.services.get(&inst.key.service) else {
+        return Ok((None, None));
+    };
+    let spec = input_spec(deps, svc, &cfg.root)?;
+    let now = deps.fingerprinter.fingerprint(&inst.key.checkout, &spec)?;
+    let stale = stale_groups(inst.reload, &inst.fingerprint_at_start, &now);
+    Ok((Some(now), stale))
+}
+
+fn foreign_listeners(
+    deps: &Deps,
+    cfg: &ProjectConfig,
+    live: &[Instance],
+) -> Vec<(u16, ListenerInfo)> {
+    let ports: BTreeSet<u16> = cfg
+        .services
+        .values()
+        .filter_map(|s| s.preferred_port)
+        .collect();
+    ports
+        .into_iter()
+        .filter(|port| !live.iter().any(|i| i.port == *port))
+        .filter_map(|port| deps.ports.listener(port).map(|info| (port, info)))
+        .collect()
+}
+
+/// Another project with this project's name has live instances that use one of
+/// this project's capabilities.
+pub(crate) fn same_name_warnings(
+    deps: &Deps,
+    cfg: &ProjectConfig,
+    project: &ProjectId,
+    live: &[Instance],
+) -> Vec<String> {
+    let mut found: BTreeMap<(ProjectId, CapabilityName), &Instance> = BTreeMap::new();
+    for inst in live {
+        let other = &inst.key.project;
+        if other == project || other.name() != cfg.name {
+            continue;
+        }
+        for (cap, grant) in &inst.capabilities {
+            if grant.on && cfg.capabilities.contains_key(cap) {
+                found.entry((other.clone(), cap.clone())).or_insert(inst);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|((_, cap), inst)| {
+            let dir = deps
+                .git
+                .checkout(&inst.key.checkout)
+                .ok()
+                .and_then(|c| c.common_dir)
+                .unwrap_or_else(|| inst.key.checkout.clone());
+            format!(
+                "another project named '{}' ({}) has live instances using capability {}",
+                cfg.name,
+                dir.display(),
+                cap.0
+            )
+        })
+        .collect()
+}
+
+/// `port 3000 is in use by node (pid 4242), not by timeshare`.
+pub fn foreign_listener_text(port: u16, info: &ListenerInfo) -> String {
+    let who = match (&info.cmd, info.pid) {
+        (Some(cmd), Some(pid)) => format!("{cmd} (pid {pid})"),
+        (Some(cmd), None) => cmd.clone(),
+        (None, Some(pid)) => format!("pid {pid}"),
+        (None, None) => "another process".to_owned(),
+    };
+    format!("port {port} is in use by {who}, not by timeshare")
+}
+
+/// The `SessionStart` text, or `None` when there is nothing to say. It has at most 15 lines.
+/// Warnings and foreign listeners come first, so that a cut drops instance lines first.
+pub fn context_block(r: &ListReport) -> Option<String> {
+    let mut entries: Vec<String> = r
+        .warnings
+        .iter()
+        .map(|w| format!("{TAG} warning: {w}"))
+        .collect();
+    entries.extend(
+        r.foreign
+            .iter()
+            .map(|(port, info)| format!("{TAG} {}", foreign_listener_text(*port, info))),
+    );
+    entries.extend(r.instances.iter().map(instance_line));
+    if entries.is_empty() {
+        return None;
+    }
+    let room = CONTEXT_LINES - 1;
+    if entries.len() > room {
+        let hidden = entries.len() - (room - 1);
+        entries.truncate(room - 1);
+        entries.push(format!("{TAG} … {hidden} more (timeshare ls)"));
+    }
+    let mut lines = vec![format!("{TAG} Shared dev servers for this project:")];
+    lines.extend(entries);
+    Some(lines.join("\n"))
+}
+
+fn instance_line(v: &InstanceView) -> String {
+    let inst = &v.instance;
+    let svc = &inst.key.service.0;
+    let url = &inst.url;
+    match inst.state {
+        InstanceState::Crashed => {
+            return format!(
+                "timeshare: {svc} crashed (was at {url}). Restart with: timeshare up {svc}"
+            );
+        }
+        InstanceState::Stopping { .. } | InstanceState::Stopped { .. } => {
+            return format!("timeshare: {svc} is stopping (was at {url})");
+        }
+        InstanceState::Starting | InstanceState::Ready | InstanceState::Restarting => {}
+    }
+    let mut parts = vec![inst.state.as_str().to_owned()];
+    if let (true, Some(branch)) = (inst.worktree, &inst.branch) {
+        parts.push(format!("worktree {branch}"));
+    }
+    parts.push(holders_text(v));
+    if let Some(groups) = &v.stale {
+        parts.push(format!("stale: {}", groups.join(", ")));
+    }
+    format!(
+        "timeshare: {svc} running at {url} ({}). Join with: timeshare up {svc}",
+        parts.join(", ")
+    )
+}
+
+fn holders_text(v: &InstanceView) -> String {
+    let live: Vec<&HolderLine> = v
+        .holders
+        .iter()
+        .filter(|h| h.liveness == Liveness::Live)
+        .collect();
+    let name = |h: &HolderLine| {
+        if h.is_caller {
+            "you".to_owned()
+        } else {
+            h.label.clone()
+        }
+    };
+    match live.as_slice() {
+        [] => {
+            let parked = v
+                .holders
+                .iter()
+                .filter(|h| h.liveness == Liveness::Parked)
+                .count();
+            let parked = if parked > 0 {
+                format!(" ({parked} parked)")
+            } else {
+                String::new()
+            };
+            match v.lingering_left {
+                Some(left) => format!("lingering, {} left{parked}", duration_text(left)),
+                None if parked.is_empty() => "no holders".to_owned(),
+                None => format!("no live holders{parked}"),
+            }
+        }
+        [h] if h.kind == HolderKind::Human => match v.human_time_left.filter(|_| h.is_caller) {
+            Some(left) => format!("held by {} (human, {} left)", name(h), duration_text(left)),
+            None => format!("held by {} (human)", name(h)),
+        },
+        _ => {
+            let each: Vec<String> = live
+                .iter()
+                .map(|h| match &h.note {
+                    Some(note) => format!("{} \"{note}\"", name(h)),
+                    None => name(h),
+                })
+                .collect();
+            let noun = if live.len() == 1 {
+                "session"
+            } else {
+                "sessions"
+            };
+            format!("held by {} {noun}: {}", live.len(), each.join(", "))
+        }
+    }
+}

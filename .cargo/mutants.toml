@@ -1,0 +1,22 @@
+# cargo-mutants: occasional test-quality check, not a CI gate.
+# Run:  cargo mutants -p timeshare-domain -p timeshare-app --jobs 4
+# Only the crates with fast, fake-based tests are in scope. The
+# platform-linux and cli crates need real processes and signals, so a
+# mutant there can hang or take minutes.
+
+# Fakes shipped with the `testing` feature are test code.
+exclude_globs = ["crates/timeshare-app/src/testing/**"]
+
+# Equivalent mutants: the program behaves the same, so no test can fail.
+exclude_re = [
+    # Resizing to the same length does nothing.
+    'histogram\.rs:\d+:\d+: replace < with <= in Histogram::merge',
+    # BLOCK is only the read size of last_valid_seq (const on line 21). Any size gives
+    # the same answer; the properties in that file check this with 150 KB lines.
+    'events_jsonl\.rs:21:\d+: replace \* with \+',
+    # Where the scan of a block starts after a newline: one byte earlier finds the same lines.
+    'events_jsonl\.rs:\d+:\d+: replace \+ with \* in last_valid_seq',
+]
+
+# A mutant that stops a process or a supervisor loop must not hang the run.
+minimum_test_timeout = 60
