@@ -30,6 +30,13 @@ pub const MAX_LINE: usize = 16 * 1024;
 /// The distance between two cuts of a long line. A cut moves back at most 3 bytes.
 const CUT_STEP: u64 = MAX_LINE as u64 - 3;
 const CHUNK: usize = 64 * 1024;
+/// Refreshes in a row that see the same size of a rotated copy that differs from the
+/// snapshot, with a current file that did not shrink, before the copy counts as failed or
+/// replaced. A real copy of 20 MB takes about 50 ms and its truncate follows at once.
+const STALL_REFRESHES: u32 = 10;
+/// Refreshes in all that a rotation may be under way. A copy that fails and retries changes
+/// its size on every refresh and would never stand still.
+const GIVE_UP_REFRESHES: u32 = 50;
 
 /// A byte position in the rotated copy followed by the current file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,12 +72,24 @@ pub struct LogHistory {
     id: InstanceId,
     rotated: u64,
     current: u64,
-    /// The length of the rotated copy before the last rotation.
+    /// The length of the rotated copy before the last change of it.
     shift: u64,
-    /// The size of the rotated copy that the last refresh saw while a rotation was under
-    /// way: the copy has another size than the snapshot's, and the current file did not
-    /// shrink yet.
-    pending: Option<u64>,
+    /// Where the old current file starts in the new numbering: 0 after a rotation (the
+    /// rotated copy is the old current file), the new rotated size after a copy that
+    /// failed or was replaced.
+    base: u64,
+    under_way: Option<UnderWay>,
+}
+
+/// What the refreshes saw of a rotated copy that has another size than the snapshot's while
+/// the current file did not shrink.
+#[derive(Clone, Copy)]
+struct UnderWay {
+    size: u64,
+    /// The refreshes in a row that saw `size`.
+    same: u32,
+    /// The refreshes in all.
+    total: u32,
 }
 
 fn to_usize(n: u64) -> usize {
@@ -101,7 +120,8 @@ impl LogHistory {
             rotated: 0,
             current: 0,
             shift: 0,
-            pending: None,
+            base: 0,
+            under_way: None,
         };
         (history.rotated, history.current) = history.sizes()?;
         Ok(history)
@@ -125,24 +145,27 @@ impl LogHistory {
     /// Looks at the sizes of the log again. A rotation (`rotate_if_large` copies the log to
     /// the rotated copy, and then truncates the log) shows as a shorter current file. While
     /// the rotated copy has another size and the current file did not shrink, a rotation is
-    /// under way (or finished, and the log grew past its old size). The refresh keeps the
-    /// snapshot and answers [`Change::Same`], until the current file shrinks or the size of
-    /// the rotated copy has stood still over two refreshes and is as large as the old
-    /// current file. A rotation that leaves the rotated copy at its size, with a current
-    /// file that grew past its old size before the refresh, is not seen.
+    /// under way, and the refresh keeps the snapshot and answers [`Change::Same`]. It ends
+    /// when:
+    /// - the current file shrinks: a rotation;
+    /// - the size of the copy stood still over two refreshes and is as large as the old
+    ///   current file: a rotation, and the log grew past its old size after the truncate;
+    /// - `STALL_REFRESHES` refreshes in a row saw the same size, or `GIVE_UP_REFRESHES`
+    ///   refreshes in all: the copy failed or was replaced, or both files are new. That is
+    ///   no rotation, but the snapshot is taken again, and `Rotated` tells to rebase.
+    ///
+    /// A rotation that leaves the rotated copy at its size, with a current file that grew
+    /// past its old size before the refresh, is not seen. While a rotation is under way,
+    /// reads over the old boundary can fail or end early; that ends with the state.
     pub fn refresh(&mut self) -> Result<Change, AppError> {
         let (rotated, current) = self.sizes()?;
         if current < self.current {
-            return Ok(self.rotate_to(rotated, current));
+            return Ok(self.take(rotated, current, 0));
         }
         if rotated != self.rotated {
-            if self.pending == Some(rotated) && rotated >= self.current {
-                return Ok(self.rotate_to(rotated, current));
-            }
-            self.pending = Some(rotated);
-            return Ok(Change::Same);
+            return Ok(self.copy_under_way(rotated, current));
         }
-        self.pending = None;
+        self.under_way = None;
         let change = if current > self.current {
             Change::Grew
         } else {
@@ -152,18 +175,45 @@ impl LogHistory {
         Ok(change)
     }
 
-    fn rotate_to(&mut self, rotated: u64, current: u64) -> Change {
+    fn copy_under_way(&mut self, rotated: u64, current: u64) -> Change {
+        let seen = self.under_way.take();
+        let same = seen.filter(|w| w.size == rotated).map_or(1, |w| w.same + 1);
+        let total = seen.map_or(1, |w| w.total + 1);
+        if same >= 2 && rotated >= self.current {
+            return self.take(rotated, current, 0);
+        }
+        if same >= STALL_REFRESHES || total >= GIVE_UP_REFRESHES {
+            return self.take(rotated, current, rotated);
+        }
+        self.under_way = Some(UnderWay {
+            size: rotated,
+            same,
+            total,
+        });
+        Change::Same
+    }
+
+    /// Takes the new sizes. `base` is where the old current file starts in the new numbering.
+    fn take(&mut self, rotated: u64, current: u64, base: u64) -> Change {
         self.shift = self.rotated;
+        self.base = base;
         (self.rotated, self.current) = (rotated, current);
-        self.pending = None;
+        self.under_way = None;
         Change::Rotated
     }
 
     /// Moves a position that was held before the last [`Change::Rotated`] to the new
-    /// numbering: the old current file is now the rotated copy, and what was in the old
-    /// rotated copy is gone, so those positions go to [`Self::start`].
+    /// numbering. A position in the old current file keeps its line: after a rotation that
+    /// file is the rotated copy, and after a copy that failed or was replaced it follows
+    /// the new copy. A position in the old rotated copy is gone with it and goes to
+    /// [`Self::start`].
     pub fn rebase(&self, pos: LogPos) -> LogPos {
-        LogPos(pos.0.saturating_sub(self.shift).min(self.end().0))
+        let moved = if pos.0 < self.shift {
+            0
+        } else {
+            pos.0 - self.shift + self.base
+        };
+        LogPos(moved.min(self.end().0))
     }
 
     pub fn start(&self) -> LogPos {

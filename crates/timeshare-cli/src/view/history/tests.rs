@@ -825,3 +825,161 @@ proptest! {
         check_paging(&history, &data, step).map_err(fail)?;
     }
 }
+
+/// A real log (`numbered(0..40)`, with `older` as the rotated copy), opened, and the position
+/// of its last "line 20".
+struct Stuck {
+    _dir: tempfile::TempDir,
+    log: PathBuf,
+    rotated: PathBuf,
+    history: LogHistory,
+    held: LogPos,
+}
+
+fn stuck(older: Option<&[u8]>) -> TestResult<Stuck> {
+    let dir = tempfile::tempdir()?;
+    let (log, rotated) = real_files(dir.path())?;
+    fs::write(&log, numbered(0..40))?;
+    if let Some(older) = older {
+        fs::write(&rotated, older)?;
+    }
+    let history = real_history(dir.path())?;
+    let held = all(&history)?
+        .into_iter()
+        .rfind(|l| l.bytes == b"line 20")
+        .ok_or("the line is in the log")?
+        .pos;
+    Ok(Stuck {
+        _dir: dir,
+        log,
+        rotated,
+        history,
+        held,
+    })
+}
+
+fn append(path: &Path, bytes: &[u8]) -> TestResult {
+    let mut file = fs::File::options().append(true).open(path)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    Ok(())
+}
+
+/// The numbers (from 0) of the refreshes that said `Rotated`, over `n` refreshes.
+fn rotated_at(history: &mut LogHistory, n: u32) -> TestResult<Vec<u32>> {
+    let mut at = Vec::new();
+    for i in 0..n {
+        if history.refresh()? == Change::Rotated {
+            at.push(i);
+        }
+    }
+    Ok(at)
+}
+
+/// What the history shows after a copy that never got its truncate.
+fn assert_live_again(s: &Stuck, rest: &[&str]) -> TestResult {
+    assert_eq!(
+        texts(&s.history.lines_from(s.history.rebase(s.held), 1)?),
+        ["line 20"]
+    );
+    let shown = texts(&all(&s.history)?);
+    assert_eq!(shown[shown.len() - rest.len()..], *rest);
+    Ok(())
+}
+
+fn new_lines() -> Vec<String> {
+    (40..50).map(|n| format!("line {n:02}")).collect()
+}
+
+#[test]
+fn a_copy_that_stops_part_way_is_not_a_rotation() -> TestResult {
+    let mut s = stuck(None)?;
+    fs::write(&s.rotated, &numbered(0..40)[..160])?;
+    append(&s.log, &numbered(40..50))?;
+    let at = rotated_at(&mut s.history, STALL_REFRESHES + 3)?;
+    assert_eq!(at, [STALL_REFRESHES - 1]);
+    let rest = new_lines();
+    assert_live_again(&s, &rest.iter().map(String::as_str).collect::<Vec<_>>())?;
+    assert_eq!(texts(&all(&s.history)?).len(), 20 + 50);
+    Ok(())
+}
+
+#[test]
+fn a_deleted_copy_is_not_a_rotation() -> TestResult {
+    let mut s = stuck(Some(&numbered(0..3)))?;
+    fs::remove_file(&s.rotated)?;
+    append(&s.log, &numbered(40..50))?;
+    let at = rotated_at(&mut s.history, STALL_REFRESHES + 3)?;
+    assert_eq!(at, [STALL_REFRESHES - 1]);
+    let rest = new_lines();
+    assert_live_again(&s, &rest.iter().map(String::as_str).collect::<Vec<_>>())?;
+    assert_eq!(texts(&all(&s.history)?).len(), 50);
+    Ok(())
+}
+
+#[test]
+fn a_copy_replaced_by_a_smaller_file_is_not_a_rotation() -> TestResult {
+    let mut s = stuck(Some(&numbered(0..90)))?;
+    fs::write(&s.rotated, numbered(0..3))?;
+    append(&s.log, &numbered(40..50))?;
+    let at = rotated_at(&mut s.history, STALL_REFRESHES + 3)?;
+    assert_eq!(at, [STALL_REFRESHES - 1]);
+    let rest = new_lines();
+    assert_live_again(&s, &rest.iter().map(String::as_str).collect::<Vec<_>>())?;
+    // A position in the old copy is gone with it.
+    assert_eq!(s.history.rebase(LogPos(0)), s.history.start());
+    Ok(())
+}
+
+#[test]
+fn a_copy_that_changes_size_on_every_refresh_does_not_freeze_the_log() -> TestResult {
+    let mut s = stuck(None)?;
+    append(&s.log, &numbered(40..50))?;
+    let text = numbered(0..40);
+    let mut at = Vec::new();
+    for i in 0..GIVE_UP_REFRESHES + 3 {
+        // Never the same size twice in a row, and always smaller than the log.
+        fs::write(&s.rotated, &text[..8 * (1 + i as usize % 30)])?;
+        if s.history.refresh()? == Change::Rotated {
+            at.push(i);
+        }
+    }
+    assert_eq!(at, [GIVE_UP_REFRESHES - 1]);
+    let rest = new_lines();
+    assert_live_again(&s, &rest.iter().map(String::as_str).collect::<Vec<_>>())?;
+    Ok(())
+}
+
+#[test]
+fn both_files_deleted_and_a_longer_new_run_is_not_a_rotation() -> TestResult {
+    let mut s = stuck(Some(&numbered(0..3)))?;
+    fs::remove_file(&s.rotated)?;
+    fs::write(&s.log, numbered(100..160))?;
+    let at = rotated_at(&mut s.history, STALL_REFRESHES + 3)?;
+    assert_eq!(at, [STALL_REFRESHES - 1]);
+    let shown = texts(&all(&s.history)?);
+    let fresh: Vec<String> = (100..160).map(|n| format!("line {n}")).collect();
+    assert_eq!(shown, fresh);
+    Ok(())
+}
+
+#[test]
+fn a_rotation_that_waits_below_the_limit_still_ends_in_one_rotation() -> TestResult {
+    let mut s = stuck(None)?;
+    let text = numbered(0..40);
+    let mut at = Vec::new();
+    for i in 0..STALL_REFRESHES - 2 {
+        fs::write(&s.rotated, &text[..8 * (1 + i as usize)])?;
+        if s.history.refresh()? == Change::Rotated {
+            at.push(i);
+        }
+    }
+    fs::write(&s.rotated, &text)?;
+    fs::File::options().write(true).open(&s.log)?.set_len(0)?;
+    at.extend(rotated_at(&mut s.history, 3)?.into_iter().map(|_| 99));
+    assert_eq!(at, [99]);
+    assert_eq!(
+        texts(&s.history.lines_from(s.history.rebase(s.held), 1)?),
+        ["line 20"]
+    );
+    Ok(())
+}
