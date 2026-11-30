@@ -692,7 +692,7 @@ fn a_half_escape_sequence_does_not_stop_a_signal_from_ending_the_viewer() -> Tes
     let pty = open(&world)?;
     pty.wait_text("press u")?;
     pty.send(b"\x1b[")?;
-    std::thread::sleep(Duration::from_millis(200));
+    pty.wait_input_taken()?;
 
     pty.signal("TERM")?;
 
@@ -711,8 +711,12 @@ fn a_half_escape_sequence_does_not_hold_the_end_during_a_leave_either() -> TestR
     let pty = open(&world)?;
     pty.wait_text("held by you")?;
     pty.send(CTRL_Q)?;
+    // The leave is in flight when its thread waits for the lock; only then the half sequence.
+    pty.wait_until("the leave waiting for the lock", SHOW, |_| {
+        pty.thread_waits_on_a_lock("view-action")
+    })?;
     pty.send(b"\x1b[")?;
-    std::thread::sleep(Duration::from_millis(300));
+    pty.wait_input_taken()?;
     assert!(!pty.ended(), "the leave waits for the lock");
 
     pty.signal("TERM")?;

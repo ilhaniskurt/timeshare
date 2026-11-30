@@ -15,6 +15,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,6 +50,19 @@ pub(crate) fn run(deps: Deps, cwd: PathBuf) -> Ended {
     runtime.block_on(event_loop(deps, cwd))
 }
 
+/// Wraps `terminal` so that it is never dropped, and draws the first frame. `Terminal::drop`
+/// shows the cursor and `eprintln!`s a failure, which panics when the terminal is the thing
+/// that went away; `Screen` shows the cursor. So this holds on every way out, also when the
+/// first frame fails.
+fn first_frame<W: io::Write>(
+    terminal: Term<W>,
+    model: &mut Model,
+) -> Result<ManuallyDrop<Term<W>>, String> {
+    let mut terminal = ManuallyDrop::new(terminal);
+    draw(&mut terminal, model)?;
+    Ok(terminal)
+}
+
 /// Draws the model and hands the tab bar of the frame back to it.
 fn draw<W: io::Write>(terminal: &mut Term<W>, model: &mut Model) -> Result<(), String> {
     let mut hits = HitMap::default();
@@ -65,11 +79,11 @@ async fn event_loop(deps: Deps, cwd: PathBuf) -> Ended {
     let screen = Screen::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let (columns, rows) =
         crossterm::terminal::size().map_err(|e| format!("cannot read the size: {e}"))?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
+    let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .map_err(|e| format!("cannot use the terminal: {e}"))?;
     let clock = Arc::clone(&deps.clock);
     let mut model = Model::new((columns, rows), clock.now());
-    draw(&mut terminal, &mut model)?;
+    let mut terminal = first_frame(terminal, &mut model)?;
     crash_for_the_test("1");
 
     let (sender, mut inbox) = tokio::sync::mpsc::unbounded_channel();
@@ -103,9 +117,6 @@ async fn event_loop(deps: Deps, cwd: PathBuf) -> Ended {
     // The terminal first, whatever else is still going. The input thread is not joined: it
     // can be inside crossterm, which reads until it has a whole event.
     reading.store(false, Ordering::SeqCst);
-    // Not dropped: `Terminal::drop` shows the cursor and `eprintln!`s a failure, which
-    // panics when the terminal is the thing that went away. `Screen` shows the cursor.
-    std::mem::forget(terminal);
     drop(screen);
     worker.settle_launches(SETTLE);
     ended
@@ -377,6 +388,64 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A writer that keeps what it is given and, once `broken` is set, cannot flush.
+    #[derive(Clone, Debug, Default)]
+    struct Keeps {
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        broken: Arc<AtomicBool>,
+    }
+
+    impl io::Write for Keeps {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes
+                .lock()
+                .map_err(|e| io::Error::other(e.to_string()))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.broken.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the terminal is gone",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_first_frame_that_fails_leaves_the_terminal_undropped() -> TestResult {
+        let kept = Keeps::default();
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(kept.clone()),
+            ratatui::TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 40, 10)),
+            },
+        )?;
+        // The cursor is hidden while the terminal still works; then it goes away.
+        terminal.hide_cursor()?;
+        kept.broken.store(true, Ordering::SeqCst);
+        let mut model = Model::new((40, 10), Timestamp(0));
+
+        let reason = expect_err(first_frame(terminal, &mut model))?;
+
+        assert!(reason.starts_with("cannot draw the screen"), "{reason}");
+        let written = kept.bytes.lock().map_err(|e| e.to_string())?.clone();
+        let text = String::from_utf8_lossy(&written);
+        assert!(
+            text.contains("\x1b[?25l"),
+            "the cursor was hidden: {text:?}"
+        );
+        // `Terminal::drop` would have shown it again, and panicked on the way.
+        assert!(
+            !text.contains("\x1b[?25h"),
+            "the terminal was dropped: {text:?}"
+        );
+        Ok(())
     }
 
     #[test]

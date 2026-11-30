@@ -21,14 +21,14 @@ mod tests;
 use crate::view::actions::Action;
 use crate::view::log_pane::{PageRequest, PageResult, SearchRequest, SearchResult};
 use crate::view::model::{Effect, Msg, Snapshot};
-use crate::view::screen::take_other_panic;
+use crate::view::screen::{mark_viewer_thread, take_other_panic};
 use pages::Pages;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 use timeshare_app::deps::Deps;
@@ -127,9 +127,7 @@ struct Gate {
 
 impl Gate {
     fn lock(&self) -> MutexGuard<'_, Flight> {
-        self.flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.flight.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Counts `action` as started. False when a leave has closed the gate.
@@ -193,15 +191,16 @@ struct Shared {
     out: Mailbox,
     known: Arc<Mutex<Known>>,
     gate: Arc<Gate>,
+    /// The instances that a leave left and that no answer has named yet: a second pass can
+    /// fail after the first one worked, and a retry still names them.
+    left: Arc<Mutex<Vec<InstanceId>>>,
     /// How long a leave waits for the launches and joins in flight.
     leave_wait: Duration,
 }
 
 impl Shared {
     fn known(&self) -> MutexGuard<'_, Known> {
-        self.known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -226,6 +225,7 @@ impl Worker {
             out,
             known: Arc::new(Mutex::new(Known::default())),
             gate: Arc::new(Gate::default()),
+            left: Arc::new(Mutex::new(Vec::new())),
             leave_wait,
         };
         let (refreshes, refresh_rx) = channel();
@@ -315,14 +315,20 @@ impl Worker {
         let started = thread::Builder::new()
             .name("view-action".into())
             .spawn(move || {
+                mark_viewer_thread();
+                // Dropped last, after the answer was sent, also when `work` panics: a leave
+                // that waited for this action must not answer before it.
+                let _in_flight = InFlight {
+                    gate: Arc::clone(&thread_shared.gate),
+                    action,
+                };
                 let result = guarded(|| work(&thread_shared));
-                thread_shared.gate.exit(action);
                 done(&thread_shared, thread_target, result);
             });
         if let Err(e) = started {
-            shared.gate.exit(action);
             let err = AppError::Internal(format!("cannot start a thread: {e}"));
             done(&shared, target, Err(err));
+            shared.gate.exit(action);
         }
     }
 
@@ -335,6 +341,33 @@ impl Worker {
         spawn(&self.shared.out, "view-renew", move || {
             renew_dropped(renew_if_held(&shared.deps, &project));
         });
+    }
+}
+
+/// An action in flight, counted by the gate until this drops.
+struct InFlight {
+    gate: Arc<Gate>,
+    action: Action,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.gate.exit(self.action);
+    }
+}
+
+/// A leave that has closed the gate: the gate opens again when this drops, unless the leave
+/// worked. A panic in the leave drops it too.
+struct Closed<'a> {
+    gate: &'a Gate,
+    stay_closed: bool,
+}
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        if !self.stay_closed {
+            self.gate.open();
+        }
     }
 }
 
@@ -371,6 +404,7 @@ fn do_action(s: &Shared, effect: Effect) -> Result<String, AppError> {
 pub(crate) fn spawn(out: &Mailbox, name: &str, work: impl FnOnce() + Send + 'static) {
     let (failed, owned) = (out.clone(), name.to_owned());
     let started = thread::Builder::new().name(name.into()).spawn(move || {
+        mark_viewer_thread();
         if let Err(payload) = catch_unwind(AssertUnwindSafe(work)) {
             failed.failed(format!(
                 "the {owned} thread panicked: {}",
@@ -443,35 +477,55 @@ fn leave_and_quit(s: &Shared) -> Result<String, AppError> {
     if !s.gate.close() {
         return Err(AppError::Busy("a leave is already running".into()));
     }
-    let left = leave_waiting(s, &project);
-    if left.is_err() {
-        s.gate.open();
-    }
-    let known = s.known();
-    left.map(|ids| {
-        if ids.is_empty() {
-            return "nothing to leave".to_owned();
-        }
-        let lines: Vec<String> = ids
-            .iter()
-            .map(|id| format!("left {}", known.name_of(id)))
-            .collect();
-        lines.join("\n")
-    })
+    let mut closed = Closed {
+        gate: &s.gate,
+        stay_closed: false,
+    };
+    leave_waiting(s, || cancel_and_leave(s, &project))?;
+    closed.stay_closed = true;
+    Ok(left_lines(s))
 }
 
-fn leave_waiting(s: &Shared, project: &ProjectId) -> Result<Vec<InstanceId>, AppError> {
+/// One line for each instance that the leaves left since the last answer, which it empties.
+fn left_lines(s: &Shared) -> String {
+    let mut ids = std::mem::take(&mut *s.left.lock().unwrap_or_else(PoisonError::into_inner));
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return "nothing to leave".to_owned();
+    }
+    let known = s.known();
+    let lines: Vec<String> = ids
+        .iter()
+        .map(|id| format!("left {}", known.name_of(id)))
+        .collect();
+    lines.join("\n")
+}
+
+/// Runs `pass` (cancel and leave) after the launches and joins in flight, or after
+/// `leave_wait`, and again when the late ones have ended. What a pass left is kept in
+/// `s.left` as soon as it worked, so a failure of the second pass does not lose it. A failed
+/// first pass is no failure when the second one works.
+fn leave_waiting(
+    s: &Shared,
+    pass: impl Fn() -> Result<Vec<InstanceId>, AppError>,
+) -> Result<(), AppError> {
+    let keep = |ids: Vec<InstanceId>| {
+        s.left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(ids);
+    };
     let in_time = s.gate.wait(Some(s.leave_wait), |f| f.claiming > 0);
-    let first = cancel_and_leave(s, project);
+    let first = pass();
     if in_time {
-        return first;
+        return first.map(keep);
+    }
+    if let Ok(ids) = first {
+        keep(ids);
     }
     s.gate.wait(None, |f| f.claiming > 0);
-    let mut left = first.unwrap_or_default();
-    left.extend(cancel_and_leave(s, project)?);
-    left.sort();
-    left.dedup();
-    Ok(left)
+    pass().map(keep)
 }
 
 fn cancel_and_leave(s: &Shared, project: &ProjectId) -> Result<Vec<InstanceId>, AppError> {

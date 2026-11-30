@@ -67,6 +67,7 @@ os.rename(d + "/code.tmp", d + "/code")
 "#;
 
 nix::ioctl_write_ptr_bad!(set_window_size, libc::TIOCSWINSZ, libc::winsize);
+nix::ioctl_read_bad!(bytes_waiting, libc::FIONREAD, libc::c_int);
 
 /// What the binary drew: every byte, and the screen they make.
 struct Term {
@@ -339,6 +340,41 @@ impl Pty {
             return Err(format!("the binary did not end\n{}", self.screen()).into());
         }
         Ok(fs::read_to_string(file)?.trim().parse()?)
+    }
+
+    /// Waits until the binary has read what was sent: no byte is left in the input of the
+    /// terminal.
+    #[track_caller]
+    pub(crate) fn wait_input_taken(&self) -> TestResult {
+        let taken = || {
+            let mut waiting: libc::c_int = 0;
+            // SAFETY: the slave is open and `waiting` is an int, as FIONREAD wants.
+            unsafe {
+                bytes_waiting(
+                    std::os::fd::AsRawFd::as_raw_fd(&self.slave),
+                    &raw mut waiting,
+                )
+            }
+            .is_ok_and(|_| waiting == 0)
+        };
+        if wait_for(SHOW, taken) {
+            return Ok(());
+        }
+        Err("the binary did not read its input".into())
+    }
+
+    /// Some thread of the binary named `name` waits for a file lock.
+    pub(crate) fn thread_waits_on_a_lock(&self, name: &str) -> bool {
+        let Ok(seen) = self.process() else {
+            return false;
+        };
+        let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", seen.pid())) else {
+            return false;
+        };
+        tasks.flatten().any(|task| {
+            let read = |file: &str| fs::read_to_string(task.path().join(file)).unwrap_or_default();
+            read("comm").trim() == name && read("wchan").contains("lock_inode")
+        })
     }
 
     /// The binary has ended.

@@ -826,6 +826,113 @@ fn after_a_failed_leave_new_actions_start_again() -> TestResult {
     Ok(())
 }
 
+/// A dev run store that panics once when the runs are listed (a cancel reads them).
+struct PanicsOnce {
+    inner: Arc<dyn DevRunStore>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl DevRunStore for PanicsOnce {
+    fn put(&self, r: &DevRunRecord) -> Result<(), StoreError> {
+        self.inner.put(r)
+    }
+    fn get(&self, p: &ProjectId, id: &DevRunId) -> Result<Option<DevRunRecord>, StoreError> {
+        self.inner.get(p, id)
+    }
+    fn list(&self, p: &ProjectId) -> Result<Vec<DevRunRecord>, StoreError> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            std::panic::resume_unwind(Box::new("the store blew up"));
+        }
+        self.inner.list(p)
+    }
+    fn list_all(&self) -> Result<Vec<DevRunRecord>, StoreError> {
+        self.inner.list_all()
+    }
+    fn request_cancel(&self, p: &ProjectId, id: &DevRunId) -> Result<(), StoreError> {
+        self.inner.request_cancel(p, id)
+    }
+    fn cancel_requested(&self, p: &ProjectId, id: &DevRunId) -> Result<bool, StoreError> {
+        self.inner.cancel_requested(p, id)
+    }
+    fn delete(&self, p: &ProjectId, id: &DevRunId) -> Result<(), StoreError> {
+        self.inner.delete(p, id)
+    }
+}
+
+#[test]
+fn a_panic_in_a_leave_opens_the_gate_again() -> TestResult {
+    let world = world();
+    held_web(&world)?;
+    let mut deps = world.deps();
+    let store = Arc::new(PanicsOnce {
+        inner: Arc::clone(&deps.dev_runs),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    deps.dev_runs = Arc::<PanicsOnce>::clone(&store);
+    let (worker, mut probe) = start(deps);
+    first_view(&worker, &mut probe)?;
+    store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    worker.run(Effect::LeaveAndQuit);
+    let e = expect_err(leave_done(&mut probe)?)?;
+    assert!(e.to_string().contains("the store blew up"), "{e}");
+    worker.run(Effect::BeginRun("default".into()));
+
+    let Msg::Done {
+        action: Action::BeginRun,
+        result,
+        ..
+    } = probe.next()?
+    else {
+        return Err("no answer of the launch".into());
+    };
+    result?;
+    Ok(())
+}
+
+fn shared_for(world: &World, wait: Duration) -> Shared {
+    Shared {
+        deps: world.deps(),
+        cwd: MAIN.into(),
+        out: Mailbox::new(unbounded_channel().0),
+        known: Arc::default(),
+        gate: Arc::default(),
+        left: Arc::default(),
+        leave_wait: wait,
+    }
+}
+
+#[test]
+fn a_second_pass_that_fails_keeps_what_the_first_one_left_for_the_next_answer() -> TestResult {
+    let world = world();
+    let s = shared_for(&world, Duration::from_millis(20));
+    s.known()
+        .services
+        .insert(InstanceId("demo.web.1.0".into()), "web".into());
+    s.known()
+        .services
+        .insert(InstanceId("demo.api.1.0".into()), "api".into());
+    // A launch is in flight when the leave starts, and ends during the first pass.
+    assert!(s.gate.enter(Action::BeginRun));
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let failing_second = || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            s.gate.exit(Action::BeginRun);
+            Ok(vec![InstanceId("demo.web.1.0".into())])
+        } else {
+            Err(AppError::Busy("the second pass failed".into()))
+        }
+    };
+
+    let e = expect_err(leave_waiting(&s, failing_second))?;
+
+    assert!(e.to_string().contains("the second pass failed"), "{e}");
+    // The retry works; its answer names what the first pass left too.
+    leave_waiting(&s, || Ok(vec![InstanceId("demo.api.1.0".into())]))?;
+    assert_eq!(left_lines(&s), "left api\nleft web");
+    Ok(())
+}
+
 #[test]
 fn a_quit_waits_a_little_for_a_launch_that_was_asked_for() -> TestResult {
     let world = world();
