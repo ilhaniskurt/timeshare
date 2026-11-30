@@ -63,6 +63,14 @@ impl Live<'_> {
         &self.row.instance.key.service
     }
 
+    /// The name in the slot of this checkout: the service, and the ordinal from 1 on.
+    fn here_name(&self) -> String {
+        match self.row.instance.key.ordinal {
+            0 => self.service().0.clone(),
+            n => format!("{}#{n}", self.service().0),
+        }
+    }
+
     fn name(&self) -> String {
         match self.row.instance.key.ordinal {
             0 => format!("{}@{}", self.service().0, self.label),
@@ -332,13 +340,12 @@ impl Tabs {
             gone: tab.gone,
         });
         tab.instance = Some(l.id().clone());
-        tab.name = if here {
-            l.service().0.clone()
-        } else {
-            l.name()
-        };
+        tab.name = if here { l.here_name() } else { l.name() };
         (tab.unread, tab.crash_unseen) =
             carried.map_or((false, false), |c| (c.unread, c.crash_unseen));
+        if index == self.selected {
+            (tab.unread, tab.crash_unseen) = (false, false);
+        }
         if carried.is_some_and(|c| c.selected) {
             self.selected = index;
         }
@@ -500,17 +507,20 @@ fn from_runs<'a, 'v>(
     service: &ServiceName,
     running_only: bool,
 ) -> Option<&'a Live<'v>> {
-    view.runs
+    let newest = view
+        .runs
         .iter()
         .rev()
-        .filter(|r| r.record.checkout == view.here)
-        .filter(|r| !running_only || r.state == RunState::Running)
-        .find_map(|r| match r.record.latest().get(service)? {
-            DevRunStep::Committed { instance, .. } | DevRunStep::Ready { instance, .. } => live
-                .iter()
-                .find(|l| l.id() == instance && l.service() == service),
-            DevRunStep::Planned { .. } => None,
-        })
+        .find(|r| r.record.checkout == view.here && r.record.covers(service))?;
+    if running_only && newest.state != RunState::Running {
+        return None;
+    }
+    match newest.record.latest().get(service)? {
+        DevRunStep::Committed { instance, .. } | DevRunStep::Ready { instance, .. } => live
+            .iter()
+            .find(|l| l.id() == instance && l.service() == service),
+        DevRunStep::Planned { .. } => None,
+    }
 }
 
 /// A dev run of this checkout that is running asks for `service`.

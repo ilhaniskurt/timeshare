@@ -260,6 +260,10 @@ fn rotated(log: &FakeLog, request: &PageRequest, delta: i64) -> TestResult<PageR
         return Err("no page".into());
     };
     read.rotated = true;
+    for line in &mut read.lines {
+        line.pos = LogPos(line.pos.0.saturating_add_signed(delta));
+    }
+    read.log_end = LogPos(read.log_end.0.saturating_add_signed(delta));
     let shift = |p: Option<LogPos>| p.map(|p| LogPos(p.0.saturating_add_signed(delta)));
     read.held = Held {
         top: shift(read.held.top),
@@ -625,5 +629,164 @@ fn selection_needs_a_loaded_line_to_start() -> TestResult {
     let mut pane = LogPane::new(id());
     assert!(!pane.begin_selection());
     let _ = expect_err(pane.copy_text().ok_or("none"))?;
+    Ok(())
+}
+
+#[test]
+fn scrolling_down_from_a_jump_to_the_last_line_resumes_follow() -> TestResult {
+    let log = FakeLog::numbered(50);
+    let mut pane = loaded(&log, 20, 4)?;
+    let first = pane.start_search("line 49", Dir::Forward);
+    pane.apply_found(log.search(&first));
+    let request = want(&mut pane, false)?;
+    pane.apply_page(log.serve(&request));
+    assert!(!pane.follow());
+    pane.scroll(10);
+    assert!(
+        pane.follow(),
+        "the top was already past the last full screen"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pane_that_grew_taller_resumes_follow_when_scrolled_down() -> TestResult {
+    let log = FakeLog::numbered(20);
+    let mut pane = loaded(&log, 20, 3)?;
+    pane.scroll(-1);
+    pane.scroll(1);
+    pane.set_follow(false);
+    pane.set_size(20, 8);
+    pane.scroll(1);
+    assert!(pane.follow());
+    assert_eq!(
+        screen(&pane, 20, 8).last().map(String::as_str),
+        Some("line 19")
+    );
+    Ok(())
+}
+
+/// Answers every request the pane makes, and counts them. A pane that is quiet makes none.
+fn answer_all(pane: &mut LogPane, log: &FakeLog, first: Option<PageRequest>) -> usize {
+    let mut next = first;
+    let mut count = 0;
+    while let Some(request) = next.take() {
+        count += 1;
+        if count > 20 {
+            break;
+        }
+        next = pane.apply_page(log.serve(&request)).next;
+    }
+    count
+}
+
+#[test]
+fn a_jump_in_an_empty_log_with_a_scroll_asks_once() -> TestResult {
+    let log = FakeLog::numbered(0);
+    let mut pane = loaded(&log, 20, 4)?;
+    pane.to_start();
+    pane.scroll(-1);
+    let first = want(&mut pane, false)?;
+    assert_eq!(answer_all(&mut pane, &log, Some(first)), 1);
+    assert!(pane.follow(), "nothing to anchor to: follow the end");
+    assert!(pane.want_page(false).is_some(), "a later need is served");
+    Ok(())
+}
+
+#[test]
+fn a_jump_to_a_line_the_log_no_longer_has_clamps_the_top_and_asks_once() -> TestResult {
+    let log = FakeLog::numbered(10);
+    let mut pane = loaded(&log, 20, 4)?;
+    let found = pane.start_search("line 7", Dir::Forward);
+    pane.apply_found(log.search(&found));
+    pane.scroll(-1);
+    let first = want(&mut pane, false)?;
+    let mut shrunk = FakeLog::numbered(10);
+    shrunk.lines.truncate(2);
+    assert_eq!(answer_all(&mut pane, &shrunk, Some(first)), 1);
+    assert!(
+        pane.top_pos()
+            .is_some_and(|t| pane.lines().iter().any(|l| l.line.pos == t))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_top_clamped_to_the_end_by_a_rotation_asks_once() -> TestResult {
+    let log = FakeLog::numbered(50);
+    let mut pane = loaded(&log, 20, 4)?;
+    pane.scroll(-2);
+    pane.scroll(-1);
+    let request = want(&mut pane, true)?;
+    let mut clamped = rotated(&log, &request, -100)?;
+    let Ok(read) = &mut clamped.page else {
+        return Err("no page".into());
+    };
+    read.held.top = Some(read.log_end);
+    let mut next = pane.apply_page(clamped).next;
+    let mut count = 0;
+    while let Some(request) = next.take() {
+        count += 1;
+        assert!(count < 5, "endless requests");
+        next = pane.apply_page(log.serve(&request)).next;
+    }
+    assert!(
+        pane.top_pos()
+            .is_none_or(|t| pane.lines().iter().any(|l| l.line.pos == t))
+    );
+    Ok(())
+}
+
+#[test]
+fn rows_that_wait_for_a_jump_are_dropped_by_follow_home_and_a_new_jump() -> TestResult {
+    let log = FakeLog::numbered(100);
+    let mut pane = loaded(&log, 20, 3)?;
+    pane.to_start();
+    pane.scroll(-1);
+    pane.set_follow(true);
+    let request = want(&mut pane, false)?;
+    pane.apply_page(log.serve(&request));
+    assert!(pane.follow(), "End after Home and Up leaves follow on");
+
+    pane.to_start();
+    pane.scroll(5);
+    pane.to_start();
+    let request = want(&mut pane, false)?;
+    pane.apply_page(log.serve(&request));
+    assert_eq!(screen(&pane, 20, 3), ["line 0", "line 1", "line 2"]);
+
+    let mut pane = loaded(&log, 20, 3)?;
+    pane.to_start();
+    let first = pane.start_search("line 60", Dir::Forward);
+    pane.scroll(7);
+    pane.apply_found(log.search(&first));
+    let request = want(&mut pane, false)?;
+    pane.apply_page(log.serve(&request));
+    assert_eq!(pane.top_pos(), Some(log.pos(60)));
+    Ok(())
+}
+
+#[test]
+fn the_answer_for_an_older_top_does_not_take_the_jump_or_the_rows() -> TestResult {
+    let log = FakeLog::numbered(100);
+    let mut pane = loaded(&log, 20, 3)?;
+    pane.to_start();
+    let old = want(&mut pane, false)?;
+    let found = pane.start_search("line 60", Dir::Forward);
+    pane.apply_found(log.search(&found));
+    assert!(
+        pane.want_page(false).is_none(),
+        "the request for the old top is in flight"
+    );
+    pane.scroll(2);
+    let outcome = pane.apply_page(log.serve(&old));
+    assert_eq!(pane.top_pos(), Some(log.pos(60)), "the jump is kept");
+    let next = outcome.next.ok_or("the new top needs its page")?;
+    pane.apply_page(log.serve(&next));
+    assert_eq!(
+        pane.top_pos(),
+        Some(log.pos(62)),
+        "the rows apply to the page of their top"
+    );
     Ok(())
 }

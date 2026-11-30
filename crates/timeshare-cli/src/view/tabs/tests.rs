@@ -652,6 +652,110 @@ fn output_seen_on_the_selected_tab_does_not_mark_it_unread_after_switching_away(
     Ok(())
 }
 
+fn polled(tabs: &mut Tabs, rows: &[InstanceRow], runs: &[RunRow]) {
+    tabs.sync(&view(WT, &["web"], rows.to_vec(), runs.to_vec()));
+}
+
+#[test]
+fn a_newer_planned_run_does_not_fall_through_to_an_older_ended_one() -> TestResult {
+    let main = main_web(Relation::ViewOnly);
+    let old = run_with(RunState::Ended, &main);
+    let new = run(WT, &["web"], RunState::Running, vec![plan("web")]);
+    let mut tabs = Tabs::new();
+    for _ in 0..3 {
+        polled(
+            &mut tabs,
+            std::slice::from_ref(&main),
+            &[old.clone(), new.clone()],
+        );
+        assert_eq!(
+            tab(&tabs, "web")?.instance,
+            None,
+            "the slot waits for its own run"
+        );
+        assert!(is_slot(&tabs.tabs()[1], "web"));
+    }
+    Ok(())
+}
+
+#[test]
+fn of_two_running_runs_only_the_newest_counts() -> TestResult {
+    let main = main_web(Relation::ViewOnly);
+    let old = run_with(RunState::Running, &main);
+    let new = run(WT, &["web"], RunState::Running, vec![plan("web")]);
+    let mut tabs = Tabs::new();
+    for _ in 0..3 {
+        polled(
+            &mut tabs,
+            std::slice::from_ref(&main),
+            &[old.clone(), new.clone()],
+        );
+        assert_eq!(tab(&tabs, "web")?.instance, None);
+    }
+    let committed_now = run_with(RunState::Running, &main);
+    polled(
+        &mut tabs,
+        std::slice::from_ref(&main),
+        &[old, committed_now],
+    );
+    assert_eq!(tab(&tabs, "web@main")?.instance, Some(id_of(&main)));
+    Ok(())
+}
+
+#[test]
+fn a_run_with_no_step_yet_is_the_newest_run_too() -> TestResult {
+    let main = main_web(Relation::ViewOnly);
+    let old = run_with(RunState::Ended, &main);
+    let fresh = run(WT, &["web"], RunState::Running, vec![]);
+    let mut tabs = Tabs::new();
+    for _ in 0..2 {
+        polled(
+            &mut tabs,
+            std::slice::from_ref(&main),
+            &[old.clone(), fresh.clone()],
+        );
+        assert_eq!(tab(&tabs, "web")?.instance, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_slot_filled_with_a_second_instance_of_this_checkout_has_its_own_name() {
+    let second = row_at("web", WT, 1, Relation::Started, InstanceState::Ready);
+    let run = run_with(RunState::Running, &second);
+    let mut tabs = Tabs::new();
+    tabs.sync(&view(WT, &["web"], vec![second.clone()], vec![run]));
+    assert_eq!(names(&tabs), ["Home", "web#1"]);
+    assert!(is_slot(&tabs.tabs()[1], "web"));
+    let zero = ready("web", WT, Relation::Started);
+    tabs.sync(&view(WT, &["web"], vec![second, zero], vec![]));
+    assert_eq!(names(&tabs), ["Home", "web", "web#1"]);
+}
+
+#[test]
+fn a_merge_into_the_selected_slot_carries_no_marks() -> TestResult {
+    let main = main_web(Relation::Joined);
+    let ends = |n: u64| [(id_of(&main), n)].into_iter().collect();
+    let planned = run(WT, &["web"], RunState::Running, vec![plan("web")]);
+    let mut tabs = Tabs::new();
+    tabs.sync(&view(WT, &["web"], vec![], vec![planned.clone()]));
+    tabs.sync(&view(WT, &["web"], vec![main.clone()], vec![planned]));
+    assert_eq!(names(&tabs), ["Home", "web", "web@main"]);
+    tabs.note_log_ends(&ends(1));
+    tabs.note_log_ends(&ends(2));
+    assert!(tab(&tabs, "web@main")?.unread);
+    assert!(tabs.select(1));
+    let run = run_with(RunState::Running, &main);
+    tabs.sync(&view(WT, &["web"], vec![main], vec![run]));
+    assert_eq!(names(&tabs), ["Home", "web@main"]);
+    let slot = tab(&tabs, "web@main")?;
+    assert!(
+        !slot.unread && !slot.crash_unseen,
+        "the slot is selected: {slot:?}"
+    );
+    Ok(())
+}
+
 mod random_views {
     use super::*;
     use proptest::prelude::*;
@@ -756,8 +860,15 @@ mod random_views {
                 prop_assert!(i >= 1 && i < split, "slot after the split: {list:?}");
             }
         }
-        let names: BTreeSet<&TabId> = list.iter().map(|t| &t.id).collect();
-        prop_assert_eq!(names.len(), list.len(), "two tabs with one id");
+        let ids_set: BTreeSet<&TabId> = list.iter().map(|t| &t.id).collect();
+        prop_assert_eq!(ids_set.len(), list.len(), "two tabs with one id");
+        let name_set: BTreeSet<&str> = list.iter().map(|t| t.name.as_str()).collect();
+        prop_assert_eq!(
+            name_set.len(),
+            list.len(),
+            "two tabs with one name: {:?}",
+            list
+        );
         for (n, cell) in step.cells.iter().enumerate() {
             if cell.is_none() {
                 continue;

@@ -373,6 +373,33 @@ fn found_of(id: u64, kind: u8) -> Msg {
     })
 }
 
+/// The id of the page request and of the search that wait for an answer, as the effects
+/// say.
+#[derive(Default)]
+struct Waiting {
+    page: Option<u64>,
+    search: Option<u64>,
+}
+
+impl Waiting {
+    fn note(&mut self, effects: &[Effect]) {
+        for effect in effects {
+            match effect {
+                Effect::Page(r) => self.page = Some(r.id),
+                Effect::Search(r) => self.search = Some(r.id),
+                Effect::Refresh
+                | Effect::BeginRun(_)
+                | Effect::Restart(_)
+                | Effect::Join(_)
+                | Effect::Renew
+                | Effect::LeaveAndQuit
+                | Effect::Copy(_)
+                | Effect::Quit => {}
+            }
+        }
+    }
+}
+
 fn action_of(n: u8) -> Action {
     [
         Action::BeginRun,
@@ -389,6 +416,10 @@ proptest! {
     fn nothing_is_claimed_without_a_key(ops in prop::collection::vec(op(), 1000)) {
         let mut h = H::opened();
         let mut ms = 0;
+        let mut waiting = Waiting::default();
+        h.press(KeyCode::Char('/'));
+        h.text("line");
+        waiting.note(&h.press(KeyCode::Enter));
         for op in ops {
             let effects = match op {
                 Op::Tick(step) => {
@@ -406,9 +437,16 @@ proptest! {
                     let result = if ok && a != 3 { Ok("done".into()) } else { Err(AppError::Internal("no".into())) };
                     h.model.update(Msg::Done(action_of(a), result))
                 }
-                Op::Page(id, kind) => h.model.update(page_of(id, kind)),
-                Op::Found(id, kind) => h.model.update(found_of(id, kind)),
+                Op::Page(id, kind) => {
+                    let id = waiting.page.take().unwrap_or(id);
+                    h.model.update(page_of(id, kind))
+                }
+                Op::Found(id, kind) => {
+                    let id = waiting.search.take().unwrap_or(id);
+                    h.model.update(found_of(id, kind))
+                }
             };
+            waiting.note(&effects);
             for effect in &effects {
                 prop_assert!(
                     matches!(
@@ -1234,4 +1272,79 @@ fn a_profile_that_went_away_while_the_list_was_open_launches_nothing() {
     h.show(v);
     assert_eq!(h.press(KeyCode::Enter), []);
     assert_eq!(h.model.overlay(), &Overlay::None);
+}
+
+/// Answers the page and search requests in `effects` and those that the answers cause, and
+/// counts the answers. It stops at `limit`.
+fn quiesce(h: &mut H, effects: Vec<Effect>, limit: usize) -> usize {
+    let mut todo = effects;
+    let mut answers = 0;
+    while !todo.is_empty() && answers < limit {
+        let mut more = Vec::new();
+        for effect in todo {
+            match effect {
+                Effect::Page(request) => {
+                    answers += 1;
+                    let result = h.log.serve(&request);
+                    more.extend(h.model.update(Msg::Page(request.instance, result)));
+                }
+                Effect::Search(request) => {
+                    answers += 1;
+                    more.extend(h.answer(&request));
+                }
+                Effect::Refresh
+                | Effect::BeginRun(_)
+                | Effect::Restart(_)
+                | Effect::Join(_)
+                | Effect::Renew
+                | Effect::LeaveAndQuit
+                | Effect::Copy(_)
+                | Effect::Quit => {}
+            }
+        }
+        todo = more;
+    }
+    answers
+}
+
+fn key_code() -> impl Strategy<Value = (KeyCode, KeyModifiers)> {
+    let plain = |c: char| (KeyCode::Char(c), KeyModifiers::NONE);
+    prop_oneof![
+        Just((KeyCode::Up, KeyModifiers::NONE)),
+        Just((KeyCode::Down, KeyModifiers::NONE)),
+        Just((KeyCode::PageUp, KeyModifiers::NONE)),
+        Just((KeyCode::PageDown, KeyModifiers::NONE)),
+        Just((KeyCode::Home, KeyModifiers::NONE)),
+        Just((KeyCode::End, KeyModifiers::NONE)),
+        Just((KeyCode::Enter, KeyModifiers::NONE)),
+        Just((KeyCode::Esc, KeyModifiers::NONE)),
+        Just((KeyCode::Backspace, KeyModifiers::NONE)),
+        Just((KeyCode::Left, KeyModifiers::NONE)),
+        Just((KeyCode::Right, KeyModifiers::NONE)),
+        Just((KeyCode::Char('N'), KeyModifiers::SHIFT)),
+        prop::sample::select(vec![
+            'f', '/', 'n', 'v', 'y', '1', '2', '0', 'l', 'i', '4', '9'
+        ])
+        .prop_map(plain),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn keys_followed_only_by_answers_reach_quiescence(
+        keys in prop::collection::vec(key_code(), 1..40),
+        size in prop::sample::select(vec![0usize, 1, 7, 60]),
+    ) {
+        let mut h = H::new();
+        h.log = FakeLog::numbered(size);
+        h.show(two());
+        let mut pending = Vec::new();
+        for (code, modifiers) in keys {
+            pending.extend(h.send(KeyEvent::new(code, modifiers)));
+        }
+        let answers = quiesce(&mut h, pending, 200);
+        prop_assert!(answers < 200, "endless requests: {answers} answers");
+    }
 }

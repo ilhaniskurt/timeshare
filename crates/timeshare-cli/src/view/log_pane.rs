@@ -286,6 +286,7 @@ impl LogPane {
         if on {
             self.follow = true;
             self.top = None;
+            self.pending_rows = 0;
         } else if self.follow {
             let (index, row) = self.follow_top(self.rows_high());
             if let Some(line) = self.lines.get(index) {
@@ -301,6 +302,7 @@ impl LogPane {
     /// Goes to the start of the log; the lines come with the next page.
     pub fn to_start(&mut self) {
         self.follow = false;
+        self.pending_rows = 0;
         self.top = Some(Top {
             pos: LogPos(0),
             row: 0,
@@ -338,7 +340,7 @@ impl LogPane {
             let Some(next) = moved else { break };
             cell = next;
         }
-        if rows > 0 && !self.selecting() && limit == Some(cell) {
+        if rows > 0 && !self.selecting() && limit.is_some_and(|m| cell >= m) {
             self.set_follow(true);
             return;
         }
@@ -407,6 +409,7 @@ impl LogPane {
         let Some(flight) = self.in_flight.take_if(|f| f.id == result.id) else {
             return outcome;
         };
+        let for_this_top = flight.sent.top.is_some() && flight.sent.top == self.top_pos();
         match result.page {
             Err(e) => outcome.status = Some(format!("could not read the log: {e}")),
             Ok(page) => {
@@ -422,10 +425,8 @@ impl LogPane {
                 self.more_before = page.more_before;
                 self.more_after = page.more_after;
                 self.log_end = page.log_end;
-                let waiting = std::mem::take(&mut self.pending_rows);
-                if waiting != 0 {
-                    self.scroll(waiting);
-                    self.queued.get_or_insert(false);
+                if for_this_top {
+                    self.settle_jump();
                 }
             }
         }
@@ -434,6 +435,33 @@ impl LogPane {
             .take()
             .map(|refresh| self.build_request(refresh));
         outcome
+    }
+
+    /// The page that answers a request for the current top has come. The rows that waited
+    /// for it apply when it has the top line. When it has not (the log is empty, shorter, or
+    /// the top is past its end after a rotation) the top moves into the page and the rows
+    /// are dropped, so that no further request is needed.
+    fn settle_jump(&mut self) {
+        let waiting = std::mem::take(&mut self.pending_rows);
+        let Some(top) = self.top.filter(|_| !self.follow) else {
+            return;
+        };
+        if self.top_loaded() {
+            if waiting != 0 {
+                self.scroll(waiting);
+                self.queued.get_or_insert(false);
+            }
+        } else if self.lines.is_empty() {
+            self.follow = true;
+            self.top = None;
+        } else {
+            let at = self.lines.partition_point(|l| l.line.pos < top.pos);
+            let line = &self.lines[at.min(self.lines.len() - 1)];
+            self.top = Some(Top {
+                pos: line.line.pos,
+                row: 0,
+            });
+        }
     }
 
     /// The log rotated. The positions that the request carried come back moved. A top that
@@ -526,6 +554,7 @@ impl LogPane {
             Ok(Some(pos)) => {
                 self.search.found = Some(pos);
                 self.follow = false;
+                self.pending_rows = 0;
                 self.top = Some(Top { pos, row: 0 });
                 outcome.jumped = true;
                 outcome.status = pending.wrapped.then(|| "search wrapped".to_owned());
