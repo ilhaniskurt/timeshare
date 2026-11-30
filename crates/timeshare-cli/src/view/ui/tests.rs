@@ -269,6 +269,37 @@ fn the_hit_map_is_the_tab_bar_and_a_click_selects() -> TestResult {
     Ok(())
 }
 
+/// The rows of the log that were drawn, and the rows that the model counts for them.
+fn drawn_log_rows(model: &Model, shot: &Shot, w: u16, h: u16) -> (usize, usize) {
+    let Some(pane) = model.pane() else {
+        return (0, 0);
+    };
+    let index = model.selected();
+    let body = areas((w, h)).body;
+    let has = model.tabs().row(index).is_some();
+    let log = process::areas(body, h, has, model.failure_of(index)).log;
+    // A cluster of two cells has no room in one column: the row is counted and not drawn.
+    if log.width < 2 || log.height == 0 {
+        return (0, 0);
+    }
+    let visible = pane.visible(log.height);
+    let counted: usize = visible.lines.iter().map(|l| l.rows).sum::<usize>()
+        - visible
+            .skip
+            .min(visible.lines.first().map_or(0, |l| l.rows));
+    let counted = counted.min(usize::from(log.height));
+    let drawn = (log.top()..log.bottom())
+        .filter(|y| {
+            (log.left()..log.right()).any(|x| {
+                shot.buffer
+                    .cell((x, *y))
+                    .is_some_and(|c| !c.symbol().trim().is_empty())
+            })
+        })
+        .count();
+    (drawn, counted)
+}
+
 fn every_screen(w: u16, h: u16, overlay: usize, tab: usize) -> TestResult {
     let mut view = hostile_view(false);
     view.profiles = vec![ProfileView {
@@ -292,6 +323,24 @@ fn every_screen(w: u16, h: u16, overlay: usize, tab: usize) -> TestResult {
     for _ in 0..tab {
         let effects = press(&mut model, KeyCode::Right);
         serve(&mut model, &log, effects);
+    }
+    if tab > 0 {
+        // A real search: the marks must not change the rows that the model counted.
+        press(&mut model, KeyCode::Char('/'));
+        press(&mut model, KeyCode::Char('a'));
+        let effects = press(&mut model, KeyCode::Enter);
+        for effect in effects {
+            if let crate::view::model::Effect::Search(request) = effect {
+                let found = model.update(Msg::Found(log.search(&request)));
+                serve(&mut model, &log, found);
+            }
+        }
+        let shot = render(&model, w, h)?;
+        let drawn = drawn_log_rows(&model, &shot, w, h);
+        assert_eq!(
+            drawn.0, drawn.1,
+            "rows drawn against rows counted at {w}x{h}"
+        );
     }
     let keys: &[KeyCode] = match overlay % 5 {
         0 => &[],

@@ -112,11 +112,11 @@ fn split_panel(body: Rect, screen_height: u16, has_instance: bool) -> (Panel, Re
 /// the `try:` lines (the hints are listed once) and, when the log shows below, without the
 /// log tail.
 fn detail_lines(failure: &DevRunFailure, with_log: bool) -> Vec<String> {
+    // The text starts with `timeshare: ` and the message, which can have several lines.
+    let head = format!("timeshare: {}", failure.message);
+    let body = failure.text.strip_prefix(&head).unwrap_or(&failure.text);
     let mut out = Vec::new();
-    for (n, line) in failure.text.lines().enumerate() {
-        if n == 0 && line.starts_with("timeshare: ") {
-            continue;
-        }
+    for line in body.lines() {
         if line.starts_with("  try: ") {
             continue;
         }
@@ -131,7 +131,8 @@ fn detail_lines(failure: &DevRunFailure, with_log: bool) -> Vec<String> {
 }
 
 /// The text of a failed dev run: the message, the detail, and the hint commands once. At
-/// most `cap` rows: the message and the hints are kept, and the detail is cut with `…`.
+/// most `cap` rows. When something is left out, the block ends with `…`: the message and the
+/// hints are kept as far as the rows go, and the detail gives way first.
 pub fn failure_lines(
     failure: &DevRunFailure,
     limit: u16,
@@ -152,21 +153,35 @@ pub fn failure_lines(
     if message.len() + detail.len() + hints.len() <= cap {
         return [message, detail, hints].concat();
     }
-    let keep_message = message.len().min(cap);
-    let keep_hints = hints.len().min(cap - keep_message);
-    let keep_detail = (cap - keep_message - keep_hints).min(detail.len());
+    // One row for the sign, when there are two; else the last row ends with it.
+    let own_row = cap >= 2;
+    let budget = if own_row { cap - 1 } else { cap };
+    let keep_message = message.len().min(budget);
+    let keep_hints = hints.len().min(budget - keep_message);
+    let keep_detail = (budget - keep_message - keep_hints).min(detail.len());
     let mut out: Vec<Line<'static>> = message.into_iter().take(keep_message).collect();
-    let cut = keep_detail < detail.len();
-    out.extend(
-        detail
-            .into_iter()
-            .take(keep_detail.saturating_sub(usize::from(cut))),
-    );
-    if cut && keep_detail > 0 {
-        out.push(line_of(vec![piece("…", dim())]));
-    }
+    out.extend(detail.into_iter().take(keep_detail));
     out.extend(hints.into_iter().take(keep_hints));
+    if own_row {
+        out.push(line_of(vec![piece("…", dim())]));
+    } else if let Some(last) = out.pop() {
+        out.push(ellipsis_end(last, limit));
+    }
     out
+}
+
+/// `line` with `…` at its end, inside `limit` columns.
+fn ellipsis_end(line: Line<'static>, limit: u16) -> Line<'static> {
+    let mut pieces: Vec<Piece> = line
+        .spans
+        .into_iter()
+        .map(|s| Piece {
+            text: s.content.into_owned(),
+            style: s.style,
+        })
+        .collect();
+    pieces.push(plain("…"));
+    clip(pieces, limit)
 }
 
 /// The tab at `body`: the screen is `screen_height` rows high.
@@ -458,7 +473,7 @@ fn pack(fields: Vec<Field>, total: u16) -> Vec<Vec<Vec<Piece>>> {
     let mut pending: Option<Vec<Piece>> = None;
     for (label, value) in fields {
         let c = cell(label, &value);
-        let fits = cells(&c) <= half;
+        let fits = cells(&c) < half;
         match (pending.take(), fits) {
             (Some(left), true) => rows.push(vec![left, c]),
             (Some(left), false) => {

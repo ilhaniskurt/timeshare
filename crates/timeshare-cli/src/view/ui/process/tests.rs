@@ -1,14 +1,16 @@
 use super::super::support::*;
+use super::failure_lines;
 use crate::view::fixtures::*;
 use crate::view::model::{Effect, Model, Msg};
 use crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier};
+use timeshare_app::error::AppError;
 use timeshare_app::testing::TestResult;
 use timeshare_app::usecases::project_view::{
     InstanceRow, ProjectView, Relation, RunState, TimeLeft,
 };
 use timeshare_domain::capability::Grant;
-use timeshare_domain::dev_run::{DevRunLine, DevRunStep};
+use timeshare_domain::dev_run::{DevRunEnd, DevRunFailure, DevRunLine, DevRunStep};
 use timeshare_domain::ids::CapabilityName;
 use timeshare_domain::instance::InstanceState;
 use timeshare_domain::session::{HolderKind, Liveness};
@@ -526,7 +528,7 @@ fn a_failure_with_no_instance_gets_the_whole_area() -> TestResult {
 }
 
 /// A model where tab 1 is planned by a running run, which then ends with `end`.
-fn planned_then_failed(end: timeshare_domain::dev_run::DevRunEnd, size: (u16, u16)) -> Model {
+fn planned_then_failed(end: DevRunEnd, size: (u16, u16)) -> Model {
     let running = view(
         HERE,
         &["web"],
@@ -902,5 +904,174 @@ fn the_full_bottom_panel_leaves_half_of_a_small_body_to_the_log() -> TestResult 
         .filter(|r| r.starts_with("line "))
         .count();
     assert_eq!(log_rows, 4, "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn a_run_that_ended_ok_shows_no_failure_on_the_tab() -> TestResult {
+    let mut v = failed_view();
+    v.runs[0].record.end = Some((at(1), DevRunEnd::Succeeded));
+    let model = opened(v, (124, 32), &FakeLog::numbered(100));
+    let shot = render(&model, 124, 32)?;
+    assert!(
+        !shot.has("running instances differ") && !shot.has("timeshare up web"),
+        "{}",
+        shot.text()
+    );
+    assert_eq!(
+        model.pane_size(),
+        super::super::pane_size((124, 32), true, None)
+    );
+    Ok(())
+}
+
+fn failure_of_end(end: DevRunEnd) -> TestResult<DevRunFailure> {
+    match end {
+        DevRunEnd::Failed(f) => Ok(f),
+        DevRunEnd::Succeeded | DevRunEnd::Cancelled => Err("not a failure".into()),
+    }
+}
+
+fn row_texts(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+#[test]
+fn a_multi_line_message_is_shown_once_and_without_the_command_prefix() -> TestResult {
+    let end = failed_end(&AppError::Usage("one\ntwo".into()));
+    let mut v = failed_view();
+    v.runs[0].record.end = Some((at(1), end));
+    let model = opened(v, (124, 32), &FakeLog::numbered(100));
+    let shot = render(&model, 124, 32)?;
+    assert_eq!(shot.count("one two"), 1, "{}", shot.text());
+    assert_eq!(shot.count("two"), 1, "{}", shot.text());
+    assert!(!shot.has("timeshare: "), "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn a_cut_failure_block_always_ends_with_an_ellipsis() -> TestResult {
+    let failure = failure_of_end(unresolved_end("web", 6))?;
+    let whole = failure_lines(&failure, 80, 100, true);
+    let total = whole.len();
+    assert!(
+        !row_texts(&whole).last().is_some_and(|l| l.ends_with('…')),
+        "nothing is cut"
+    );
+    for cap in 1..total {
+        let lines = failure_lines(&failure, 80, cap, true);
+        let texts = row_texts(&lines);
+        assert!(lines.len() <= cap, "cap {cap}: {texts:?}");
+        assert!(
+            texts.last().is_some_and(|l| l.ends_with('…')),
+            "cap {cap}: {texts:?}"
+        );
+    }
+    // The message needs more rows than there are.
+    let long = failure_of_end(failed_end(&AppError::Usage("word ".repeat(60))))?;
+    for cap in 1..4 {
+        let texts = row_texts(&failure_lines(&long, 40, cap, true));
+        assert!(
+            texts.last().is_some_and(|l| l.ends_with('…')),
+            "cap {cap}: {texts:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_message_and_the_hints_stay_when_the_block_is_cut() -> TestResult {
+    let failure = failure_of_end(unresolved_end("web", 6))?;
+    let texts = row_texts(&failure_lines(&failure, 80, 5, true));
+    assert!(
+        texts[0].starts_with("running instances differ"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|l| l.contains("--shared")), "{texts:?}");
+    assert!(texts.iter().any(|l| l.contains("--here")), "{texts:?}");
+    assert_eq!(
+        texts.last().map(String::as_str),
+        Some("…"),
+        "the sign has its own row: {texts:?}"
+    );
+    assert!(
+        texts.contains(&"  timeshare up web --here".to_owned()),
+        "{texts:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_left_cell_never_touches_the_right_label() -> TestResult {
+    // 54 columns: half is 27, and `you  ◆ you started it` is 27 cells wide.
+    let model = opened(spec_view(), (54, 24), &FakeLog::numbered(100));
+    let shot = render(&model, 54, 24)?;
+    assert!(shot.has("you started it"), "{}", shot.text());
+    assert!(!shot.text().contains("itbranch"), "{}", shot.text());
+    Ok(())
+}
+
+fn rendered_log_rows(model: &Model, shot: &Shot, w: u16, h: u16) -> usize {
+    let screen = super::super::areas((w, h));
+    let index = model.selected();
+    let log = super::areas(
+        screen.body,
+        h,
+        model.tabs().row(index).is_some(),
+        model.failure_of(index),
+    )
+    .log;
+    (log.top()..log.bottom())
+        .filter(|y| {
+            (log.left()..log.right()).any(|x| {
+                shot.buffer
+                    .cell((x, *y))
+                    .is_some_and(|c| c.symbol().trim() != "")
+            })
+        })
+        .count()
+}
+
+#[test]
+fn a_search_inside_a_cluster_draws_the_rows_the_model_counted() -> TestResult {
+    let cases: [(String, &str); 5] = [
+        ("⚠\u{fe0f}".repeat(20), "⚠"),
+        ("1\u{fe0f}\u{20e3}".repeat(20), "1"),
+        ("👩\u{200d}💻".repeat(20), "👩"),
+        (
+            format!("{}x{}", "👩\u{200d}💻".repeat(29), "👩\u{200d}💻"),
+            "👩",
+        ),
+        (format!("{}x{}", "⚠\u{fe0f}".repeat(30), "⚠\u{fe0f}"), "⚠"),
+    ];
+    for (text, needle) in &cases {
+        let log = lines(&[text]);
+        let mut model = opened(spec_view(), (31, 24), &log);
+        let before = render(&model, 31, 24)?;
+        let expected = rendered_log_rows(&model, &before, 31, 24);
+        press(&mut model, KeyCode::Char('/'));
+        for c in needle.chars() {
+            press(&mut model, KeyCode::Char(c));
+        }
+        let effects = press(&mut model, KeyCode::Enter);
+        answer(&mut model, &log, effects);
+        let shot = render(&model, 31, 24)?;
+        assert_eq!(
+            rendered_log_rows(&model, &shot, 31, 24),
+            expected,
+            "{needle} in {text}\n{}",
+            shot.text()
+        );
+        press(&mut model, KeyCode::Char('v'));
+        let shot = render(&model, 31, 24)?;
+        assert_eq!(
+            rendered_log_rows(&model, &shot, 31, 24),
+            expected,
+            "selected: {needle} in {text}"
+        );
+    }
     Ok(())
 }
