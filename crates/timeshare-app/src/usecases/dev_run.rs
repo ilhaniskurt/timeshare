@@ -199,7 +199,9 @@ fn starter_is_proven_gone(deps: &Deps, run: &DevRunRecord) -> bool {
 
 /// Whether, and how, the starter of the unfinished `run` is gone for a follower. `spawned`
 /// is the identity from the spawn: it stands in until the record has its own. The 10 s
-/// grace for a missing identity counts here, not for a cancel or a delete.
+/// grace for a missing identity counts here, not for a cancel or a delete, and only when
+/// the probe cannot prove the starter alive: a live starter may wait longer than that for
+/// the project lock.
 fn death_of(
     deps: &Deps,
     run: &DevRunRecord,
@@ -210,14 +212,12 @@ fn death_of(
         return None;
     }
     let known = run.starter.as_ref().unwrap_or(spawned);
-    let gone = matches!(
-        deps.identity.probe(known),
-        ProbeResult::Gone | ProbeResult::Different
-    );
-    if gone {
-        Some(Death::Gone)
-    } else {
-        (run.starter.is_none() && run.is_dead(None, now)).then_some(Death::NotStarted)
+    match deps.identity.probe(known) {
+        ProbeResult::Gone | ProbeResult::Different => Some(Death::Gone),
+        ProbeResult::Same => None,
+        ProbeResult::Unreadable => {
+            (run.starter.is_none() && run.is_dead(None, now)).then_some(Death::NotStarted)
+        }
     }
 }
 
@@ -352,7 +352,9 @@ const fn step_word(step: &DevRunStep) -> &'static str {
 ///
 /// The record is read every 100 ms. A step that arrives together with the end is reported
 /// before the end is. A run whose starter died, or that has no record any more, is an
-/// `Internal` error; the message of a dead starter names the last service and step.
+/// `Internal` error; the message of a dead starter names the last service and step. A
+/// starter that is proven alive is followed without a bound, and one that cannot be probed
+/// and has written no identity within 10 s is an error too.
 pub fn follow_dev_run(
     deps: &Deps,
     run: &DevRun,

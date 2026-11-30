@@ -1317,9 +1317,11 @@ fn cancel_reaches_a_dependency_that_is_not_planned_yet() -> TestResult {
 }
 
 #[test]
-fn a_live_starter_that_never_writes_ends_the_follow_after_the_grace() -> TestResult {
+fn a_starter_that_cannot_be_probed_and_never_writes_ends_the_follow_after_the_grace() -> TestResult
+{
     let world = human_world(&[svc("web")]);
     let run = begin(&world, None)?;
+    world.processes().set_unreadable(1000);
     let begun = world.deps().clock.now();
 
     let err = expect_err(follow_dev_run(&world.deps(), &run, &mut |_| {}))?;
@@ -1331,6 +1333,33 @@ fn a_live_starter_that_never_writes_ends_the_follow_after_the_grace() -> TestRes
     assert!(message.contains("has not started within 10 s"), "{message}");
     assert!(!message.contains("died"), "{message}");
     assert!(world.deps().clock.now().since(begun) >= Duration::from_secs(10));
+    Ok(())
+}
+
+#[test]
+fn a_starter_that_is_alive_is_followed_past_the_grace_while_it_waits_for_the_lock() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    let begun = world.deps().clock.now();
+    let (deps, for_follower) = (world.deps(), run.clone());
+    let follower = std::thread::spawn(move || follow_dev_run(&deps, &for_follower, &mut |_| {}));
+    // The starter is alive and has written nothing for more than the grace.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while world.deps().clock.now().since(begun) < Duration::from_secs(12) && !follower.is_finished()
+    {
+        if Instant::now() > deadline {
+            return Err("the fake clock never passed the grace".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut record = stored_run(&world, &run)?;
+    record.starter = Some(identity(1000));
+    record.end = Some((Timestamp(99), DevRunEnd::Succeeded));
+    world.deps().dev_runs.put(&record)?;
+
+    let finished = follower.join().map_err(|_| "the follower panicked")??;
+
+    assert_eq!(finished.end, Some((Timestamp(99), DevRunEnd::Succeeded)));
     Ok(())
 }
 
