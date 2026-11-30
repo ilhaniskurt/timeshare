@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use timeshare_app::ports::clock::Clock;
 use timeshare_app::ports::ids::IdSource;
 use timeshare_app::testing::TestResult;
+use timeshare_domain::dev_run::DevRunId;
 use timeshare_infra::{SystemClock, UuidIds};
 
 #[test]
@@ -26,5 +27,16 @@ fn generations_are_unique_uuid_v4() {
     for id in &seen {
         assert_eq!(id.len(), 36);
         assert_eq!(id.as_bytes()[14], b'4', "version nibble of {id}");
+    }
+}
+
+#[test]
+fn dev_run_ids_are_unique_file_names() {
+    let ids = UuidIds;
+    let seen: HashSet<String> = (0..100).map(|_| ids.dev_run().0).collect();
+    assert_eq!(seen.len(), 100);
+    for id in &seen {
+        assert_eq!(id.len(), 36);
+        assert!(DevRunId::parse(id).is_ok(), "{id}");
     }
 }

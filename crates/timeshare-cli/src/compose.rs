@@ -14,9 +14,9 @@ use timeshare_app::ports::terminal::Terminal;
 use timeshare_app::telemetry::Telemetry;
 use timeshare_infra::{
     CargoGitUpdater, CargoPathUpdater, CargoProbe, ClaudeCodeHarness, CratesIoUpdater, FileLogSink,
-    GitCli, GitFingerprinter, HttpReadiness, JsonStateStore, JsonTelemetryStore, JsonlEventLog,
-    SchemaPolicy, SelectingFingerprinter, StdFiles, SystemClock, TomlConfigLoader, UuidIds,
-    WalkFingerprinter, load_settings,
+    GitCli, GitFingerprinter, HttpReadiness, JsonDevRunStore, JsonStateStore, JsonTelemetryStore,
+    JsonlEventLog, SchemaPolicy, SelectingFingerprinter, StdFiles, SystemClock, TomlConfigLoader,
+    UuidIds, WalkFingerprinter, load_settings,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -74,6 +74,7 @@ pub(crate) fn deps_with(env: &EnvSnapshot, mode: CallerMode, policy: SchemaPolic
         )),
         git,
         store,
+        dev_runs: Arc::new(JsonDevRunStore::with_policy(root.clone(), policy)),
         events: Arc::new(JsonlEventLog::new(root.clone())),
         lock: platform.lock,
         spawner: platform.spawner,
@@ -257,6 +258,7 @@ mod tests {
     use super::*;
     use clap::Parser;
     use timeshare_app::testing::TestResult;
+    use timeshare_domain::time::Timestamp;
 
     fn env(vars: &[(&str, &str)]) -> EnvSnapshot {
         vars.iter().copied().collect()
@@ -408,6 +410,33 @@ mod tests {
         let refused = Err(timeshare_app::ports::store::StoreError::Schema { found: 2, ours: 1 });
         assert_eq!(deps(&e, CallerMode::Cli).store.instances(), refused);
         assert_eq!(deps(&e, CallerMode::Mcp).store.instances(), refused);
+        Ok(())
+    }
+
+    #[test]
+    fn dev_runs_live_in_the_state_dir_and_follow_the_schema_policy() -> TestResult {
+        let dir = tempfile::TempDir::new()?;
+        let state_dir = dir.path().to_str().ok_or("the temp path is not UTF-8")?;
+        let e = env(&[("TIMESHARE_STATE_DIR", state_dir)]);
+        let run = timeshare_app::testing::dev_run("r1", "app-00000000", Timestamp(1));
+        deps(&e, CallerMode::Cli).dev_runs.put(&run)?;
+        assert!(
+            dir.path()
+                .join("projects/app-00000000/dev-runs/r1.json")
+                .is_file()
+        );
+        let future = dir
+            .path()
+            .join("projects/app-00000000/dev-runs/future.json");
+        std::fs::write(future, r#"{"schema":2,"value":{}}"#)?;
+
+        let refused = Err(timeshare_app::ports::store::StoreError::Schema { found: 2, ours: 1 });
+        assert_eq!(deps(&e, CallerMode::Cli).dev_runs.list_all(), refused);
+        assert_eq!(deps(&e, CallerMode::Mcp).dev_runs.list_all(), refused);
+        assert_eq!(
+            deps(&e, CallerMode::Hook).dev_runs.list_all(),
+            Ok(vec![run])
+        );
         Ok(())
     }
 

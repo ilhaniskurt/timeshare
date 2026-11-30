@@ -3,6 +3,7 @@
 mod clock_ids;
 mod config_git;
 mod contract;
+mod dev_runs;
 mod install;
 mod lock;
 mod logs;
@@ -16,7 +17,8 @@ mod terminal;
 
 pub use clock_ids::{FakeClock, FakeIds};
 pub use config_git::{FakeConfig, FakeFingerprinter, FakeGit};
-pub use contract::state_store_contract;
+pub use contract::{dev_run_store_contract, state_store_contract};
+pub use dev_runs::MemDevRuns;
 pub use install::{
     FakeExe, FakeHarness, FakeProbe, FakeUpdater, HarnessCall, InstallWorld, install_world,
 };
@@ -29,7 +31,9 @@ pub use sessions::FakeSessions;
 pub use store_events::{MemEvents, MemStore};
 pub use telemetry::{FakeResourceProbe, MemTelemetry};
 pub use terminal::FakeTerminal;
-pub use timeshare_domain::testing::{TestError, TestResult, expect_err, instance, session};
+pub use timeshare_domain::testing::{
+    TestError, TestResult, dev_run, expect_err, instance, session,
+};
 
 use crate::deps::{Deps, Settings};
 use crate::ports::process::ExitInfo;
@@ -65,6 +69,7 @@ pub struct World {
     git: Arc<FakeGit>,
     fingerprinter: Arc<FakeFingerprinter>,
     store: Arc<MemStore>,
+    dev_runs: Arc<MemDevRuns>,
     events: Arc<MemEvents>,
     lock: Arc<FakeLock>,
     spawner: Arc<FakeSpawner>,
@@ -96,6 +101,7 @@ impl World {
             git: Arc::default(),
             fingerprinter: Arc::default(),
             store: Arc::default(),
+            dev_runs: Arc::default(),
             events: Arc::default(),
             lock: Arc::default(),
             spawner: Arc::new(FakeSpawner::new(Arc::clone(&processes))),
@@ -139,6 +145,7 @@ impl World {
             git: Arc::<FakeGit>::clone(&self.git),
             fingerprinter: Arc::<FakeFingerprinter>::clone(&self.fingerprinter),
             store: Arc::<MemStore>::clone(&self.store),
+            dev_runs: Arc::<MemDevRuns>::clone(&self.dev_runs),
             events: Arc::<MemEvents>::clone(&self.events),
             lock: Arc::<FakeLock>::clone(&self.lock),
             spawner: Arc::<FakeSpawner>::clone(&self.spawner),
@@ -176,6 +183,9 @@ impl World {
     }
     pub fn store(&self) -> &MemStore {
         &self.store
+    }
+    pub fn dev_runs(&self) -> &MemDevRuns {
+        &self.dev_runs
     }
     pub fn events(&self) -> &MemEvents {
         &self.events

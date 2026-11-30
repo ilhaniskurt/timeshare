@@ -1,0 +1,327 @@
+//! The dev run store as JSON files: `<root>/projects/<project>/dev-runs/<id>.json`.
+//!
+//! A cancel request is its own empty file `<id>.cancel` beside the record, so that no write
+//! of the record can undo it. The store takes no locks: a write goes to a temp file and is
+//! renamed over the target, so a reader never sees a torn record.
+
+use crate::fsx::{
+    ReadFailure, io_err, read_dir_or_empty, read_file, remove_file, safe_id, write_guarded,
+};
+use crate::store_json::SchemaPolicy;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use timeshare_app::ports::dev_runs::DevRunStore;
+use timeshare_app::ports::store::StoreError;
+use timeshare_domain::dev_run::{DevRunId, DevRunRecord};
+use timeshare_domain::ids::ProjectId;
+
+const PROJECTS_DIR: &str = "projects";
+const RUNS_DIR: &str = "dev-runs";
+
+/// The dev run store of one state root.
+pub struct JsonDevRunStore {
+    root: PathBuf,
+    policy: SchemaPolicy,
+}
+
+impl JsonDevRunStore {
+    /// A store that refuses a record with another schema.
+    pub fn new(root: PathBuf) -> Self {
+        Self::with_policy(root, SchemaPolicy::Refuse)
+    }
+
+    /// A store with the given schema policy for `list` and `list_all`.
+    pub fn with_policy(root: PathBuf, policy: SchemaPolicy) -> Self {
+        Self { root, policy }
+    }
+
+    fn dir(&self, p: &ProjectId) -> Result<PathBuf, StoreError> {
+        Ok(self
+            .root
+            .join(PROJECTS_DIR)
+            .join(safe_id(&p.0)?)
+            .join(RUNS_DIR))
+    }
+
+    fn file(&self, p: &ProjectId, id: &DevRunId, ext: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.dir(p)?.join(format!("{}.{ext}", safe_id(&id.0)?)))
+    }
+
+    /// The readable records of `dir`. A corrupt file is skipped; another schema is the
+    /// error or skipped, by the policy.
+    fn scan(&self, dir: &Path) -> Result<Vec<DevRunRecord>, StoreError> {
+        let mut paths: Vec<PathBuf> = read_dir_or_empty(dir)?
+            .into_iter()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let visible = path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|n| !n.starts_with('.'));
+                visible && path.extension() == Some(OsStr::new("json"))
+            })
+            .collect();
+        paths.sort();
+        let mut runs = Vec::new();
+        for path in paths {
+            match read_file::<DevRunRecord>(&path) {
+                Ok(run) => runs.extend(run),
+                Err(e)
+                    if self.policy == SchemaPolicy::Refuse
+                        && matches!(e.cause, ReadFailure::Schema { .. }) =>
+                {
+                    return Err(e.into());
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(runs)
+    }
+}
+
+fn oldest_first(mut runs: Vec<DevRunRecord>) -> Vec<DevRunRecord> {
+    runs.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    runs
+}
+
+impl DevRunStore for JsonDevRunStore {
+    fn put(&self, r: &DevRunRecord) -> Result<(), StoreError> {
+        write_guarded(&self.file(&r.project, &r.id, "json")?, r)
+    }
+
+    fn get(&self, p: &ProjectId, id: &DevRunId) -> Result<Option<DevRunRecord>, StoreError> {
+        Ok(read_file(&self.file(p, id, "json")?)?)
+    }
+
+    fn list(&self, p: &ProjectId) -> Result<Vec<DevRunRecord>, StoreError> {
+        Ok(oldest_first(self.scan(&self.dir(p)?)?))
+    }
+
+    fn list_all(&self) -> Result<Vec<DevRunRecord>, StoreError> {
+        let mut runs = Vec::new();
+        for entry in read_dir_or_empty(&self.root.join(PROJECTS_DIR))? {
+            let project = entry.path();
+            if project.is_dir() {
+                runs.extend(self.scan(&project.join(RUNS_DIR))?);
+            }
+        }
+        Ok(oldest_first(runs))
+    }
+
+    fn request_cancel(&self, p: &ProjectId, id: &DevRunId) -> Result<(), StoreError> {
+        let path = self.file(p, id, "cancel")?;
+        let dir = self.dir(p)?;
+        fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+        fs::write(&path, b"").map_err(|e| io_err(&path, e))
+    }
+
+    fn cancel_requested(&self, p: &ProjectId, id: &DevRunId) -> Result<bool, StoreError> {
+        let path = self.file(p, id, "cancel")?;
+        path.try_exists().map_err(|e| io_err(&path, e))
+    }
+
+    fn delete(&self, p: &ProjectId, id: &DevRunId) -> Result<(), StoreError> {
+        let record = remove_file(&self.file(p, id, "json")?);
+        let cancel = remove_file(&self.file(p, id, "cancel")?);
+        record.and(cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+    use timeshare_app::testing::{self, TestResult, dev_run_store_contract, expect_err};
+    use timeshare_domain::dev_run::DevRunEnd;
+    use timeshare_domain::time::Timestamp;
+
+    const PROJECT: &str = "app-00000000";
+
+    fn project() -> ProjectId {
+        ProjectId(PROJECT.into())
+    }
+
+    fn run(id: &str, created: u64) -> DevRunRecord {
+        testing::dev_run(id, PROJECT, Timestamp(created))
+    }
+
+    #[track_caller]
+    fn store() -> TestResult<(TempDir, JsonDevRunStore)> {
+        let dir = tempfile::tempdir()?;
+        let store = JsonDevRunStore::new(dir.path().to_path_buf());
+        Ok((dir, store))
+    }
+
+    fn runs_dir(dir: &TempDir) -> PathBuf {
+        dir.path().join("projects").join(PROJECT).join("dev-runs")
+    }
+
+    #[test]
+    fn json_dev_runs_keep_the_contract() -> TestResult {
+        let (_dir, store) = store()?;
+        dev_run_store_contract(&store)
+    }
+
+    #[test]
+    fn a_record_is_an_envelope_in_its_project_directory() -> TestResult {
+        let (dir, store) = store()?;
+        let record = run("r1", 5);
+        store.put(&record)?;
+
+        let text = fs::read_to_string(runs_dir(&dir).join("r1.json"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["value"]["id"], "r1");
+        assert_eq!(value["value"]["created_at"], 5);
+        Ok(())
+    }
+
+    #[test]
+    fn two_writers_do_not_mix() -> TestResult {
+        let (dir, store) = store()?;
+        let record = run("r1", 5);
+        store.put(&record)?;
+        let before = fs::read(runs_dir(&dir).join("r1.json"))?;
+
+        store.request_cancel(&project(), &record.id)?;
+
+        assert_eq!(fs::read(runs_dir(&dir).join("r1.json"))?, before);
+        assert_eq!(fs::read(runs_dir(&dir).join("r1.cancel"))?, b"");
+        store.put(&DevRunRecord {
+            end: Some((Timestamp(6), DevRunEnd::Cancelled)),
+            ..record
+        })?;
+        assert_eq!(fs::read(runs_dir(&dir).join("r1.cancel"))?, b"");
+        assert_eq!(store.list(&project())?.len(), 1, "the mark is no record");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancel_without_a_record_is_kept_and_listed_nowhere() -> TestResult {
+        let (_dir, store) = store()?;
+        store.request_cancel(&project(), &DevRunId("early".into()))?;
+        assert!(store.cancel_requested(&project(), &DevRunId("early".into()))?);
+        assert_eq!(store.list_all()?, vec![]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_record_is_skipped_by_list() -> TestResult {
+        let (dir, store) = store()?;
+        let good = run("good", 1);
+        store.put(&good)?;
+        let other = DevRunRecord {
+            project: ProjectId("lib-00000001".into()),
+            ..run("other", 2)
+        };
+        store.put(&other)?;
+        let bad = runs_dir(&dir);
+        fs::write(bad.join("corrupt.json"), "{not json")?;
+        fs::write(bad.join("empty.json"), "")?;
+        fs::write(bad.join("wrong-shape.json"), r#"{"schema":1,"value":[]}"#)?;
+        fs::write(bad.join(".hidden.json"), "{}")?;
+        fs::write(bad.join(".r1.json.1.tmp"), "{")?;
+
+        assert_eq!(store.list(&project())?, vec![good.clone()]);
+        assert_eq!(store.list_all()?, vec![good, other]);
+        let corrupt = DevRunId("corrupt".into());
+        assert!(matches!(
+            store.get(&project(), &corrupt),
+            Err(StoreError::Io(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn list_all_ignores_a_stray_file_in_the_projects_directory() -> TestResult {
+        let (dir, store) = store()?;
+        store.put(&run("r1", 1))?;
+        fs::write(dir.path().join("projects").join("stray"), "x")?;
+        assert_eq!(store.list_all()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn another_schema_follows_the_policy() -> TestResult {
+        let (dir, strict) = store()?;
+        let good = run("good", 1);
+        strict.put(&good)?;
+        let future = runs_dir(&dir).join("future.json");
+        fs::write(&future, json!({"schema": 2, "value": {}}).to_string())?;
+        let found = StoreError::Schema { found: 2, ours: 1 };
+
+        assert_eq!(strict.list(&project()), Err(found.clone()));
+        assert_eq!(strict.list_all(), Err(found.clone()));
+        assert_eq!(
+            strict.get(&project(), &DevRunId("future".into())),
+            Err(found)
+        );
+        let lenient = JsonDevRunStore::with_policy(dir.path().to_path_buf(), SchemaPolicy::Skip);
+        assert_eq!(lenient.list(&project())?, vec![good.clone()]);
+        assert_eq!(lenient.list_all()?, vec![good]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_put_never_replaces_a_record_of_a_newer_build() -> TestResult {
+        let (dir, store) = store()?;
+        let path = runs_dir(&dir).join("r1.json");
+        fs::create_dir_all(runs_dir(&dir))?;
+        let future = json!({"schema": 2, "value": {}}).to_string();
+        fs::write(&path, &future)?;
+
+        let error = expect_err(store.put(&run("r1", 1)))?;
+
+        assert_eq!(error, StoreError::Schema { found: 2, ours: 1 });
+        assert_eq!(fs::read_to_string(&path)?, future);
+        Ok(())
+    }
+
+    #[test]
+    fn an_id_with_a_slash_is_refused() -> TestResult {
+        let (dir, store) = store()?;
+        let evil = DevRunId("../../evil".into());
+        let slash = DevRunId("a/b".into());
+        let bad_project = ProjectId("../x".into());
+
+        for id in [&evil, &slash] {
+            assert!(matches!(
+                store.put(&DevRunRecord {
+                    id: id.clone(),
+                    ..run("x", 1)
+                }),
+                Err(StoreError::Io(_))
+            ));
+            assert!(matches!(store.get(&project(), id), Err(StoreError::Io(_))));
+            assert!(matches!(
+                store.request_cancel(&project(), id),
+                Err(StoreError::Io(_))
+            ));
+            assert!(matches!(
+                store.cancel_requested(&project(), id),
+                Err(StoreError::Io(_))
+            ));
+            assert!(matches!(
+                store.delete(&project(), id),
+                Err(StoreError::Io(_))
+            ));
+        }
+        let ok = DevRunId("ok".into());
+        assert!(matches!(
+            store.get(&bad_project, &ok),
+            Err(StoreError::Io(_))
+        ));
+        assert!(matches!(store.list(&bad_project), Err(StoreError::Io(_))));
+        assert!(matches!(
+            store.put(&DevRunRecord {
+                project: bad_project,
+                ..run("x", 1)
+            }),
+            Err(StoreError::Io(_))
+        ));
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0, "nothing was written");
+        Ok(())
+    }
+}

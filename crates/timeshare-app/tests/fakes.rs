@@ -8,12 +8,14 @@ use timeshare_app::config::ProjectConfig;
 use timeshare_app::deps::Deps;
 use timeshare_app::ports::config::LoadedConfig;
 use timeshare_app::ports::git::CheckoutInfo;
+use timeshare_app::ports::ids::IdSource;
 use timeshare_app::ports::process::{ChildHandle, ExitInfo, ResolvedLaunch, SignalError};
 use timeshare_app::ports::readiness::ProbeOnce;
 use timeshare_app::ports::store::{StoreError, SupervisorRequest};
 use timeshare_app::runtime::ReadyCheck;
 use timeshare_app::runtime::{ChildStdin, StopSignal};
 use timeshare_app::testing::{self, MemStore, TestResult, World};
+use timeshare_domain::dev_run::DevRunId;
 use timeshare_domain::ids::{
     Generation, InstanceId, InstanceKey, ProjectId, ServiceName, SessionId,
 };
@@ -407,6 +409,20 @@ fn config_and_git_use_longest_prefix() -> TestResult {
     assert_eq!(deps.config.load(&other, &deps.runtimes)?, None);
     assert!(deps.git.checkout(&other).is_err());
     Ok(())
+}
+
+#[test]
+fn mem_dev_runs_keep_the_dev_run_store_contract() -> TestResult {
+    testing::dev_run_store_contract(&testing::MemDevRuns::default())
+}
+
+#[test]
+fn fake_ids_count_each_kind_on_its_own() {
+    let ids = testing::FakeIds::default();
+    assert_eq!(ids.generation(), Generation("gen-1".into()));
+    assert_eq!(ids.dev_run(), DevRunId("run-1".into()));
+    assert_eq!(ids.dev_run(), DevRunId("run-2".into()));
+    assert_eq!(ids.generation(), Generation("gen-2".into()));
 }
 
 #[test]

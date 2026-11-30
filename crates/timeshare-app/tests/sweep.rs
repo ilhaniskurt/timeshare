@@ -3,17 +3,19 @@
 
 mod common;
 
-use common::{MAIN, WT, hold, project, running, stored_opt, svc, world};
+use common::{MAIN, WT, hold, identity, project, running, stored_opt, svc, world};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use timeshare_app::deps::Deps;
+use timeshare_app::ports::dev_runs::DevRunStore;
 use timeshare_app::ports::process::ExitInfo;
 use timeshare_app::ports::store::StateStore;
 use timeshare_app::testing::{self, FAKE_BOOT, TestResult, World};
 use timeshare_app::usecases::claims_view::reap_dead_supervisors;
 use timeshare_app::usecases::sweep::{SweepReport, sweep};
 use timeshare_domain::claim::Claim;
+use timeshare_domain::dev_run::{DevRunEnd, DevRunId, DevRunRecord};
 use timeshare_domain::event::EventKind;
 use timeshare_domain::ids::{InstanceId, ProjectId};
 use timeshare_domain::instance::{Instance, InstanceState, StopReason};
@@ -446,5 +448,138 @@ fn sweep_on_an_empty_store_does_nothing() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let report = sweep(&deps(&world))?;
     assert_eq!(report, SweepReport::default());
+    Ok(())
+}
+
+const HOUR: Duration = Duration::from_hours(1);
+const JUST_BEFORE_HOUR: Duration = Duration::from_secs(3599);
+
+fn dev_run(world: &World, id: &str) -> DevRunRecord {
+    testing::dev_run(id, &project().0, world.deps().clock.now())
+}
+
+#[track_caller]
+fn put_run(world: &World, run: &DevRunRecord) -> TestResult {
+    world.dev_runs().put(run)?;
+    world.dev_runs().request_cancel(&run.project, &run.id)?;
+    Ok(())
+}
+
+fn exists(world: &World, run: &DevRunRecord) -> TestResult<bool> {
+    let record = world.dev_runs().get(&run.project, &run.id)?.is_some();
+    let mark = world.dev_runs().cancel_requested(&run.project, &run.id)?;
+    assert_eq!(record, mark, "the record and its cancel mark go together");
+    Ok(record)
+}
+
+#[test]
+fn sweep_deletes_runs_an_hour_after_the_end() -> TestResult {
+    let world = world(&[], &[]);
+    let ended = world.deps().clock.now();
+    // The starter is still live and the run is old: only the end counts.
+    world.processes().add_live(identity(500));
+    let run = DevRunRecord {
+        starter: Some(identity(500)),
+        created_at: Timestamp(0),
+        end: Some((ended, DevRunEnd::Succeeded)),
+        ..dev_run(&world, "done")
+    };
+    put_run(&world, &run)?;
+
+    world.clock().advance(JUST_BEFORE_HOUR);
+    assert_eq!(sweep(&deps(&world))?.deleted_dev_runs, 0);
+    assert!(exists(&world, &run)?);
+
+    world.clock().advance(Duration::from_secs(1));
+    assert_eq!(sweep(&deps(&world))?.deleted_dev_runs, 1);
+    assert!(!exists(&world, &run)?);
+    Ok(())
+}
+
+#[test]
+fn sweep_deletes_dead_unfinished_runs_after_an_hour() -> TestResult {
+    let world = world(&[], &[]);
+    let gone = DevRunRecord {
+        starter: Some(identity(500)),
+        ..dev_run(&world, "gone")
+    };
+    let other = DevRunRecord {
+        starter: Some(identity(501)),
+        ..dev_run(&world, "other")
+    };
+    let nobody = dev_run(&world, "nobody");
+    let unreadable = DevRunRecord {
+        starter: Some(identity(502)),
+        ..dev_run(&world, "unreadable")
+    };
+    world.processes().add_live(testing_identity(501, 2));
+    world.processes().add_live(identity(502));
+    world.processes().set_unreadable(502);
+    let all = [&gone, &other, &nobody, &unreadable];
+    for run in all {
+        put_run(&world, run)?;
+    }
+
+    world.clock().advance(JUST_BEFORE_HOUR);
+    assert_eq!(sweep(&deps(&world))?.deleted_dev_runs, 0);
+    for run in all {
+        assert!(exists(&world, run)?, "{}", run.id.0);
+    }
+
+    world.clock().advance(Duration::from_secs(1));
+    assert_eq!(sweep(&deps(&world))?.deleted_dev_runs, 3);
+    for run in [&gone, &other, &nobody] {
+        assert!(!exists(&world, run)?, "{}", run.id.0);
+    }
+    assert!(
+        exists(&world, &unreadable)?,
+        "an unreadable probe proves nothing"
+    );
+    Ok(())
+}
+
+fn testing_identity(pid: u32, start_ticks: u64) -> ProcessIdentity {
+    ProcessIdentity {
+        start_ticks,
+        ..identity(pid)
+    }
+}
+
+#[test]
+fn sweep_keeps_a_running_one() -> TestResult {
+    let world = world(&[], &[]);
+    let running = DevRunRecord {
+        starter: Some(identity(500)),
+        ..dev_run(&world, "running")
+    };
+    world.processes().add_live(identity(500));
+    put_run(&world, &running)?;
+
+    world.clock().advance(24 * HOUR);
+    let report = sweep(&deps(&world))?;
+
+    assert_eq!(report.deleted_dev_runs, 0);
+    assert!(exists(&world, &running)?);
+    Ok(())
+}
+
+#[test]
+fn sweep_handles_a_project_without_instances() -> TestResult {
+    let world = world(&[], &[]);
+    assert_eq!(world.deps().store.instances()?.len(), 0);
+    let run = DevRunRecord {
+        end: Some((world.deps().clock.now(), DevRunEnd::Cancelled)),
+        ..dev_run(&world, "lonely")
+    };
+    put_run(&world, &run)?;
+    world.clock().advance(HOUR);
+
+    let report = sweep(&deps(&world))?;
+
+    assert_eq!(report.deleted_dev_runs, 1);
+    assert!(!exists(&world, &run)?);
+    assert_eq!(world.lock().project_count(&project()), 0, "no lock needed");
+    let missing = DevRunId("none".into());
+    assert!(world.dev_runs().get(&project(), &missing)?.is_none());
     Ok(())
 }

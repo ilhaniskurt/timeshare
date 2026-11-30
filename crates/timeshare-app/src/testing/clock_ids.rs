@@ -4,6 +4,7 @@ use crate::ports::ids::IdSource;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use timeshare_domain::dev_run::DevRunId;
 use timeshare_domain::ids::Generation;
 use timeshare_domain::time::Timestamp;
 
@@ -86,12 +87,21 @@ impl Clock for FakeClock {
     }
 }
 
-/// Generations `gen-1`, `gen-2`, ...
+/// Generations `gen-1`, `gen-2`, ... and dev runs `run-1`, `run-2`, ...
 #[derive(Default)]
-pub struct FakeIds(AtomicU64);
+pub struct FakeIds {
+    generations: AtomicU64,
+    dev_runs: AtomicU64,
+}
 
 impl IdSource for FakeIds {
     fn generation(&self) -> Generation {
-        Generation(format!("gen-{}", self.0.fetch_add(1, Ordering::SeqCst) + 1))
+        let n = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
+        Generation(format!("gen-{n}"))
+    }
+
+    fn dev_run(&self) -> DevRunId {
+        let n = self.dev_runs.fetch_add(1, Ordering::SeqCst) + 1;
+        DevRunId(format!("run-{n}"))
     }
 }

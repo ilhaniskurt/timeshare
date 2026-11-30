@@ -1,7 +1,9 @@
 use super::TestResult;
+use crate::ports::dev_runs::DevRunStore;
 use crate::ports::store::{StateStore, SupervisorRequest};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use timeshare_domain::dev_run::{DevRunEnd, DevRunId, DevRunLine, DevRunRecord, DevRunStep};
 use timeshare_domain::ids::{Generation, InstanceId, InstanceKey, ProjectId, ServiceName};
 use timeshare_domain::instance::StopReason;
 use timeshare_domain::time::Timestamp;
@@ -67,5 +69,129 @@ fn bad_ports_expire(store: &dyn StateStore) -> TestResult {
     );
     assert_eq!(store.bad_ports(Timestamp(100))?, BTreeSet::from([20002]));
     assert_eq!(store.bad_ports(Timestamp(200))?, BTreeSet::new());
+    Ok(())
+}
+
+const PROJECT: &str = "app-00000000";
+
+fn run(id: &str, project: &str, created: u64) -> DevRunRecord {
+    super::dev_run(id, project, Timestamp(created))
+}
+
+fn run_id(id: &str) -> DevRunId {
+    DevRunId(id.into())
+}
+
+/// The rules that every [`DevRunStore`] keeps. `store` must be empty.
+#[track_caller]
+pub fn dev_run_store_contract(store: &dyn DevRunStore) -> TestResult {
+    put_then_get(store)?;
+    list_is_oldest_first(store)?;
+    cancel_survives_a_put(store)?;
+    delete_is_idempotent(store)
+}
+
+#[track_caller]
+fn put_then_get(store: &dyn DevRunStore) -> TestResult {
+    let project = ProjectId(PROJECT.into());
+    assert_eq!(store.get(&project, &run_id("get-1"))?, None);
+
+    let first = run("get-1", PROJECT, 5);
+    store.put(&first)?;
+    assert_eq!(store.get(&project, &first.id)?, Some(first.clone()));
+    assert_eq!(store.get(&ProjectId("other-1".into()), &first.id)?, None);
+
+    let next = DevRunRecord {
+        history: vec![DevRunLine {
+            service: ServiceName("web".into()),
+            step: DevRunStep::Planned { waits_for: vec![] },
+        }],
+        end: Some((Timestamp(9), DevRunEnd::Cancelled)),
+        ..first
+    };
+    store.put(&next)?;
+    assert_eq!(store.get(&project, &next.id)?, Some(next));
+    store.delete(&project, &run_id("get-1"))?;
+    Ok(())
+}
+
+#[track_caller]
+fn list_is_oldest_first(store: &dyn DevRunStore) -> TestResult {
+    let project = ProjectId(PROJECT.into());
+    let (c, a, b, tie) = (
+        run("list-c", PROJECT, 30),
+        run("list-a", PROJECT, 10),
+        run("list-b", PROJECT, 20),
+        run("list-aa", PROJECT, 20),
+    );
+    let elsewhere = run("list-z", "other-1", 1);
+    for r in [&c, &a, &b, &tie, &elsewhere] {
+        store.put(r)?;
+    }
+
+    assert_eq!(
+        store.list(&project)?,
+        vec![a.clone(), tie.clone(), b.clone(), c.clone()]
+    );
+    assert_eq!(store.list(&elsewhere.project)?, vec![elsewhere.clone()]);
+    assert_eq!(store.list(&ProjectId("none-1".into()))?, vec![]);
+    assert_eq!(
+        store.list_all()?,
+        vec![
+            elsewhere.clone(),
+            a.clone(),
+            tie.clone(),
+            b.clone(),
+            c.clone()
+        ]
+    );
+    for r in [&a, &b, &c, &tie, &elsewhere] {
+        store.delete(&r.project, &r.id)?;
+    }
+    assert_eq!(store.list_all()?, vec![]);
+    Ok(())
+}
+
+#[track_caller]
+fn cancel_survives_a_put(store: &dyn DevRunStore) -> TestResult {
+    let project = ProjectId(PROJECT.into());
+    let record = run("cancel-1", PROJECT, 1);
+    store.put(&record)?;
+    assert!(!store.cancel_requested(&project, &record.id)?);
+
+    store.request_cancel(&project, &record.id)?;
+    store.put(&DevRunRecord {
+        end: Some((Timestamp(2), DevRunEnd::Succeeded)),
+        ..record.clone()
+    })?;
+
+    assert!(store.cancel_requested(&project, &record.id)?);
+    assert!(!store.cancel_requested(&project, &run_id("cancel-2"))?);
+    assert!(!store.cancel_requested(&ProjectId("other-1".into()), &record.id)?);
+    store.request_cancel(&project, &record.id)?;
+    assert!(store.cancel_requested(&project, &record.id)?);
+    store.delete(&project, &record.id)?;
+    Ok(())
+}
+
+#[track_caller]
+fn delete_is_idempotent(store: &dyn DevRunStore) -> TestResult {
+    let project = ProjectId(PROJECT.into());
+    let keep = run("del-keep", PROJECT, 1);
+    let gone = run("del-gone", PROJECT, 2);
+    store.put(&keep)?;
+    store.put(&gone)?;
+    store.request_cancel(&project, &gone.id)?;
+    store.request_cancel(&project, &keep.id)?;
+
+    store.delete(&project, &gone.id)?;
+    store.delete(&project, &gone.id)?;
+    store.delete(&project, &run_id("never-existed"))?;
+
+    assert_eq!(store.get(&project, &gone.id)?, None);
+    assert!(!store.cancel_requested(&project, &gone.id)?);
+    assert_eq!(store.get(&project, &keep.id)?, Some(keep.clone()));
+    assert!(store.cancel_requested(&project, &keep.id)?);
+    store.delete(&project, &keep.id)?;
     Ok(())
 }
