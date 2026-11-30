@@ -986,11 +986,17 @@ impl Drop for HelperGroup {
         reason = "`Drop` cannot report an error; the group or the helper may be gone already, and the wait still reaps the helper"
     )]
     fn drop(&mut self) {
-        if let Ok(pid) = nix_pid(self.child.id()) {
+        // A helper that ended is reaped by `try_wait` (or was by the test), so its pid and
+        // group are never signalled after they could be reused. A running one is not
+        // reaped, so its pid stays ours.
+        if matches!(self.child.try_wait(), Ok(None))
+            && let Ok(pid) = nix_pid(self.child.id())
+        {
             let _ = killpg(pid, Signal::SIGKILL);
         }
         let _ = self.child.wait();
-        // The dev run is in its own session: the group kill does not reach it.
+        // The dev run is in its own session: the group kill does not reach it. `Detached`
+        // signals it only when the probe proves the identity.
         if let Some(identity) = dev_run_in(&self.dir) {
             drop(Detached(identity));
         }

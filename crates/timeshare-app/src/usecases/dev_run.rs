@@ -224,13 +224,15 @@ fn death_of(
 /// The starter's side of a dev run: runs the `up` that the record asks for, and writes
 /// every step and the end into the record.
 ///
-/// Nothing is written before the run is admitted: the caller is a human (an agent session,
-/// an identity error or another kind is refused, `AgentSession` or the identity error), the
-/// run has no end (`Usage`), and its recorded starter, if any, is proven gone (`Busy`
-/// otherwise). Anyone can run `__dev-up` by hand, so a refused call must not touch the
-/// record of a run that is live.
+/// Nothing is written before the run is admitted. The caller must be a human: an agent
+/// session, another kind of caller (`AgentSession`) or an identity error is refused without
+/// a lock. Then, under the project lock, the record is read again and must have no end
+/// (`Usage`) and no starter (`Busy`, whether that starter is alive or not: a run is
+/// started once), and the identity of this process is stored before the lock is dropped.
+/// Anyone can run `__dev-up` by hand, and two calls can race: a refused call must not
+/// touch the record of a run that is live.
 ///
-/// The starter's identity goes into the record first. Any error of the `up` ends the run:
+/// Any error of the `up` ends the run:
 /// `Cancelled` as cancelled, another as failed with what `failure` makes of it. The error is
 /// returned too. A store error while the end is written is returned instead. A panic ends
 /// nothing: the dead starter is what the follower sees.
@@ -245,8 +247,8 @@ pub fn execute_dev_run(
         .get(project, id)?
         .ok_or_else(|| AppError::NotFound(format!("dev run '{}'", id.0)))?;
     let (hint, caller) = admit(deps, &record)?;
-    let run = RunObserver::new(deps, record);
-    let result = drive(deps, &run, hint, &caller);
+    let (run, started) = claim(deps, project, id)?;
+    let result = started.and_then(|record| drive(deps, &run, record, hint, &caller));
     let end = match &result {
         Ok(()) => DevRunEnd::Succeeded,
         Err(AppError::Cancelled) => DevRunEnd::Cancelled,
@@ -256,8 +258,8 @@ pub fn execute_dev_run(
     result
 }
 
-/// The caller of the run, resolved under the label of the record, when the run may be
-/// executed now. It reads and never writes.
+/// The caller of the run, resolved under the label of the record. It reads and never
+/// writes.
 fn admit(deps: &Deps, record: &DevRunRecord) -> Result<(CallerHint, CallerIdentity), AppError> {
     if deps.sessions.agent_session_detected() {
         return Err(AppError::AgentSession);
@@ -270,38 +272,50 @@ fn admit(deps: &Deps, record: &DevRunRecord) -> Result<(CallerHint, CallerIdenti
     if caller.kind != HolderKind::Human {
         return Err(AppError::AgentSession);
     }
-    let id = &record.id.0;
-    if record.end.is_some() {
-        return Err(AppError::Usage(format!("dev run {id} has ended already")));
-    }
-    let own = deps.identity.own();
-    let taken = record.starter.as_ref().is_some_and(|starter| {
-        own.as_ref() != Some(starter)
-            && !matches!(
-                deps.identity.probe(starter),
-                ProbeResult::Gone | ProbeResult::Different
-            )
-    });
-    if taken {
-        return Err(AppError::Busy(format!(
-            "dev run {id} has a starter that may still run"
-        )));
-    }
     Ok((hint, caller))
 }
 
-/// Records the identity, runs `up` for the record, and renews the human session.
+/// Takes the run: under the project lock, reads the record again, refuses a run with an end
+/// or a starter without a write, and stores the identity of this process. A refusal comes
+/// back as the error. The second value is the record with the starter, or why it could not
+/// be stored: the run is ended with that error.
+fn claim<'a>(
+    deps: &'a Deps,
+    project: &ProjectId,
+    id: &DevRunId,
+) -> Result<(RunObserver<'a>, Result<DevRunRecord, AppError>), AppError> {
+    let _guard = deps.lock.project(project)?;
+    let record = deps
+        .dev_runs
+        .get(project, id)?
+        .ok_or_else(|| AppError::NotFound(format!("dev run '{}'", id.0)))?;
+    if record.end.is_some() {
+        return Err(AppError::Usage(format!(
+            "dev run {} has ended already",
+            id.0
+        )));
+    }
+    if record.starter.is_some() {
+        return Err(AppError::Busy(format!("dev run {} has a starter", id.0)));
+    }
+    let run = RunObserver::new(deps, record);
+    let started = deps
+        .identity
+        .own()
+        .ok_or_else(|| AppError::Internal("cannot read the identity of the starter".into()))
+        .and_then(|own| run.set_starter(own));
+    Ok((run, started))
+}
+
+/// Runs `up` for `record`, which has the identity of this process, and renews the human
+/// session.
 fn drive(
     deps: &Deps,
     run: &RunObserver<'_>,
+    record: DevRunRecord,
     hint: CallerHint,
     caller: &CallerIdentity,
 ) -> Result<(), AppError> {
-    let own = deps
-        .identity
-        .own()
-        .ok_or_else(|| AppError::Internal("cannot read the identity of the starter".into()))?;
-    let record = run.set_starter(own)?;
     if run.cancelled()? {
         return Err(AppError::Cancelled);
     }

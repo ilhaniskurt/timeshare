@@ -9,18 +9,19 @@ use common::{
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use timeshare_app::config::ServiceConfig;
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
+use timeshare_app::ports::dev_runs::DevRunStore;
 use timeshare_app::ports::process::SpawnError;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind, IdentityError};
 use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{
-    self, CallbackLog, FakeClock, FakeSessions, TestResult, World, expect_err,
+    self, CallbackLog, FakeClock, FakeLock, FakeSessions, TestResult, World, expect_err,
 };
 use timeshare_app::usecases::dev_run::{
     DevRun, ProfileView, begin_dev_run, cancel_dev_runs, execute_dev_run, follow_dev_run, profiles,
@@ -29,8 +30,9 @@ use timeshare_app::usecases::leave::{Target, leave};
 use timeshare_domain::dev_run::{
     DevRunEnd, DevRunFailure, DevRunId, DevRunLine, DevRunRecord, DevRunStep, DevRunVerb,
 };
-use timeshare_domain::ids::{InstanceId, ServiceName, SessionId};
+use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName, SessionId};
 use timeshare_domain::instance::{InstanceEvent, ReadinessOutcome};
+use timeshare_domain::process::ProcessIdentity;
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
 use timeshare_domain::time::Timestamp;
@@ -267,21 +269,113 @@ fn execute_refuses_a_run_whose_starter_cannot_be_read() -> TestResult {
 }
 
 #[test]
-fn execute_takes_over_a_run_whose_starter_is_gone() -> TestResult {
+fn execute_refuses_a_run_whose_starter_is_gone_too() -> TestResult {
     let world = human_world(&[svc("web")]);
     let run = begin(&world, None)?;
-    writes_into(&world, &run, |r| r.starter = Some(identity(2000)))?;
+
+    let err = refused_without_a_write(&world, &run, |r| r.starter = Some(identity(2000)))?;
+
+    assert!(matches!(err, AppError::Busy(_)), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn a_starter_that_appears_after_the_first_read_is_respected() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
+    // A second `__dev-up` records itself between the first read and the locked one.
+    let deps = world.deps();
+    let (project, id) = (run.project.clone(), run.id.clone());
+    let wrote = CallbackLog::default();
+    let log = wrote.clone();
+    world.dev_runs().on_next_get(Box::new(move || {
+        log.record(|| {
+            let mut record = deps.dev_runs.get(&project, &id)?.ok_or("no record")?;
+            record.starter = Some(identity(1000));
+            deps.dev_runs.put(&record)?;
+            Ok(())
+        });
+    }));
+
+    let err = expect_err(execute(&world, &run))?;
+
+    wrote.check()?;
+    assert!(matches!(err, AppError::Busy(_)), "{err:?}");
+    let record = stored_run(&world, &run)?;
+    assert_eq!(record.starter, Some(identity(1000)));
+    assert_eq!(record.history, Vec::new());
+    assert_eq!(record.end, None);
+    assert_eq!(world.store().instances()?, Vec::new());
+    Ok(())
+}
+
+/// A dev run store that notes, at each `put`, whether this thread holds the project lock.
+struct LockSpy {
+    inner: Arc<dyn DevRunStore>,
+    lock: FakeLock,
+    held_at_put: Mutex<Vec<(bool, Option<ProcessIdentity>)>>,
+}
+
+impl DevRunStore for LockSpy {
+    fn put(&self, r: &DevRunRecord) -> Result<(), StoreError> {
+        let held = self.lock.project_held_by_me(&r.project);
+        self.held_at_put
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((held, r.starter.clone()));
+        self.inner.put(r)
+    }
+    fn get(&self, p: &ProjectId, id: &DevRunId) -> Result<Option<DevRunRecord>, StoreError> {
+        self.inner.get(p, id)
+    }
+    fn list(&self, p: &ProjectId) -> Result<Vec<DevRunRecord>, StoreError> {
+        self.inner.list(p)
+    }
+    fn list_all(&self) -> Result<Vec<DevRunRecord>, StoreError> {
+        self.inner.list_all()
+    }
+    fn request_cancel(&self, p: &ProjectId, id: &DevRunId) -> Result<(), StoreError> {
+        self.inner.request_cancel(p, id)
+    }
+    fn cancel_requested(&self, p: &ProjectId, id: &DevRunId) -> Result<bool, StoreError> {
+        self.inner.cancel_requested(p, id)
+    }
+    fn delete(&self, p: &ProjectId, id: &DevRunId) -> Result<(), StoreError> {
+        self.inner.delete(p, id)
+    }
+}
+
+#[test]
+fn the_starter_is_recorded_under_the_project_lock() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let run = begin(&world, None)?;
     // The up fails at once: the checkout has no config.
     world
         .config()
         .set_error(MAIN, ConfigError::message("config gone".into()));
+    let spy = Arc::new(LockSpy {
+        inner: Arc::clone(&world.deps().dev_runs),
+        lock: world.lock().clone(),
+        held_at_put: Mutex::new(Vec::new()),
+    });
+    let mut deps = world.deps();
+    deps.dev_runs = Arc::<LockSpy>::clone(&spy);
 
-    let err = expect_err(execute(&world, &run))?;
+    let result = execute_dev_run(&deps, &run.project, &run.id, &failure_of);
 
-    assert!(matches!(err, AppError::Config(_)), "{err:?}");
-    let record = stored_run(&world, &run)?;
-    assert_eq!(record.starter, Some(identity(STARTER_PID)));
-    assert!(matches!(record.end, Some((_, DevRunEnd::Failed(_)))));
+    assert!(matches!(result, Err(AppError::Config(_))), "{result:?}");
+    let puts = spy
+        .held_at_put
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let (first, own) = puts.first().ok_or("the run wrote nothing")?;
+    assert_eq!(*own, Some(identity(STARTER_PID)));
+    assert!(first, "the starter was put without the project lock");
+    assert!(
+        !world.lock().project_held(&run.project),
+        "the lock was kept"
+    );
     Ok(())
 }
 
