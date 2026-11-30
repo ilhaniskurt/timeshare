@@ -79,6 +79,9 @@ humantime = "2.4"
 shell-words = "1"
 strip-ansi-escapes = "0.2"
 crossterm = "0.29"
+# exact: ratatui 0.30.2, the newest release at least two weeks old; the crossterm backend uses crossterm 0.29
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
+vte = "0.14"
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

@@ -16,7 +16,10 @@ mod telemetry;
 
 pub use clock_ids::{FakeClock, FakeIds};
 pub use config_git::{FakeConfig, FakeFingerprinter, FakeGit};
-pub use contract::{dev_run_store_contract, state_store_contract};
+pub use contract::{
+    dev_run_store_contract, log_parts_of_a_missing_log_are_empty, log_read_part_caps_at_one_mib,
+    log_rotated_part_is_readable_after_rotation, state_store_contract,
+};
 pub use dev_runs::MemDevRuns;
 pub use install::{
     FakeExe, FakeHarness, FakeProbe, FakeUpdater, HarnessCall, InstallWorld, install_world,

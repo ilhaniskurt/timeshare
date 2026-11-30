@@ -12,6 +12,8 @@ mod output;
 pub mod release;
 mod signals;
 mod supervise;
+#[doc(hidden)]
+pub mod view;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};

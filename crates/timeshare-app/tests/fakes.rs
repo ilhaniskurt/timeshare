@@ -417,6 +417,25 @@ fn mem_dev_runs_keep_the_dev_run_store_contract() -> TestResult {
 }
 
 #[test]
+fn parts_of_a_missing_log_are_empty() -> TestResult {
+    testing::log_parts_of_a_missing_log_are_empty(World::new().logs())
+}
+
+#[test]
+fn rotated_part_is_readable_after_rotation() -> TestResult {
+    let world = World::new();
+    testing::log_rotated_part_is_readable_after_rotation(world.logs(), &|id| {
+        world.logs().rotate(id);
+        Ok(())
+    })
+}
+
+#[test]
+fn read_part_caps_at_one_mib() -> TestResult {
+    testing::log_read_part_caps_at_one_mib(World::new().logs())
+}
+
+#[test]
 fn fake_ids_count_each_kind_on_its_own() {
     let ids = testing::FakeIds::default();
     assert_eq!(ids.generation(), Generation("gen-1".into()));

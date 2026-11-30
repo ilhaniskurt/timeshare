@@ -23,6 +23,7 @@ line numbers.
 | `update` / release download | `crates/timeshare-cli/src/release.rs` (tokio edge), `timeshare-app/src/usecases/update.rs` |
 | Use cases | `crates/timeshare-app/src/usecases/<name>.rs` |
 | Viewer read model (`view`) | `timeshare-app/src/usecases/project_view/`: `project_view` (read-only, no lock, no fingerprint), `renew_if_held` (uses `activity::renew_live_session`), `WorktreeCache` in `cache.rs` (git, config and probe answers for 5 s, event tail), session placement in `sessions.rs`; `ls` shares its probing warnings through `list::probed_warnings` |
+| Viewer log history and escape filter | `crates/timeshare-cli/src/view/history.rs` (`LogHistory`: `lines_from`, `lines_before`, `search`, `rebase`; positions are bytes in the rotated copy plus the current file; a line over `MAX_LINE` is cut into pieces, same cuts forward and backward) and `view/ansi.rs` (`styled`, `plain`: SGR stays, all else dropped); it reads through `LogSink::part_len` and `LogSink::read_part` with `LogPart` (`ports/logs.rs`); the sink contract is `log_parts_of_a_missing_log_are_empty` and two more `log_*` functions in `timeshare-app/src/testing/contract.rs`, run by `FakeLogs` and `FileLogSink`; `strip-ansi-escapes` stays for `logs` |
 | Ports (traits) and `Deps` | `crates/timeshare-app/src/ports/`, `crates/timeshare-app/src/deps.rs` (`Deps`, `Settings`) |
 | Errors and exit codes | `crates/timeshare-app/src/error.rs`: `AppError::exit_code`, `AppError::code` |
 | Env var names | `crates/timeshare-app/src/ports/session.rs`, module `env` |

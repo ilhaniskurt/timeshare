@@ -14,7 +14,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use timeshare_app::ports::logs::LogSink;
+use timeshare_app::ports::logs::{LogPart, LogSink};
 use timeshare_app::ports::store::StoreError;
 use timeshare_domain::ids::InstanceId;
 use timeshare_domain::time::Timestamp;
@@ -46,6 +46,13 @@ impl FileLogSink {
 
     fn rotated_path(&self, id: &InstanceId) -> Result<PathBuf, StoreError> {
         Ok(self.dir().join(format!("{}.log.1", safe_id(&id.0)?)))
+    }
+
+    fn part_path(&self, id: &InstanceId, part: LogPart) -> Result<PathBuf, StoreError> {
+        match part {
+            LogPart::Rotated => self.rotated_path(id),
+            LogPart::Current => self.log_path(id),
+        }
     }
 
     /// The newest modification time of the log and its rotated copy.
@@ -143,6 +150,34 @@ impl LogSink for FileLogSink {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
             Err(e) => Err(io_err(&path, e)),
         }
+    }
+
+    fn part_len(&self, id: &InstanceId, part: LogPart) -> Result<u64, StoreError> {
+        let path = self.part_path(id, part)?;
+        match fs::metadata(&path) {
+            Ok(meta) => Ok(meta.len()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(io_err(&path, e)),
+        }
+    }
+
+    fn read_part(
+        &self,
+        id: &InstanceId,
+        part: LogPart,
+        offset: u64,
+        max: usize,
+    ) -> Result<Vec<u8>, StoreError> {
+        let path = self.part_path(id, part)?;
+        let Some(mut file) = open_or_none(&path)? else {
+            return Ok(Vec::new());
+        };
+        let io = |e| io_err(&path, e);
+        file.seek(SeekFrom::Start(offset)).map_err(io)?;
+        let mut bytes = Vec::new();
+        let cap = (max as u64).min(READ_MAX);
+        file.take(cap).read_to_end(&mut bytes).map_err(io)?;
+        Ok(bytes)
     }
 
     fn rotate_if_large(&self, id: &InstanceId) -> Result<(), StoreError> {

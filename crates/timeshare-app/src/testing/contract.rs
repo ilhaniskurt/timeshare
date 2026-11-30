@@ -1,5 +1,6 @@
 use super::TestResult;
 use crate::ports::dev_runs::DevRunStore;
+use crate::ports::logs::{LogPart, LogSink};
 use crate::ports::store::{StateStore, StoreError, SupervisorRequest};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -249,5 +250,92 @@ fn bad_ids_are_refused(store: &dyn DevRunStore) -> TestResult {
         refused(store.delete(&project, &id), &what);
     }
     assert_eq!(store.list_all()?, vec![]);
+    Ok(())
+}
+
+const MIB: usize = 1024 * 1024;
+
+fn log_id(name: &str) -> InstanceId {
+    InstanceId(name.into())
+}
+
+/// A log that was never written has two empty parts, and reading them is not an error.
+#[track_caller]
+pub fn log_parts_of_a_missing_log_are_empty(sink: &dyn LogSink) -> TestResult {
+    let id = log_id("missing-log");
+    for part in [LogPart::Rotated, LogPart::Current] {
+        assert_eq!(sink.part_len(&id, part)?, 0);
+        assert_eq!(sink.read_part(&id, part, 0, 100)?, Vec::<u8>::new());
+        assert_eq!(sink.read_part(&id, part, 50, 100)?, Vec::<u8>::new());
+    }
+    Ok(())
+}
+
+/// After a rotation the old bytes are the rotated part and the current part starts again.
+/// `rotate` makes the sink rotate the log of the given id, whatever that takes.
+#[track_caller]
+pub fn log_rotated_part_is_readable_after_rotation(
+    sink: &dyn LogSink,
+    rotate: &dyn Fn(&InstanceId) -> TestResult,
+) -> TestResult {
+    let id = log_id("rotating-log");
+    sink.mark(&id, "one")?;
+    sink.mark(&id, "two")?;
+    assert_eq!(sink.part_len(&id, LogPart::Current)?, 8);
+    assert_eq!(sink.part_len(&id, LogPart::Rotated)?, 0);
+
+    rotate(&id)?;
+    let rotated = sink.part_len(&id, LogPart::Rotated)?;
+    assert!(rotated >= 8, "the rotated part holds the old log");
+    assert_eq!(sink.part_len(&id, LogPart::Current)?, 0);
+    assert_eq!(
+        sink.read_part(&id, LogPart::Rotated, 0, 8)?,
+        b"one\ntwo\n".to_vec()
+    );
+    assert_eq!(
+        sink.read_part(&id, LogPart::Rotated, 4, 4)?,
+        b"two\n".to_vec()
+    );
+
+    sink.mark(&id, "three")?;
+    assert_eq!(sink.part_len(&id, LogPart::Current)?, 6);
+    assert_eq!(
+        sink.read_part(&id, LogPart::Current, 0, 100)?,
+        b"three\n".to_vec()
+    );
+    assert_eq!(sink.part_len(&id, LogPart::Rotated)?, rotated);
+    Ok(())
+}
+
+/// One read returns at most 1 MiB and at most `max` bytes; past the end it is empty.
+#[track_caller]
+pub fn log_read_part_caps_at_one_mib(sink: &dyn LogSink) -> TestResult {
+    let id = log_id("big-log");
+    sink.mark(&id, &"z".repeat(MIB + 9))?;
+    let len = MIB as u64 + 10;
+    assert_eq!(sink.part_len(&id, LogPart::Current)?, len);
+
+    let first = sink.read_part(&id, LogPart::Current, 0, 2 * MIB)?;
+    assert_eq!(first.len(), MIB);
+    assert!(first.iter().all(|b| *b == b'z'));
+    let rest = sink.read_part(&id, LogPart::Current, MIB as u64, 2 * MIB)?;
+    assert_eq!(rest.len(), 10);
+    assert_eq!(rest.last(), Some(&b'\n'));
+    assert_eq!(
+        sink.read_part(&id, LogPart::Current, 0, 5)?,
+        b"zzzzz".to_vec()
+    );
+    assert_eq!(
+        sink.read_part(&id, LogPart::Current, len, 10)?,
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sink.read_part(&id, LogPart::Current, len + 99, 10)?,
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        sink.read_part(&id, LogPart::Current, 0, 0)?,
+        Vec::<u8>::new()
+    );
     Ok(())
 }
