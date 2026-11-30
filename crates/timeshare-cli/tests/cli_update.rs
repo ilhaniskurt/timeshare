@@ -49,6 +49,12 @@ fn cargo_install_line(world: &InstallWorld) -> String {
     )
 }
 
+/// `<prefix>V → V`: the fake cargo reinstalls this same binary, so the version stays.
+fn same_version(prefix: &str) -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    format!("{prefix}{v} → {v}")
+}
+
 fn stdout_of(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -144,7 +150,7 @@ fn update_check_json_envelope() -> TestResult {
     let env: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(env["ok"], true);
     assert_eq!(env["data"]["result"], "checked");
-    assert_eq!(env["data"]["version"], "0.1.0");
+    assert_eq!(env["data"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(env["data"]["running"], serde_json::json!([]));
     Ok(())
 }
@@ -176,7 +182,7 @@ fn update_yes_local_runs_cargo_then_reinstall() -> TestResult {
         ]
     );
     let text = stdout_of(&out);
-    assert!(text.contains("0.1.0 → 0.1.0"), "{text}");
+    assert!(text.contains(&same_version("")), "{text}");
     assert!(text.contains("restart Claude Code"), "{text}");
     assert!(
         stderr_of(&out).contains("building timeshare with cargo; this can take a minute"),
@@ -293,7 +299,7 @@ fn update_plugin_failure_after_binary_exits_20_with_the_rerun_command() -> TestR
     let out = update(&world, &["--yes"]).output()?;
     assert_eq!(out.status.code(), Some(20), "{}", stderr_of(&out));
     let text = stdout_of(&out);
-    assert!(text.contains("0.1.0 → 0.1.0"), "{text}");
+    assert!(text.contains(&same_version("")), "{text}");
     assert!(text.contains("no network"), "{text}");
     assert!(text.contains("timeshare update --plugin-only"), "{text}");
     Ok(())
@@ -370,6 +376,6 @@ fn update_without_claude_still_updates_binary() -> TestResult {
     assert_eq!(world.mutations(), [cargo_install_line(&world)]);
     let text = stdout_of(&out);
     assert!(text.contains("plugin: skipped ("), "{text}");
-    assert!(text.contains("binary: 0.1.0 → 0.1.0"), "{text}");
+    assert!(text.contains(&same_version("binary: ")), "{text}");
     Ok(())
 }

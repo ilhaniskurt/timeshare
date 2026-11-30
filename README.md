@@ -284,7 +284,8 @@ marketplace through `repository` in the root `Cargo.toml`. A fork sets its own U
 owner of `OWNER` counts as no repository.
 The six crates are also published to crates.io with `cargo publish --workspace` (cargo publishes
 them in dependency order). For a new version, change `version` in `[workspace.package]` and the
-`version` of each `timeshare-*` entry in `[workspace.dependencies]` together. Push the tag
+`version` of each `timeshare-*` entry in `[workspace.dependencies]` together, and `version` in
+`plugin/.claude-plugin/plugin.json` (a test checks that it matches). Push the tag
 `v<version>` before `cargo publish`: `setup` and `update` pin the plugin of a crates.io install
 to that tag.
 The aarch64 build is checked in CI only (the release workflow builds it); a local build needs

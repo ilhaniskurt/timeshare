@@ -2668,7 +2668,7 @@ dependencies = [
 
 [[package]]
 name = "timeshare-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "timeshare-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "assert_cmd",
  "axoupdater",
@@ -2707,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "timeshare-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -2718,7 +2718,7 @@ dependencies = [
 
 [[package]]
 name = "timeshare-infra"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fd-lock",
  "globset",
@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "timeshare-platform-linux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -2756,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "timeshare-runtimes"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "timeshare-app",

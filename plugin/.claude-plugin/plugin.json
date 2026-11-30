@@ -1,6 +1,6 @@
 {
   "name": "timeshare",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Share dev servers between Claude Code sessions",
   "license": "Apache-2.0"
 }
