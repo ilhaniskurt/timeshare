@@ -256,7 +256,7 @@ fn scrolling_up_asks_for_a_window_around_the_new_top() -> TestResult {
 fn to_start_jumps_to_position_zero_and_set_follow_returns_to_the_end() -> TestResult {
     let log = FakeLog::numbered(100);
     let mut pane = loaded(&log, 20, 3)?;
-    pane.to_start();
+    pane.jump_to_start();
     let request = want(&mut pane, false)?;
     assert_eq!(request.held.top, Some(LogPos(0)));
     pane.apply_page(log.serve(&request));
@@ -406,7 +406,7 @@ fn a_selection_does_not_resume_follow_by_scrolling_down() -> TestResult {
 fn a_scroll_before_the_page_of_a_jump_arrives_keeps_the_jump() -> TestResult {
     let log = FakeLog::numbered(100);
     let mut pane = loaded(&log, 20, 3)?;
-    pane.to_start();
+    pane.jump_to_start();
     pane.scroll(3);
     pane.scroll(-1);
     assert_eq!(pane.top_pos(), Some(LogPos(0)), "the jump is not lost");
@@ -438,7 +438,7 @@ fn an_arrow_with_the_cursor_outside_the_window_reveals_the_cursor_first() -> Tes
     let mut pane = loaded(&log, 20, 5)?;
     assert!(pane.begin_selection());
     let cursor = pane.selection().ok_or("no selection")?.0;
-    pane.to_start();
+    pane.jump_to_start();
     let request = want(&mut pane, false)?;
     pane.apply_page(log.serve(&request));
     assert!(pane.lines().iter().all(|l| l.line.pos != cursor));
@@ -609,7 +609,7 @@ fn selection_upwards_is_still_in_log_order() -> TestResult {
     let (text, _) = pane.copy_text().ok_or("nothing")?;
     assert_eq!(text, "line 0\nline 1");
     let mut pane = loaded(&log, 20, 3)?;
-    pane.to_start();
+    pane.jump_to_start();
     let request = want(&mut pane, false)?;
     pane.apply_page(log.serve(&request));
     pane.scroll(2);
@@ -700,7 +700,7 @@ fn answer_all(pane: &mut LogPane, log: &FakeLog, first: Option<PageRequest>) -> 
 fn a_jump_in_an_empty_log_with_a_scroll_asks_once() -> TestResult {
     let log = FakeLog::numbered(0);
     let mut pane = loaded(&log, 20, 4)?;
-    pane.to_start();
+    pane.jump_to_start();
     pane.scroll(-1);
     let first = want(&mut pane, false)?;
     assert_eq!(answer_all(&mut pane, &log, Some(first)), 1);
@@ -757,22 +757,22 @@ fn a_top_clamped_to_the_end_by_a_rotation_asks_once() -> TestResult {
 fn rows_that_wait_for_a_jump_are_dropped_by_follow_home_and_a_new_jump() -> TestResult {
     let log = FakeLog::numbered(100);
     let mut pane = loaded(&log, 20, 3)?;
-    pane.to_start();
+    pane.jump_to_start();
     pane.scroll(-1);
     pane.set_follow(true);
     let request = want(&mut pane, false)?;
     pane.apply_page(log.serve(&request));
     assert!(pane.follow(), "End after Home and Up leaves follow on");
 
-    pane.to_start();
+    pane.jump_to_start();
     pane.scroll(5);
-    pane.to_start();
+    pane.jump_to_start();
     let request = want(&mut pane, false)?;
     pane.apply_page(log.serve(&request));
     assert_eq!(screen(&pane, 20, 3), ["line 0", "line 1", "line 2"]);
 
     let mut pane = loaded(&log, 20, 3)?;
-    pane.to_start();
+    pane.jump_to_start();
     let first = pane.start_search("line 60", Dir::Forward);
     pane.scroll(7);
     pane.apply_found(log.search(&first));
@@ -786,7 +786,7 @@ fn rows_that_wait_for_a_jump_are_dropped_by_follow_home_and_a_new_jump() -> Test
 fn the_answer_for_an_older_top_does_not_take_the_jump_or_the_rows() -> TestResult {
     let log = FakeLog::numbered(100);
     let mut pane = loaded(&log, 20, 3)?;
-    pane.to_start();
+    pane.jump_to_start();
     let old = want(&mut pane, false)?;
     let found = pane.start_search("line 60", Dir::Forward);
     pane.apply_found(log.search(&found));

@@ -106,7 +106,7 @@ fn matched_clusters(clusters: &[(usize, String, Style)], needle: &str) -> Vec<bo
     marked
 }
 
-pub fn draw(buf: &mut Buffer, area: Rect, pane: &LogPane) {
+pub(crate) fn draw(buf: &mut Buffer, area: Rect, pane: &LogPane) {
     let area = buf.area.intersection(area);
     let visible = pane.visible(area.height);
     let needle = pane.needle().filter(|n| !n.is_empty());

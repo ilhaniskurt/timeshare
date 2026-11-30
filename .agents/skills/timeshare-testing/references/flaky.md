@@ -35,7 +35,7 @@ $S/load.sh stop                                      # ends after the current bu
 Put each failure in one class, and show the evidence (the kept log, a forced delay that makes
 it fail every time):
 
-- **Product defect.** A real race or missed wake-up in the supervisor, `dev up`, readiness or
+- **Product defect.** A real race or missed wake-up in the supervisor, `dev up`, the `view` edge, readiness or
   stop path. Write a deterministic test that fails, then fix the product. Earlier examples:
   - SIGUSR1 arrived between `exec` and handler setup and killed the supervisor. Fix: block
     SIGUSR1 between fork and exec.

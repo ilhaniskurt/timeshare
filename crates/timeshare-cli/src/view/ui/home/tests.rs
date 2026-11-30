@@ -238,7 +238,7 @@ fn home_with_something_running_does_not_list_the_profiles() -> TestResult {
 
 #[test]
 fn home_shows_config_error() -> TestResult {
-    let mut model = Model::new(std::path::PathBuf::from(HERE), (100, 24), at(0));
+    let mut model = Model::new((100, 24), at(0));
     model.update(Msg::View(Err(AppError::Config(ConfigError::message(
         "bad toml".into(),
     )))));

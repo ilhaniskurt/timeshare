@@ -12,7 +12,7 @@ use timeshare_domain::ids::{InstanceId, ServiceName};
 use timeshare_domain::instance::InstanceState;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TabId {
+pub(crate) enum TabId {
     Home,
     /// The slot of a service of this checkout. It can show an instance of another checkout.
     Here(ServiceName),
@@ -20,18 +20,18 @@ pub enum TabId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Tab {
-    pub id: TabId,
+pub(crate) struct Tab {
+    pub(crate) id: TabId,
     /// `None` for Home, and for a slot that a dev run plans and that has no instance yet.
-    pub instance: Option<InstanceId>,
-    pub name: String,
-    pub service: Option<ServiceName>,
+    pub(crate) instance: Option<InstanceId>,
+    pub(crate) name: String,
+    pub(crate) service: Option<ServiceName>,
     /// The instance wrote output while the tab was not selected.
-    pub unread: bool,
+    pub(crate) unread: bool,
     /// The instance crashed while the tab was not selected.
-    pub crash_unseen: bool,
+    pub(crate) crash_unseen: bool,
     /// The instance is no longer in the view.
-    pub gone: bool,
+    pub(crate) gone: bool,
 }
 
 impl Tab {
@@ -81,7 +81,7 @@ impl Live<'_> {
 
 /// The tabs, in order; the first is Home.
 #[derive(Debug)]
-pub struct Tabs {
+pub(crate) struct Tabs {
     list: Vec<Tab>,
     /// The tabs of this checkout, after Home.
     here_count: usize,
@@ -102,7 +102,7 @@ impl Default for Tabs {
 }
 
 impl Tabs {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             list: vec![Tab::home()],
             here_count: 0,
@@ -114,38 +114,35 @@ impl Tabs {
         }
     }
 
-    pub fn tabs(&self) -> &[Tab] {
+    pub(crate) fn tabs(&self) -> &[Tab] {
         &self.list
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.list.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.list.is_empty()
-    }
-
-    pub fn get(&self, index: usize) -> Option<&Tab> {
+    pub(crate) fn get(&self, index: usize) -> Option<&Tab> {
         self.list.get(index)
     }
 
-    pub fn selected(&self) -> usize {
+    pub(crate) fn selected(&self) -> usize {
         self.selected
     }
 
     /// The index of the first tab after `┊`; the tab count when there is none.
-    pub fn split(&self) -> usize {
+    pub(crate) fn split(&self) -> usize {
         1 + self.here_count
     }
 
     /// The last row of the instance of tab `index`; it stays after the instance is gone.
-    pub fn row(&self, index: usize) -> Option<&InstanceRow> {
+    pub(crate) fn row(&self, index: usize) -> Option<&InstanceRow> {
         self.rows.get(self.list.get(index)?.instance.as_ref()?)
     }
 
     /// Selects tab `index` and clears its marks. `false` when there is no such tab.
-    pub fn select(&mut self, index: usize) -> bool {
+    pub(crate) fn select(&mut self, index: usize) -> bool {
         if index >= self.list.len() {
             return false;
         }
@@ -165,7 +162,7 @@ impl Tabs {
     }
 
     /// The index after (`forward`) or before the selected tab, around all tabs.
-    pub fn step(&self, forward: bool) -> usize {
+    pub(crate) fn step(&self, forward: bool) -> usize {
         let n = self.list.len();
         if forward {
             (self.selected + 1) % n
@@ -177,7 +174,7 @@ impl Tabs {
     /// Takes the end offsets of the logs. A tab that is not selected and whose log end
     /// changed (a shorter log is a rotation) has unread output. The first end of a log, and
     /// the first one after the tab was left, is only the baseline.
-    pub fn note_log_ends(&mut self, ends: &BTreeMap<InstanceId, u64>) {
+    pub(crate) fn note_log_ends(&mut self, ends: &BTreeMap<InstanceId, u64>) {
         for (index, tab) in self.list.iter_mut().enumerate() {
             let Some(id) = &tab.instance else { continue };
             let Some(&end) = ends.get(id) else { continue };
@@ -196,7 +193,7 @@ impl Tabs {
     /// gets a tab of its own; a slot is filled from a running dev run or, when the viewer
     /// opens, from a held instance of another checkout; no tab moves, except that a new tab
     /// of this checkout goes before `┊` and moves the ones after it.
-    pub fn sync(&mut self, view: &ProjectView) {
+    pub(crate) fn sync(&mut self, view: &ProjectView) {
         let live = live_rows(view);
         let first = !self.opened;
         self.opened = true;

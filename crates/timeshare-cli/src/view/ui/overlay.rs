@@ -21,7 +21,7 @@ const BOX_MAX: u16 = 100;
 const SEARCH_HINT: &str = "Enter search · Esc cancel";
 
 /// Draws the overlay of `model`: boxes in `body`, the search box on the `footer` row.
-pub fn draw(frame: &mut Frame<'_>, body: Rect, footer: Rect, model: &Model) {
+pub(crate) fn draw(frame: &mut Frame<'_>, body: Rect, footer: Rect, model: &Model) {
     match model.overlay() {
         Overlay::None => {}
         Overlay::Search(text) => search_box(frame, footer, text),

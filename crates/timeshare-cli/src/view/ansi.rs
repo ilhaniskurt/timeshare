@@ -10,14 +10,14 @@ const TAB: usize = 8;
 
 /// A run of text in one style.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Piece {
-    pub text: String,
-    pub style: Style,
+pub(crate) struct Piece {
+    pub(crate) text: String,
+    pub(crate) style: Style,
 }
 
 /// The pieces of one line, from the default style. A piece is never empty, and two
 /// neighbours never share a style. A line without text has no pieces.
-pub fn styled(line: &[u8]) -> Vec<Piece> {
+pub(crate) fn styled(line: &[u8]) -> Vec<Piece> {
     if is_printable_ascii(line) {
         return if line.is_empty() {
             Vec::new()
@@ -37,7 +37,7 @@ pub fn styled(line: &[u8]) -> Vec<Piece> {
 }
 
 /// The text of [`styled`] without the styles.
-pub fn plain(line: &[u8]) -> String {
+pub(crate) fn plain(line: &[u8]) -> String {
     if is_printable_ascii(line) {
         return String::from_utf8_lossy(line).into_owned();
     }

@@ -1,0 +1,340 @@
+//! The binary on a pty, with a terminal emulation of what it draws.
+//!
+//! The binary runs through a wrapper that reparents it (out from under any `claude`
+//! ancestor of the test run, as in `detached`) and makes the pty its controlling terminal.
+//! The wrapper writes the pid of the binary and its exit code into files. The test holds
+//! the master side: it reads on a thread into a `vt100` screen and writes the keys.
+
+use super::detached::{Detached, Seen};
+use super::wait_for;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::pty::openpty;
+use nix::sys::termios::{Termios, tcgetattr};
+use std::fs;
+use std::num::NonZeroU16;
+use std::os::fd::{AsFd, OwnedFd};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use timeshare_app::testing::TestResult;
+
+/// The size of the screen of a test: columns and rows.
+pub(crate) const SIZE: (u16, u16) = (100, 30);
+/// How long a text may take to show.
+pub(crate) const SHOW: Duration = Duration::from_secs(20);
+
+pub(crate) const CTRL_Q: &[u8] = b"\x11";
+pub(crate) const CTRL_C: &[u8] = b"\x03";
+pub(crate) const ENTER: &[u8] = b"\r";
+
+/// `python3 -I -c SCRIPT <dir> pty <binary> <args…>`: forks, and the parent exits at once.
+/// The child waits until it is reparented, takes the terminal on its stdin as its own,
+/// starts the binary, writes its pid to `<dir>/pid` and, when it ends, its code to
+/// `<dir>/code` (negative: the signal that ended it).
+const SCRIPT: &str = r#"
+import fcntl, os, subprocess, sys, termios, time
+d, argv = sys.argv[1], sys.argv[3:]
+parent = os.getpid()
+if os.fork():
+    os._exit(0)
+while os.getppid() == parent:
+    time.sleep(0.005)
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(argv)
+with open(d + "/pid.tmp", "w") as f:
+    f.write(str(p.pid))
+os.rename(d + "/pid.tmp", d + "/pid")
+rc = p.wait()
+with open(d + "/code.tmp", "w") as f:
+    f.write(str(rc))
+os.rename(d + "/code.tmp", d + "/code")
+"#;
+
+nix::ioctl_write_ptr_bad!(set_window_size, libc::TIOCSWINSZ, libc::winsize);
+
+/// What the binary drew: every byte, and the screen they make.
+struct Term {
+    raw: Vec<u8>,
+    parser: vt100::Parser,
+}
+
+fn size_of(columns: u16, rows: u16) -> TestResult<(NonZeroU16, NonZeroU16)> {
+    let rows = NonZeroU16::new(rows).ok_or("a screen with no rows")?;
+    let columns = NonZeroU16::new(columns).ok_or("a screen with no columns")?;
+    Ok((rows, columns))
+}
+
+/// A running binary on a pty. Dropping it kills the binary if it still runs, only while it
+/// is the process that was seen.
+pub(crate) struct Pty {
+    master: OwnedFd,
+    /// Kept open: the master reads no hang-up, and the settings of the pty stay readable.
+    _slave: OwnedFd,
+    term: Arc<Mutex<Term>>,
+    stop: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+    dir: TempDir,
+    started: Instant,
+    initial: Termios,
+}
+
+impl Pty {
+    /// Starts `args` as a human of `world` on a screen of [`SIZE`]. `env` is added to the
+    /// clean environment; `TERM` is set.
+    #[track_caller]
+    pub(crate) fn start(world: &Detached, args: &[&str], env: &[(&str, &str)]) -> TestResult<Self> {
+        Self::start_in(world, args, env, SIZE)
+    }
+
+    #[track_caller]
+    pub(crate) fn start_in(
+        world: &Detached,
+        args: &[&str],
+        env: &[(&str, &str)],
+        (columns, rows): (u16, u16),
+    ) -> TestResult<Self> {
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pty = openpty(Some(&size), None)?;
+        let initial = tcgetattr(&pty.master)?;
+        let dir = TempDir::new_in(world.home.path())?;
+        let mut cmd = world.command_with(SCRIPT, "pty", args, dir.path());
+        cmd.env("TERM", "xterm-256color").envs(env.iter().copied());
+        cmd.stdin(Stdio::from(pty.slave.try_clone()?))
+            .stdout(Stdio::from(pty.slave.try_clone()?))
+            .stderr(Stdio::from(pty.slave.try_clone()?));
+        let started = Instant::now();
+        if !cmd.status()?.success() {
+            return Err(format!("{args:?} did not start").into());
+        }
+        let (rows, cols) = size_of(columns, rows)?;
+        let term = Arc::new(Mutex::new(Term {
+            raw: Vec::new(),
+            parser: vt100::Parser::new(rows, cols, 0),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (master, term, stop) = (
+                pty.master.try_clone()?,
+                Arc::clone(&term),
+                Arc::clone(&stop),
+            );
+            std::thread::spawn(move || read_loop(&master, &term, &stop))
+        };
+        Ok(Self {
+            master: pty.master,
+            _slave: pty.slave,
+            term,
+            stop,
+            reader: Some(reader),
+            dir,
+            started,
+            initial,
+        })
+    }
+
+    fn term(&self) -> MutexGuard<'_, Term> {
+        self.term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The text of the screen, rows joined with a newline.
+    pub(crate) fn screen(&self) -> String {
+        self.term().parser.screen().contents()
+    }
+
+    /// The text of row `row` of the screen.
+    pub(crate) fn row(&self, row: u16) -> String {
+        let term = self.term();
+        let (_, columns) = term.parser.screen().size();
+        term.parser
+            .screen()
+            .rows(0, columns.get())
+            .nth(usize::from(row))
+            .unwrap_or_default()
+    }
+
+    /// Everything the binary wrote, as bytes.
+    pub(crate) fn raw(&self) -> Vec<u8> {
+        self.term().raw.clone()
+    }
+
+    /// What the emulation says of the modes: (alternate screen, cursor hidden, mouse
+    /// reporting on).
+    pub(crate) fn modes(&self) -> (bool, bool, bool) {
+        let term = self.term();
+        let screen = term.parser.screen();
+        (
+            screen.alternate_screen(),
+            screen.hide_cursor(),
+            screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
+        )
+    }
+
+    /// Sends `bytes` as typed.
+    #[track_caller]
+    pub(crate) fn send(&self, bytes: &[u8]) -> TestResult {
+        let mut left = bytes;
+        while !left.is_empty() {
+            let n = nix::unistd::write(&self.master, left)?;
+            left = &left[n..];
+        }
+        Ok(())
+    }
+
+    /// Waits until `ready` is true of the text of the screen, and fails with the screen.
+    #[track_caller]
+    pub(crate) fn wait_until(
+        &self,
+        what: &str,
+        limit: Duration,
+        ready: impl Fn(&str) -> bool,
+    ) -> TestResult {
+        if wait_for(limit, || ready(&self.screen())) {
+            return Ok(());
+        }
+        Err(format!(
+            "no {what} on the screen after {limit:?}\n{}\n-- the last bytes: {:?}",
+            self.screen(),
+            String::from_utf8_lossy(&tail(&self.raw(), 400))
+        )
+        .into())
+    }
+
+    /// Waits until `text` is on the screen.
+    #[track_caller]
+    pub(crate) fn wait_text(&self, text: &str) -> TestResult {
+        self.wait_until(text, SHOW, |screen| screen.contains(text))
+    }
+
+    /// How long ago the binary was started.
+    pub(crate) fn since_start(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// The settings of the terminal before the binary started.
+    pub(crate) fn initial_termios(&self) -> &Termios {
+        &self.initial
+    }
+
+    /// The settings of the terminal.
+    #[track_caller]
+    pub(crate) fn termios(&self) -> TestResult<Termios> {
+        Ok(tcgetattr(&self.master)?)
+    }
+
+    /// Gives the terminal the size `columns` x `rows`.
+    #[track_caller]
+    pub(crate) fn resize(&self, columns: u16, rows: u16) -> TestResult {
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let (r, c) = size_of(columns, rows)?;
+        // SAFETY: the master is open and `size` is a valid `winsize`.
+        unsafe {
+            set_window_size(
+                std::os::fd::AsRawFd::as_raw_fd(&self.master),
+                &raw const size,
+            )
+        }?;
+        self.term().parser.screen_mut().set_size(r, c);
+        Ok(())
+    }
+
+    /// The binary as it is now, or `None` when it has ended.
+    #[track_caller]
+    pub(crate) fn process(&self) -> TestResult<Seen> {
+        let file = self.dir.path().join("pid");
+        if !wait_for(SHOW, || file.exists()) {
+            return Err("the binary did not start".into());
+        }
+        let pid: u32 = fs::read_to_string(file)?.trim().parse()?;
+        Ok(Seen::of(pid).ok_or("the binary is gone")?)
+    }
+
+    /// Sends the signal `name` (`TERM`, `HUP`) to the binary, while it is the process that
+    /// was seen.
+    #[track_caller]
+    pub(crate) fn signal(&self, name: &str) -> TestResult {
+        if !self.process()?.signal(name, false)? {
+            return Err(format!("the binary is gone before SIG{name}").into());
+        }
+        Ok(())
+    }
+
+    /// Waits for the end of the binary and returns its exit code (negative: a signal).
+    #[track_caller]
+    pub(crate) fn exit_code(&self, limit: Duration) -> TestResult<i32> {
+        let file = self.dir.path().join("code");
+        if !wait_for(limit, || file.exists()) {
+            return Err(format!("the binary did not end\n{}", self.screen()).into());
+        }
+        Ok(fs::read_to_string(file)?.trim().parse()?)
+    }
+
+    /// The binary has ended.
+    pub(crate) fn ended(&self) -> bool {
+        self.dir.path().join("code").exists()
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        if !self.ended()
+            && let Ok(seen) = self.process()
+        {
+            seen.kill_now();
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(reader) = self.reader.take()
+            && reader.join().is_err()
+        {
+            eprintln!("the pty reader panicked");
+        }
+    }
+}
+
+fn read_loop(master: &OwnedFd, term: &Mutex<Term>, stop: &AtomicBool) {
+    let mut buf = [0_u8; 8192];
+    while !stop.load(Ordering::Relaxed) {
+        let mut fds = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
+        if !matches!(poll(&mut fds, PollTimeout::from(20_u8)), Ok(n) if n > 0) {
+            continue;
+        }
+        let Ok(n) = nix::unistd::read(master, &mut buf) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        let mut term = term
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        term.raw.extend_from_slice(&buf[..n]);
+        term.parser.process(&buf[..n]);
+    }
+}
+
+/// The last `n` bytes of `bytes`.
+pub(crate) fn tail(bytes: &[u8], n: usize) -> Vec<u8> {
+    bytes[bytes.len().saturating_sub(n)..].to_vec()
+}
+
+/// The position of the last `needle` in `haystack`.
+pub(crate) fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}

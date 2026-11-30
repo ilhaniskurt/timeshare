@@ -41,7 +41,7 @@ const BOTTOM_LABEL: usize = 11;
 
 /// Where the panel of the tab is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Panel {
+pub(crate) enum Panel {
     None,
     /// At the right, with its rule in the first column.
     Side(Rect),
@@ -54,16 +54,16 @@ pub enum Panel {
 
 /// The parts of the body of a process tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Areas {
-    pub failure: Rect,
-    pub log: Rect,
-    pub panel: Panel,
+pub(crate) struct Areas {
+    pub(crate) failure: Rect,
+    pub(crate) log: Rect,
+    pub(crate) panel: Panel,
 }
 
 /// The parts of `body` for a tab of a screen `screen_height` rows high. The panel is only
 /// for a tab with an instance. The failure text takes up to half of the log area when a log
 /// follows it, and the whole area when the tab has no instance.
-pub fn areas(
+pub(crate) fn areas(
     body: Rect,
     screen_height: u16,
     has_instance: bool,
@@ -138,7 +138,7 @@ fn detail_lines(failure: &DevRunFailure, with_log: bool) -> Vec<String> {
 /// The text of a failed dev run: the message, the detail, and the hint commands once. At
 /// most `cap` rows. When something is left out, the block ends with `…`: the message and the
 /// hints are kept as far as the rows go, and the detail gives way first.
-pub fn failure_lines(
+pub(crate) fn failure_lines(
     failure: &DevRunFailure,
     limit: u16,
     cap: usize,
@@ -190,7 +190,7 @@ fn ellipsis_end(line: Line<'static>, limit: u16) -> Line<'static> {
 }
 
 /// The tab at `body`: the screen is `screen_height` rows high.
-pub fn draw(frame: &mut Frame<'_>, body: Rect, screen_height: u16, model: &Model) {
+pub(crate) fn draw(frame: &mut Frame<'_>, body: Rect, screen_height: u16, model: &Model) {
     let index = model.selected();
     let Some(tab) = model.tabs().get(index) else {
         return;
@@ -258,7 +258,7 @@ fn names(list: &[ServiceName]) -> String {
 
 /// The path of a checkout: `primary checkout`, the path below the primary one, or the
 /// absolute path.
-pub fn checkout_text(view: &ProjectView, root: &Path, is_primary: bool) -> String {
+pub(crate) fn checkout_text(view: &ProjectView, root: &Path, is_primary: bool) -> String {
     if is_primary {
         return "primary checkout".to_owned();
     }

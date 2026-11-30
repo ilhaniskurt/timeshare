@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// What the keys mean now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
+pub(crate) enum Mode {
     Normal,
     /// The search box is open: characters type.
     Input,
@@ -17,7 +17,7 @@ pub enum Mode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Intent {
+pub(crate) enum Intent {
     /// `q` and Ctrl+C.
     Quit,
     /// `Q` and Ctrl+Q.
@@ -52,9 +52,9 @@ pub enum Intent {
 }
 
 /// One row of the help screen.
-pub struct HelpRow {
-    pub keys: &'static str,
-    pub action: &'static str,
+pub(crate) struct HelpRow {
+    pub(crate) keys: &'static str,
+    pub(crate) action: &'static str,
 }
 
 const fn help(keys: &'static str, action: &'static str) -> HelpRow {
@@ -62,7 +62,7 @@ const fn help(keys: &'static str, action: &'static str) -> HelpRow {
 }
 
 /// The keys, in the order of spec 7.5.
-pub const HELP: &[HelpRow] = &[
+pub(crate) const HELP: &[HelpRow] = &[
     help(
         "0-9  \u{2190}  \u{2192}",
         "Tabs (above 9 only the arrows or a click)",
@@ -90,7 +90,7 @@ pub const HELP: &[HelpRow] = &[
 
 /// The intent of `key` in `mode`. Ctrl+C and Ctrl+Q act in every mode; a key release and an
 /// Alt key do nothing.
-pub fn intent(key: KeyEvent, mode: Mode) -> Option<Intent> {
+pub(crate) fn intent(key: KeyEvent, mode: Mode) -> Option<Intent> {
     if key.kind == KeyEventKind::Release {
         return None;
     }

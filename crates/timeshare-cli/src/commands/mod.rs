@@ -20,6 +20,7 @@ mod stop;
 mod sweep;
 pub(crate) mod up;
 mod update;
+mod view;
 
 use crate::args::{Global, UserCommand};
 use crate::output::{Done, emit, emit_failed_report, emit_with};
@@ -188,6 +189,7 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
         UserCommand::Report { since, project } => report::run(&ctx, since, project),
         UserCommand::Init => init::run(&ctx),
         UserCommand::Schema => schema::run(&ctx),
+        UserCommand::View => view::run(&ctx),
     }
 }
 

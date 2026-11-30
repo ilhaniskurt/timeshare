@@ -3,12 +3,12 @@
 //! `pane_size` are the one place that says how big each part is, for the model as well as
 //! for the drawing.
 
-pub mod home;
-pub mod log;
-pub mod overlay;
-pub mod process;
-pub mod tab_bar;
-pub mod text;
+pub(crate) mod home;
+pub(crate) mod log;
+pub(crate) mod overlay;
+pub(crate) mod process;
+pub(crate) mod tab_bar;
+pub(crate) mod text;
 
 #[cfg(test)]
 mod support;
@@ -26,25 +26,25 @@ use timeshare_domain::dev_run::DevRunFailure;
 use timeshare_domain::instance::InstanceState;
 
 /// From this width the info panel of a process is at the right, else at the bottom.
-pub const SIDE_PANEL_MIN: u16 = 110;
+pub(crate) const SIDE_PANEL_MIN: u16 = 110;
 
 /// The right side of the footer.
 const FOOTER_RIGHT: &str = "q quit · ^Q leave + quit";
 
 /// The parts of the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Areas {
-    pub tabs: Rect,
-    pub top_rule: Rect,
-    pub body: Rect,
-    pub bottom_rule: Rect,
-    pub footer: Rect,
+pub(crate) struct Areas {
+    pub(crate) tabs: Rect,
+    pub(crate) top_rule: Rect,
+    pub(crate) body: Rect,
+    pub(crate) bottom_rule: Rect,
+    pub(crate) footer: Rect,
 }
 
 /// The parts of a screen of `size`. On a small screen the footer and the rules go first:
 /// the tab bar has the first row, the footer the last one, the rules need three rows of body
 /// together.
-pub fn areas((width, height): (u16, u16)) -> Areas {
+pub(crate) fn areas((width, height): (u16, u16)) -> Areas {
     let tabs_h = height.min(1);
     let left = height - tabs_h;
     let footer_h = left.min(1);
@@ -62,7 +62,7 @@ pub fn areas((width, height): (u16, u16)) -> Areas {
 
 /// The size of the log area of a process tab on a screen of `size`: `has_instance` is for a
 /// tab that shows an instance (it has the panel), `failure` is the failure text above the log.
-pub fn pane_size(
+pub(crate) fn pane_size(
     size: (u16, u16),
     has_instance: bool,
     failure: Option<&DevRunFailure>,
@@ -73,7 +73,7 @@ pub fn pane_size(
 }
 
 /// Draws the screen and returns where the tabs are.
-pub fn draw(frame: &mut Frame<'_>, model: &Model) -> HitMap {
+pub(crate) fn draw(frame: &mut Frame<'_>, model: &Model) -> HitMap {
     let screen = frame.area();
     let a = areas((screen.width, screen.height));
     let hits = tab_bar::draw(frame, a.tabs, model);

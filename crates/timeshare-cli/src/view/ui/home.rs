@@ -33,7 +33,7 @@ const PROFILE_NAME_MAX: usize = 20;
 /// How many failed dev runs Home lists.
 const FAILED_SHOWN: usize = 3;
 
-pub fn draw(frame: &mut Frame<'_>, body: Rect, model: &Model) {
+pub(crate) fn draw(frame: &mut Frame<'_>, body: Rect, model: &Model) {
     let lines = lines(model, body.width);
     let start = model
         .home_scroll()
@@ -46,7 +46,7 @@ pub fn draw(frame: &mut Frame<'_>, body: Rect, model: &Model) {
 }
 
 /// How far Home scrolls: its lines minus the rows of the body.
-pub fn max_scroll(model: &Model) -> usize {
+pub(crate) fn max_scroll(model: &Model) -> usize {
     let (columns, rows) = model.size();
     let body = crate::view::ui::areas((columns, rows)).body;
     lines(model, columns)
@@ -55,7 +55,7 @@ pub fn max_scroll(model: &Model) -> usize {
 }
 
 /// Every line of Home for a body `limit` columns wide; a line that is longer ends with `…`.
-pub fn lines(model: &Model, limit: u16) -> Vec<Line<'static>> {
+pub(crate) fn lines(model: &Model, limit: u16) -> Vec<Line<'static>> {
     let Some(view) = model.view() else {
         return match model.warning() {
             Some(text) => warning_lines(text, limit),

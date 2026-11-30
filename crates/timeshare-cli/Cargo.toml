@@ -48,5 +48,8 @@ tempfile = { workspace = true }
 proptest = { workspace = true }
 toml = { workspace = true }
 timeshare-app = { workspace = true, features = ["testing"] }
+nix = { workspace = true, features = ["term", "poll", "ioctl"] }
+libc = { workspace = true }
+vt100 = { workspace = true }
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process"] }

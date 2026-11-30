@@ -121,7 +121,7 @@ pub(super) fn render(model: &Model, width: u16, height: u16) -> TestResult<Shot>
 
 /// A model of `size` that has read `view`.
 pub(super) fn model_of(view: ProjectView, size: (u16, u16)) -> Model {
-    let mut model = Model::new(PathBuf::from(HERE), size, at(0));
+    let mut model = Model::new(size, at(0));
     model.update(Msg::View(Ok(snapshot(view))));
     model
 }

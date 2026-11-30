@@ -4,7 +4,6 @@ use crate::view::fixtures::*;
 use crate::view::model::Msg;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use proptest::prelude::*;
-use std::path::PathBuf;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
 use timeshare_app::testing::TestResult;
@@ -15,7 +14,7 @@ use timeshare_domain::resolution::Mode as ResolveMode;
 
 #[test]
 fn first_frame_without_data_shows_home_and_loading() -> TestResult {
-    let model = Model::new(PathBuf::from(HERE), (80, 24), at(0));
+    let model = Model::new((80, 24), at(0));
     let shot = render(&model, 80, 24)?;
     assert!(shot.has("0 Home"), "{}", shot.text());
     assert!(shot.has("loading…"), "{}", shot.text());

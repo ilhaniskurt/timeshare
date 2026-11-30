@@ -82,6 +82,8 @@ crossterm = "0.29"
 # exact: ratatui 0.30.2, the newest release at least two weeks old; the crossterm backend uses crossterm 0.29
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 vte = "0.14"
+# exact: the pty tests parse the output of the viewer with it (published 2026-10-19)
+vt100 = "=0.18.1"
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

@@ -13,6 +13,7 @@
 
 pub(crate) mod detached;
 pub(crate) mod install;
+pub(crate) mod pty;
 
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};

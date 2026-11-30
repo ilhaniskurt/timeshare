@@ -18,7 +18,7 @@ struct Label {
 }
 
 /// The tab bar in `area`; the hit map has the columns of the tabs that are visible.
-pub fn draw(frame: &mut Frame<'_>, area: Rect, model: &Model) -> HitMap {
+pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, model: &Model) -> HitMap {
     let tabs = model.tabs();
     let labels: Vec<Label> = tabs
         .tabs()

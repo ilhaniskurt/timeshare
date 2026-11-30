@@ -33,6 +33,7 @@ use-case tests written together with the code, with no RED run.
   `hook`, `instances`, `only`, `processes`) and `Session` (`new`, `anchor_pid`, `crash`): the
   e2e world. `Project` cleans up its processes on drop.
 - `wait_for` / `try_wait_for`: wait for a condition, not for a fixed time.
+- `support::pty::Pty` (`tests/support/pty.rs`, used by `view_pty.rs`): the binary on a pty (100x30), started through the wrapper of `support::detached` (so a `claude` ancestor of the test run does not make it an agent). `wait_text`/`wait_until` poll the `vt100` screen of everything it wrote, `send` types bytes (a lone Esc must be followed by a wait before the next key, or it reads as Alt+key), `signal` sends a signal while the pid is the one seen, `exit_code` waits for the end, `termios` and `modes` show whether the terminal was restored. Assert on text that is drawn and stays: the screen is the emulation of ratatui's diffs, not a log.
 - `link_node_modules(src, checkout)`: reuse `fixtures/vite-min/node_modules` in a copy.
 
 ## Traps from earlier sessions

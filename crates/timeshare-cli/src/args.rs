@@ -194,6 +194,9 @@ pub(crate) enum UserCommand {
         #[arg(allow_hyphen_values = true)]
         id: String,
     },
+    /// Watch this project's processes, sessions and logs in a fullscreen viewer (humans
+    /// only; needs a terminal).
+    View,
 }
 
 /// The harnesses `setup` knows.
@@ -235,6 +238,7 @@ impl UserCommand {
             Self::Update(_) => "update",
             Self::Init => "init",
             Self::Schema => "schema",
+            Self::View => "view",
         }
     }
 }

@@ -26,7 +26,7 @@ use timeshare_app::ports::store::StoreError;
 use timeshare_domain::ids::InstanceId;
 
 /// The most bytes in one [`HistoryLine`].
-pub const MAX_LINE: usize = 16 * 1024;
+pub(crate) const MAX_LINE: usize = 16 * 1024;
 /// The distance between two cuts of a long line. A cut moves back at most 3 bytes.
 const CUT_STEP: u64 = MAX_LINE as u64 - 3;
 const CHUNK: usize = 64 * 1024;
@@ -40,18 +40,18 @@ const GIVE_UP_REFRESHES: u32 = 50;
 
 /// A byte position in the rotated copy followed by the current file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LogPos(pub u64);
+pub(crate) struct LogPos(pub u64);
 
 /// One line, or one piece of a long line, without its line end.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HistoryLine {
-    pub pos: LogPos,
-    pub bytes: Vec<u8>,
+pub(crate) struct HistoryLine {
+    pub(crate) pos: LogPos,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// What a refresh found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
+pub(crate) enum Change {
     Same,
     Grew,
     /// Positions held from before must go through [`LogHistory::rebase`].
@@ -60,14 +60,14 @@ pub enum Change {
 
 /// The direction of a search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dir {
+pub(crate) enum Dir {
     Back,
     Forward,
 }
 
 /// The history of one log, as of the last refresh. It reads through the log port, so it
 /// can move to a worker thread.
-pub struct LogHistory {
+pub(crate) struct LogHistory {
     logs: Arc<dyn LogSink>,
     id: InstanceId,
     rotated: u64,
@@ -113,7 +113,7 @@ fn boundary_back(window: &[u8]) -> usize {
 }
 
 impl LogHistory {
-    pub fn open(deps: &Deps, id: &InstanceId) -> Result<Self, AppError> {
+    pub(crate) fn open(deps: &Deps, id: &InstanceId) -> Result<Self, AppError> {
         let mut history = Self {
             logs: Arc::clone(&deps.logs),
             id: id.clone(),
@@ -157,7 +157,7 @@ impl LogHistory {
     /// A rotation that leaves the rotated copy at its size, with a current file that grew
     /// past its old size before the refresh, is not seen. While a rotation is under way,
     /// reads over the old boundary can fail or end early; that ends with the state.
-    pub fn refresh(&mut self) -> Result<Change, AppError> {
+    pub(crate) fn refresh(&mut self) -> Result<Change, AppError> {
         let (rotated, current) = self.sizes()?;
         if current < self.current {
             return Ok(self.take(rotated, current, 0));
@@ -207,7 +207,7 @@ impl LogHistory {
     /// file is the rotated copy, and after a copy that failed or was replaced it follows
     /// the new copy. A position in the old rotated copy is gone with it and goes to
     /// [`Self::start`].
-    pub fn rebase(&self, pos: LogPos) -> LogPos {
+    pub(crate) fn rebase(&self, pos: LogPos) -> LogPos {
         let moved = if pos.0 < self.shift {
             0
         } else {
@@ -216,11 +216,15 @@ impl LogHistory {
         LogPos(moved.min(self.end().0))
     }
 
-    pub fn start(&self) -> LogPos {
+    #[expect(
+        clippy::unused_self,
+        reason = "the start is always 0; the method stands beside `end` so that callers read both off the history"
+    )]
+    pub(crate) fn start(&self) -> LogPos {
         LogPos(0)
     }
 
-    pub fn end(&self) -> LogPos {
+    pub(crate) fn end(&self) -> LogPos {
         LogPos(self.total())
     }
 
@@ -230,7 +234,7 @@ impl LogHistory {
 
     /// Up to `n` lines from `from`, which is `start`, `end`, or the position of a line
     /// that this history returned. The last line may have no line end yet.
-    pub fn lines_from(&self, from: LogPos, n: usize) -> Result<Vec<HistoryLine>, AppError> {
+    pub(crate) fn lines_from(&self, from: LogPos, n: usize) -> Result<Vec<HistoryLine>, AppError> {
         let mut lines = Vec::new();
         if n == 0 {
             return Ok(lines);
@@ -247,7 +251,11 @@ impl LogHistory {
 
     /// The `n` lines before `before`, in the order of the log. `before` is `end` or the
     /// position of a line that this history returned.
-    pub fn lines_before(&self, before: LogPos, n: usize) -> Result<Vec<HistoryLine>, AppError> {
+    pub(crate) fn lines_before(
+        &self,
+        before: LogPos,
+        n: usize,
+    ) -> Result<Vec<HistoryLine>, AppError> {
         let mut lines = Vec::new();
         if n == 0 {
             return Ok(lines);
@@ -266,7 +274,12 @@ impl LogHistory {
     /// The position of the first line after `from` (or before it, for [`Dir::Back`]) whose
     /// text has `needle`. The compare ignores case and the colors. A match that crosses a
     /// line, or the cut of a line over [`MAX_LINE`], is not found.
-    pub fn search(&self, needle: &str, from: LogPos, dir: Dir) -> Result<Option<LogPos>, AppError> {
+    pub(crate) fn search(
+        &self,
+        needle: &str,
+        from: LogPos,
+        dir: Dir,
+    ) -> Result<Option<LogPos>, AppError> {
         if needle.is_empty() {
             return Ok(None);
         }

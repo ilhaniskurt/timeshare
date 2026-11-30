@@ -29,11 +29,11 @@ use timeshare_app::error::AppError;
 use timeshare_domain::ids::InstanceId;
 
 /// The most lines that one copy has.
-pub const MAX_COPY: usize = 5000;
+pub(crate) const MAX_COPY: usize = 5000;
 
 /// Where a page starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Anchor {
+pub(crate) enum Anchor {
     End,
     /// `Held::top`.
     Top,
@@ -42,11 +42,11 @@ pub enum Anchor {
 /// The positions that the model keeps outside the loaded lines. A refresh that rotates the
 /// log moves them, so they travel with the request and come back with the result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Held {
-    pub top: Option<LogPos>,
-    pub anchor: Option<LogPos>,
-    pub cursor: Option<LogPos>,
-    pub found: Option<LogPos>,
+pub(crate) struct Held {
+    pub(crate) top: Option<LogPos>,
+    pub(crate) anchor: Option<LogPos>,
+    pub(crate) cursor: Option<LogPos>,
+    pub(crate) found: Option<LogPos>,
 }
 
 impl Held {
@@ -65,60 +65,60 @@ impl Held {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageRequest {
-    pub id: u64,
-    pub instance: InstanceId,
+pub(crate) struct PageRequest {
+    pub(crate) id: u64,
+    pub(crate) instance: InstanceId,
     /// Only the tick of the selected tab sets it.
-    pub refresh: bool,
-    pub from: Anchor,
-    pub before: usize,
-    pub after: usize,
-    pub held: Held,
+    pub(crate) refresh: bool,
+    pub(crate) from: Anchor,
+    pub(crate) before: usize,
+    pub(crate) after: usize,
+    pub(crate) held: Held,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Page {
+pub(crate) struct Page {
     /// In log order, from the first line that was read.
-    pub lines: Vec<HistoryLine>,
-    pub log_end: LogPos,
-    pub more_before: bool,
+    pub(crate) lines: Vec<HistoryLine>,
+    pub(crate) log_end: LogPos,
+    pub(crate) more_before: bool,
     /// There may be lines after the last one: it is false only when the read reached the end.
-    pub more_after: bool,
+    pub(crate) more_after: bool,
     /// The refresh rotated the log.
-    pub rotated: bool,
-    pub held: Held,
+    pub(crate) rotated: bool,
+    pub(crate) held: Held,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageResult {
-    pub id: u64,
-    pub page: Result<Page, AppError>,
+pub(crate) struct PageResult {
+    pub(crate) id: u64,
+    pub(crate) page: Result<Page, AppError>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchRequest {
-    pub id: u64,
-    pub instance: InstanceId,
-    pub needle: String,
-    pub from: LogPos,
-    pub dir: Dir,
+pub(crate) struct SearchRequest {
+    pub(crate) id: u64,
+    pub(crate) instance: InstanceId,
+    pub(crate) needle: String,
+    pub(crate) from: LogPos,
+    pub(crate) dir: Dir,
     /// The line at `from` counts too.
-    pub inclusive: bool,
+    pub(crate) inclusive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchResult {
-    pub id: u64,
-    pub instance: InstanceId,
-    pub found: Result<Option<LogPos>, AppError>,
+pub(crate) struct SearchResult {
+    pub(crate) id: u64,
+    pub(crate) instance: InstanceId,
+    pub(crate) found: Result<Option<LogPos>, AppError>,
 }
 
 /// A line with what the pane computed of it for the width it has.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadedLine {
-    pub line: HistoryLine,
-    pub pieces: Vec<Piece>,
-    pub rows: usize,
+pub(crate) struct LoadedLine {
+    pub(crate) line: HistoryLine,
+    pub(crate) pieces: Vec<Piece>,
+    pub(crate) rows: usize,
 }
 
 impl LoadedLine {
@@ -132,28 +132,28 @@ impl LoadedLine {
 /// What the renderer draws: `lines` from the first visible one, and the rows to skip at the
 /// top of the first. It draws rows until the pane is full.
 #[derive(Clone, Copy, Debug)]
-pub struct Visible<'a> {
-    pub lines: &'a [LoadedLine],
-    pub skip: usize,
+pub(crate) struct Visible<'a> {
+    pub(crate) lines: &'a [LoadedLine],
+    pub(crate) skip: usize,
 }
 
 /// What an answer to a page request changes outside the pane.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct PageOutcome {
+pub(crate) struct PageOutcome {
     /// The need that waited while the request was in flight.
-    pub next: Option<PageRequest>,
-    pub status: Option<String>,
-    pub rotated: bool,
+    pub(crate) next: Option<PageRequest>,
+    pub(crate) status: Option<String>,
+    pub(crate) rotated: bool,
 }
 
 /// What an answer to a search changes outside the pane.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct FoundOutcome {
+pub(crate) struct FoundOutcome {
     /// The search that goes on after a wrap.
-    pub request: Option<SearchRequest>,
-    pub status: Option<String>,
+    pub(crate) request: Option<SearchRequest>,
+    pub(crate) status: Option<String>,
     /// The view moved to a match.
-    pub jumped: bool,
+    pub(crate) jumped: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,7 +191,7 @@ struct Selection {
 }
 
 #[derive(Debug)]
-pub struct LogPane {
+pub(crate) struct LogPane {
     instance: InstanceId,
     width: u16,
     height: u16,
@@ -214,7 +214,7 @@ pub struct LogPane {
 }
 
 impl LogPane {
-    pub fn new(instance: InstanceId) -> Self {
+    pub(crate) fn new(instance: InstanceId) -> Self {
         Self {
             instance,
             width: 80,
@@ -234,11 +234,7 @@ impl LogPane {
         }
     }
 
-    pub fn instance(&self) -> &InstanceId {
-        &self.instance
-    }
-
-    pub fn set_size(&mut self, width: u16, height: u16) {
+    pub(crate) fn set_size(&mut self, width: u16, height: u16) {
         self.height = height.max(1);
         if width != self.width {
             self.width = width;
@@ -248,33 +244,30 @@ impl LogPane {
         }
     }
 
-    pub fn follow(&self) -> bool {
+    pub(crate) fn follow(&self) -> bool {
         self.follow
     }
 
-    pub fn lines(&self) -> &[LoadedLine] {
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> &[LoadedLine] {
         &self.lines
     }
 
-    pub fn log_end(&self) -> LogPos {
-        self.log_end
-    }
-
-    pub fn needle(&self) -> Option<&str> {
+    pub(crate) fn needle(&self) -> Option<&str> {
         self.search.needle.as_deref()
     }
 
     /// The line of the last match.
-    pub fn matched(&self) -> Option<LogPos> {
+    pub(crate) fn matched(&self) -> Option<LogPos> {
         self.search.found
     }
 
     /// The position of the top line while the view does not follow.
-    pub fn top_pos(&self) -> Option<LogPos> {
+    pub(crate) fn top_pos(&self) -> Option<LogPos> {
         self.top.filter(|_| !self.follow).map(|t| t.pos)
     }
 
-    pub fn visible(&self, height: u16) -> Visible<'_> {
+    pub(crate) fn visible(&self, height: u16) -> Visible<'_> {
         let (index, skip) = self.top_cell(usize::from(height));
         Visible {
             lines: self.lines.get(index..).unwrap_or_default(),
@@ -283,7 +276,7 @@ impl LogPane {
     }
 
     /// Follows the end again, or stops where the view is.
-    pub fn set_follow(&mut self, on: bool) {
+    pub(crate) fn set_follow(&mut self, on: bool) {
         if on {
             self.follow = true;
             self.top = None;
@@ -301,7 +294,7 @@ impl LogPane {
     }
 
     /// Goes to the start of the log; the lines come with the next page.
-    pub fn to_start(&mut self) {
+    pub(crate) fn jump_to_start(&mut self) {
         self.follow = false;
         self.pending_rows = 0;
         self.top = Some(Top {
@@ -315,7 +308,7 @@ impl LogPane {
     /// view stays inside the lines that are loaded; the next page loads more around it.
     /// While the page of a jump (search, Home) is on its way the rows wait for it, so that
     /// the jump is not lost.
-    pub fn scroll(&mut self, rows: i64) {
+    pub(crate) fn scroll(&mut self, rows: i64) {
         if rows < 0 {
             self.set_follow(false);
         } else if self.follow {
@@ -365,7 +358,7 @@ impl LogPane {
     /// A page of lines for the view as it is now. When a request is in flight, the need is
     /// kept (the newest replaces an older one, and a refresh need stays) and goes out when
     /// the answer comes.
-    pub fn want_page(&mut self, refresh: bool) -> Option<PageRequest> {
+    pub(crate) fn want_page(&mut self, refresh: bool) -> Option<PageRequest> {
         if self.in_flight.is_some() {
             self.queued = Some(self.queued.unwrap_or(false) || refresh);
             return None;
@@ -405,7 +398,7 @@ impl LogPane {
 
     /// Takes the answer to the request in flight. An answer to any other request is
     /// ignored.
-    pub fn apply_page(&mut self, result: PageResult) -> PageOutcome {
+    pub(crate) fn apply_page(&mut self, result: PageResult) -> PageOutcome {
         let mut outcome = PageOutcome::default();
         let Some(flight) = self.in_flight.take_if(|f| f.id == result.id) else {
             return outcome;
@@ -502,7 +495,7 @@ impl LogPane {
     }
 
     /// The first search of a needle: from the top line, which counts when it goes forward.
-    pub fn start_search(&mut self, needle: &str, dir: Dir) -> SearchRequest {
+    pub(crate) fn start_search(&mut self, needle: &str, dir: Dir) -> SearchRequest {
         self.search.needle = Some(needle.to_owned());
         self.search.found = None;
         let from = self.top_line_pos();
@@ -511,7 +504,7 @@ impl LogPane {
 
     /// The next match after the last one, or the first search again. `None` without a
     /// needle.
-    pub fn repeat_search(&mut self, dir: Dir) -> Option<SearchRequest> {
+    pub(crate) fn repeat_search(&mut self, dir: Dir) -> Option<SearchRequest> {
         self.search.needle.as_ref()?;
         if let Some(found) = self.search.found {
             return Some(self.issue_search(dir, false, found, false));
@@ -545,7 +538,7 @@ impl LogPane {
 
     /// Takes the answer to the search that is pending. A search that found nothing goes on
     /// once from the other end of the log.
-    pub fn apply_found(&mut self, result: SearchResult) -> FoundOutcome {
+    pub(crate) fn apply_found(&mut self, result: SearchResult) -> FoundOutcome {
         let mut outcome = FoundOutcome::default();
         let Some(pending) = self.search.pending.take_if(|p| p.id == result.id) else {
             return outcome;
@@ -576,23 +569,23 @@ impl LogPane {
         outcome
     }
 
-    pub fn selecting(&self) -> bool {
+    pub(crate) fn selecting(&self) -> bool {
         self.selection.is_some()
     }
 
     /// The first and the last selected line, in log order.
-    pub fn selection(&self) -> Option<(LogPos, LogPos)> {
+    pub(crate) fn selection(&self) -> Option<(LogPos, LogPos)> {
         let s = self.selection.as_ref()?;
         Some((s.anchor.min(s.cursor), s.anchor.max(s.cursor)))
     }
 
-    pub fn end_selection(&mut self) {
+    pub(crate) fn end_selection(&mut self) {
         self.selection = None;
     }
 
     /// Starts a selection at the top visible line and stops follow, so that the lines stay.
     /// `false` when no line is loaded.
-    pub fn begin_selection(&mut self) -> bool {
+    pub(crate) fn begin_selection(&mut self) -> bool {
         if !self.top_loaded() {
             return false;
         }
@@ -613,7 +606,7 @@ impl LogPane {
 
     /// Moves the cursor of the selection by one line, and scrolls to keep it in view. It
     /// answers with a status when the selection is at its limit.
-    pub fn extend_selection(&mut self, down: bool) -> Option<String> {
+    pub(crate) fn extend_selection(&mut self, down: bool) -> Option<String> {
         let cursor = self.selection.as_ref()?.cursor;
         let Ok(index) = self.lines.binary_search_by_key(&cursor, |l| l.line.pos) else {
             // The cursor is not loaded: show it first, and the next arrow moves it.
@@ -651,7 +644,7 @@ impl LogPane {
     }
 
     /// The plain text of the selected lines, one per line, and how many there are.
-    pub fn copy_text(&self) -> Option<(String, usize)> {
+    pub(crate) fn copy_text(&self) -> Option<(String, usize)> {
         let s = self.selection.as_ref()?;
         let lines: Vec<String> = s.text.values().map(|b| plain(b)).collect();
         Some((lines.join("\n"), lines.len()))
@@ -734,12 +727,12 @@ impl LogPane {
 /// goes to the next row whole, and one wider than the pane still gets a row. A line with no
 /// text is one empty row. The clusters and their widths are the ones ratatui draws, so no
 /// character is cut in two or lost at the edge.
-pub fn wrap(pieces: &[Piece], width: u16) -> Vec<Vec<Piece>> {
+pub(crate) fn wrap(pieces: &[Piece], width: u16) -> Vec<Vec<Piece>> {
     wrap_hanging(pieces, width, width)
 }
 
 /// [`wrap`] with `first` columns in the first row and `next` in the others.
-pub fn wrap_hanging(pieces: &[Piece], first: u16, next: u16) -> Vec<Vec<Piece>> {
+pub(crate) fn wrap_hanging(pieces: &[Piece], first: u16, next: u16) -> Vec<Vec<Piece>> {
     let mut width = usize::from(first).max(1);
     let mut rows: Vec<Vec<Piece>> = vec![Vec::new()];
     let mut column = 0;
@@ -764,7 +757,7 @@ pub fn wrap_hanging(pieces: &[Piece], first: u16, next: u16) -> Vec<Vec<Piece>> 
 }
 
 /// The number of rows that [`wrap`] gives.
-pub fn wrap_rows(pieces: &[Piece], width: u16) -> usize {
+pub(crate) fn wrap_rows(pieces: &[Piece], width: u16) -> usize {
     wrap(pieces, width).len()
 }
 

@@ -14,7 +14,7 @@ use timeshare_domain::session::Liveness;
 
 /// What a worker does and answers with `Done`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
+pub(crate) enum Action {
     BeginRun,
     Restart,
     Join,

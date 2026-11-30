@@ -18,7 +18,6 @@ use crate::view::ui;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::project_view::{ProjectView, Relation, RunRow};
@@ -38,13 +37,13 @@ const WHEEL_ROWS: i64 = 3;
 
 /// One read of the state: the view and the end offset of each instance's log.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Snapshot {
-    pub view: ProjectView,
-    pub log_ends: BTreeMap<InstanceId, u64>,
+pub(crate) struct Snapshot {
+    pub(crate) view: ProjectView,
+    pub(crate) log_ends: BTreeMap<InstanceId, u64>,
 }
 
 #[derive(Clone, Debug)]
-pub enum Msg {
+pub(crate) enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Resize(u16, u16),
@@ -59,7 +58,7 @@ pub enum Msg {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Effect {
+pub(crate) enum Effect {
     Refresh,
     Page(PageRequest),
     Search(SearchRequest),
@@ -79,13 +78,13 @@ pub enum Effect {
 /// The tab bar of the last frame: the row of the bar and the columns of each tab. The
 /// renderer hands it back with `Model::set_hit_map`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HitMap {
-    pub row: u16,
-    pub cells: Vec<(Range<u16>, usize)>,
+pub(crate) struct HitMap {
+    pub(crate) row: u16,
+    pub(crate) cells: Vec<(Range<u16>, usize)>,
 }
 
 impl HitMap {
-    pub fn tab_at(&self, column: u16, row: u16) -> Option<usize> {
+    pub(crate) fn tab_at(&self, column: u16, row: u16) -> Option<usize> {
         if row != self.row {
             return None;
         }
@@ -98,16 +97,16 @@ impl HitMap {
 
 /// The restart question.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Confirm {
-    pub instance: InstanceId,
-    pub name: String,
+pub(crate) struct Confirm {
+    pub(crate) instance: InstanceId,
+    pub(crate) name: String,
     /// The labels of the other live holders.
-    pub holders: Vec<String>,
+    pub(crate) holders: Vec<String>,
 }
 
 /// What is open over the tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Overlay {
+pub(crate) enum Overlay {
     None,
     /// The search box and its text.
     Search(String),
@@ -124,8 +123,7 @@ struct Status {
 }
 
 #[derive(Debug)]
-pub struct Model {
-    cwd: PathBuf,
+pub(crate) struct Model {
     size: (u16, u16),
     now: Timestamp,
     pub(super) tabs: Tabs,
@@ -148,9 +146,8 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(cwd: PathBuf, size: (u16, u16), now: Timestamp) -> Self {
+    pub(crate) fn new(size: (u16, u16), now: Timestamp) -> Self {
         Self {
-            cwd,
             size,
             now,
             tabs: Tabs::new(),
@@ -171,69 +168,66 @@ impl Model {
         }
     }
 
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
-    }
-
-    pub fn size(&self) -> (u16, u16) {
+    pub(crate) fn size(&self) -> (u16, u16) {
         self.size
     }
 
     /// How many rows of Home are scrolled off, at most `ui::home::max_scroll`.
-    pub fn home_scroll(&self) -> usize {
+    pub(crate) fn home_scroll(&self) -> usize {
         self.home_scroll
     }
 
     /// The size of the log area, which the layout of the renderer gives.
-    pub fn pane_size(&self) -> (u16, u16) {
+    #[cfg(test)]
+    pub(crate) fn pane_size(&self) -> (u16, u16) {
         self.pane_size
     }
 
     /// The time of the last tick.
-    pub fn now(&self) -> Timestamp {
+    pub(crate) fn now(&self) -> Timestamp {
         self.now
     }
 
-    pub fn tabs(&self) -> &Tabs {
+    pub(crate) fn tabs(&self) -> &Tabs {
         &self.tabs
     }
 
-    pub fn selected(&self) -> usize {
+    pub(crate) fn selected(&self) -> usize {
         self.tabs.selected()
     }
 
     /// The last good view.
-    pub fn view(&self) -> Option<&ProjectView> {
+    pub(crate) fn view(&self) -> Option<&ProjectView> {
         self.view.as_ref()
     }
 
     /// Why the last read of the state failed, with a note that the data is the old one.
-    pub fn warning(&self) -> Option<&str> {
+    pub(crate) fn warning(&self) -> Option<&str> {
         self.warning.as_deref()
     }
 
-    pub fn status(&self) -> Option<&str> {
+    pub(crate) fn status(&self) -> Option<&str> {
         self.status.as_ref().map(|s| s.text.as_str())
     }
 
-    pub fn overlay(&self) -> &Overlay {
+    pub(crate) fn overlay(&self) -> &Overlay {
         &self.overlay
     }
 
     /// The log pane of the selected tab; none on Home and before the first selection.
-    pub fn pane(&self) -> Option<&LogPane> {
+    pub(crate) fn pane(&self) -> Option<&LogPane> {
         self.panes
             .get(self.tabs.get(self.tabs.selected())?.instance.as_ref()?)
     }
 
     /// The text for the normal screen after a leave that worked.
-    pub fn farewell(&self) -> Option<&str> {
+    pub(crate) fn farewell(&self) -> Option<&str> {
         self.farewell.as_deref()
     }
 
     /// The failure of the newest dev run of this checkout that asked for the service of
     /// tab `index`, when that run failed.
-    pub fn failure_of(&self, index: usize) -> Option<&DevRunFailure> {
+    pub(crate) fn failure_of(&self, index: usize) -> Option<&DevRunFailure> {
         let service = self.tabs.get(index)?.service.as_ref()?;
         let run = newest_run(self.view.as_ref()?, service)?;
         match &run.record.end {
@@ -243,7 +237,7 @@ impl Model {
     }
 
     /// The dev runs of the project that failed, newest first, for Home.
-    pub fn failed_runs(&self) -> Vec<(&RunRow, &DevRunFailure)> {
+    pub(crate) fn failed_runs(&self) -> Vec<(&RunRow, &DevRunFailure)> {
         let Some(view) = &self.view else {
             return Vec::new();
         };
@@ -258,7 +252,7 @@ impl Model {
     }
 
     /// The renderer tells where it put the tab bar.
-    pub fn set_hit_map(&mut self, hits: HitMap) {
+    pub(crate) fn set_hit_map(&mut self, hits: HitMap) {
         self.hits = hits;
     }
 
@@ -275,7 +269,7 @@ impl Model {
         }
     }
 
-    pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+    pub(crate) fn update(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::Key(key) => self.on_key(key),
             Msg::Mouse(mouse) => self.on_mouse(mouse),
@@ -481,7 +475,7 @@ impl Model {
             Intent::Down => self.line_step(true),
             Intent::PageUp => self.scroll(-rows),
             Intent::PageDown => self.scroll(rows),
-            Intent::Top => self.with_pane(LogPane::to_start),
+            Intent::Top => self.with_pane(LogPane::jump_to_start),
             Intent::Bottom => self.with_pane(|p| p.set_follow(true)),
             Intent::Follow => self.toggle_follow(),
             Intent::Search => {
@@ -660,7 +654,7 @@ impl Model {
 }
 
 /// The newest dev run of this checkout that asked for `service` or has a step for it.
-pub fn newest_run<'a>(view: &'a ProjectView, service: &ServiceName) -> Option<&'a RunRow> {
+pub(crate) fn newest_run<'a>(view: &'a ProjectView, service: &ServiceName) -> Option<&'a RunRow> {
     view.runs
         .iter()
         .rev()

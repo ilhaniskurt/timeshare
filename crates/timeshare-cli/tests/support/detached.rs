@@ -217,6 +217,18 @@ impl Detached {
 
     /// The binary through the wrapper: a human, unless the caller sets a session.
     pub(crate) fn command(&self, mode: Mode, args: &[&str], out: &Path) -> Command {
+        self.command_with(SCRIPT, mode.word(), args, out)
+    }
+
+    /// [`Detached::command`] through another wrapper `script` (called as `script <dir> <mode>
+    /// <binary> <args…>`).
+    pub(crate) fn command_with(
+        &self,
+        script: &str,
+        mode: &str,
+        args: &[&str],
+        out: &Path,
+    ) -> Command {
         let mut cmd = launch(
             "python3",
             self.home.path(),
@@ -224,9 +236,9 @@ impl Detached {
             self.repo.path(),
             &host_path(),
         );
-        cmd.args(["-I", "-c", SCRIPT])
+        cmd.args(["-I", "-c", script])
             .arg(out)
-            .arg(mode.word())
+            .arg(mode)
             .arg(BIN)
             .args(args)
             .env(
@@ -252,6 +264,18 @@ impl Detached {
             cmd.env("TIMESHARE_SESSION", session);
         }
         cmd.status().ok()?.success().then_some(Started { dir })
+    }
+
+    /// Starts `args` as a human in `cwd` and returns at once.
+    #[track_caller]
+    pub(crate) fn start_in(&self, mode: Mode, args: &[&str], cwd: &Path) -> TestResult<Started> {
+        let dir = TempDir::new_in(self.home.path())?;
+        let mut cmd = self.command(mode, args, dir.path());
+        cmd.current_dir(cwd);
+        if !cmd.status()?.success() {
+            return Err(format!("{args:?} did not start").into());
+        }
+        Ok(Started { dir })
     }
 
     #[track_caller]

@@ -191,11 +191,34 @@ instance shows as "repeat ups" and is left out of the share rate.
 | `timeshare dev up [profile]` | Start or join a profile's services as a human holder: prints one line for each step as it happens and returns when all are ready (humans only; needs no terminal). Ctrl+C ends only the wait, and the start goes on |
 | `timeshare dev down [profile\|--all]` | Cancel an unfinished `dev up`, leave the services of a profile (or all of yours), and stop those that no live holder keeps. Prints one line for each service: stopped, or kept and for whom |
 | `timeshare dev` | Print the help of `dev` |
+| `timeshare view` | Watch this project's processes, sessions and logs in a fullscreen viewer (humans only; needs a terminal) |
 
 Global options: `--json`, `--session <ID>`, `--as <LABEL>`.
 
 MCP tools (in Claude Code: `mcp__plugin_timeshare_timeshare__<tool>`): `up`, `leave`,
 `note`, `hold`, `events`, `ls`, `logs`, `restart`, `doctor`.
+
+## Viewer
+
+`timeshare view` opens a fullscreen viewer of this project: Home (checkouts, instances,
+sessions, profiles, events) and one tab for each process, with its output, its full log
+history, its state and who holds it. It opens at once, before it reads anything, and it
+starts and claims nothing until you press a key that asks for it. It is for people, in a
+terminal. In an agent session it is refused (exit 16).
+
+| Key | Action |
+| --- | --- |
+| `0`-`9`, `←`, `→`, a click | Switch tabs |
+| `↑` `↓` PgUp PgDn Home End, wheel | Scroll |
+| `f` | Follow the end of the log |
+| `/`, `n`, `N` | Search the whole history (case-insensitive); next; previous |
+| `v`, then `y` | Select lines, then copy them with OSC 52 (`Esc` ends); Shift+drag works too |
+| `r` | Restart the instance of the tab (asks first when another session holds it; needs your claim) |
+| `j` | Join a running instance that you only look at |
+| `u` | On Home: pick a profile, `Enter` launches it |
+| `?` | Help |
+| `q`, Ctrl+C | Quit; claims and processes stay |
+| `Q`, Ctrl+Q | Cancel launches, leave everything you hold in this project, quit |
 
 ## Exit codes
 
@@ -213,7 +236,7 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 | 13 | `forbidden` | Forbidden (not a holder, human-held, needs `--force`) |
 | 14 | `readiness_failed` | Readiness failed (timed out or exited) |
 | 15 | `no_identity` | No caller identity |
-| 16 | `agent_session` | `dev` refused in an agent session |
+| 16 | `agent_session` | `dev` or `view` refused in an agent session |
 | 17 | `not_found` | Instance or service not found |
 | 18 | `busy` | The instance slot is still stopping; run the command again in a few seconds |
 | 19 | `state_schema` | A state file has another schema version than this binary uses; stop the running instances with the binary that started them, or run `timeshare update` |

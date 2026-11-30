@@ -34,7 +34,7 @@ Keep the skills true to the code:
 | `timeshare-runtimes` | Runtime adapters | domain, app |
 | `timeshare-infra` | State store, config, fingerprinters, other infrastructure adapters | domain, app |
 | `timeshare-platform-linux` | procfs, signals, setsid, flock, bind test | domain, app |
-| `timeshare-cli` | Binary `timeshare`, composition root, MCP server | all |
+| `timeshare-cli` | Binary `timeshare`, composition root, MCP server, `view` viewer | all |
 
 Rule: dependencies point inward. runtimes, infra and platform-linux never depend on each other. Only `[dependencies]` is checked by `crates/timeshare-cli/tests/architecture.rs`; dev-dependencies may add `timeshare-app` (feature `testing`) to any crate except domain.
 
@@ -47,13 +47,14 @@ Feature `testing` of `timeshare-domain` has `TestResult`, `expect_err` and the `
 
 A new runtime = a new adapter, its `mod` and `register` lines, the regenerated schema and the docs. A new fingerprinter also needs a selection rule in `SelectingFingerprinter`. A new platform needs the `platform` module in `compose.rs` and the signal wiring.
 
-Signals are an exception: the `__supervise` loop receives SIGTERM, SIGINT, SIGHUP (and the supervisor SIGUSR1, SIGCHLD) through `tokio::signal::unix` in `timeshare-cli`, not through a platform port. A new platform also needs that signal wiring in the cli crate.
+Signals are an exception: the `__supervise` loop and the `view` viewer receive SIGTERM, SIGINT, SIGHUP (and the supervisor SIGUSR1, SIGCHLD) through `tokio::signal::unix` in `timeshare-cli`, not through a platform port. The viewer gets the resize of the terminal from crossterm. A new platform also needs that signal wiring in the cli crate.
 
 ## Conventions
 
 - TDD order: domain and use-case tests against fakes, then Linux integration tests with real processes, then e2e with `fixtures/`.
 - Code that reads open-ended input (parsers, path or shell handling) gets proptest properties next to its example tests. Commit any `proptest-regressions/` file.
 - Tests in the cli crate start the binary through `tests/support` (`support::timeshare`, `support::launch`, `support::clean_command`). No other place calls `env_clear()`. `support::clean_command` passes `LLVM_PROFILE_FILE` through. Without it the coverage build writes `.profraw` files into the test repo, which changes the checkout fingerprint, and the run's coverage is lost.
+- A test of the viewer that needs a terminal uses `support::pty::Pty`: a pty with a `vt100` screen, started through the wrapper of `support::detached` so that no `claude` ancestor makes it an agent. The `view` code reads the env var `TIMESHARE_TEST_VIEW_PANIC` in debug builds only.
 - Test git repos in the cli crate come from `support::git_repo`. It sets `GIT_CONFIG_GLOBAL=/dev/null`.
 - A test that can fail returns `TestResult` and uses `?`. Test code has no `unwrap`, `expect` or `panic!`.
   - Use `.ok_or("what was missing")?` for an `Option`. Use `expect_err(result)?` for an expected error.
@@ -68,7 +69,7 @@ Signals are an exception: the `__supervise` loop receives SIGTERM, SIGINT, SIGHU
   - Do not change a lint level in `Cargo.toml` or a limit in `clippy.toml` without approval.
 - A `Result` that is ignored on purpose goes through a named function for that kind of call. Examples: `output::say`, `Supervisor::note`, `spawn::kill_and_reap`. That function owns the one `#[expect(clippy::let_underscore_must_use, …)]`. A single site has the attribute on its statement.
 - Comments: a `///` on a public item is short. A private item gets a comment (`///` or `//`) only when it states a non-obvious invariant. No comment repeats the name or what the code does.
-- No tokio outside the three edges: the MCP server, the `__supervise` loop, the `update` command (`release.rs`). `crates/timeshare-cli/src/signals.rs` (`StopSignals`) is used by the `__supervise` loop.
+- No tokio outside the four edges: the MCP server, the `__supervise` loop, the `view` viewer (`view/edge.rs`), the `update` command (`release.rs`). `crates/timeshare-cli/src/signals.rs` (`StopSignals`) is shared by the `__supervise` loop and the `view` viewer.
 - Never signal a process whose identity (pid + start time + boot id) is not proven.
 - Never edit project files; supply values only through argv flags and env.
 

@@ -25,14 +25,14 @@ Tests first (AGENTS.md TDD order): a use-case test against fakes, then a cli tes
 4. **Schema policy.** `schema_policy` in `compose.rs` refuses state files of another schema for
    every command, also a new one. Change it only if the command must run during an upgrade (like
    `doctor` and `update`).
-5. **tokio.** Not allowed outside the three edges (MCP server, `__supervise`, `release.rs`).
+5. **tokio.** Not allowed outside the four edges (MCP server, `__supervise`, the `view` viewer in `view/edge.rs`, `release.rs`).
    A command that needs async work goes through one of them or stays blocking.
 
 ## If agents should call it: the MCP tool
 
 6. In `crates/timeshare-cli/src/mcp.rs`: a `<Name>Params` struct (schemars) and a method in
    `impl TimeshareMcp` that calls the same use case. Not every command is a tool (for example
-   `setup`, `update` and `dev` are not). Update `INSTRUCTIONS` if the tool changes how agents work.
+   `setup`, `update`, `dev` and `view` are not). Update `INSTRUCTIONS` if the tool changes how agents work.
 7. Test it in `crates/timeshare-cli/tests/mcp.rs`.
 
 ## Docs and plugin (these were missed before)
