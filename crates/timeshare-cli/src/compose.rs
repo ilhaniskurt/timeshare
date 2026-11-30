@@ -74,7 +74,7 @@ pub(crate) fn deps_with(env: &EnvSnapshot, mode: CallerMode, policy: SchemaPolic
         )),
         git,
         store,
-        dev_runs: Arc::new(JsonDevRunStore::with_policy(root.clone(), policy)),
+        dev_runs: Arc::new(JsonDevRunStore::new(root.clone())),
         events: Arc::new(JsonlEventLog::new(root.clone())),
         lock: platform.lock,
         spawner: platform.spawner,
@@ -414,28 +414,19 @@ mod tests {
     }
 
     #[test]
-    fn dev_runs_live_in_the_state_dir_and_follow_the_schema_policy() -> TestResult {
+    fn dev_runs_live_in_the_state_dir() -> TestResult {
         let dir = tempfile::TempDir::new()?;
         let state_dir = dir.path().to_str().ok_or("the temp path is not UTF-8")?;
         let e = env(&[("TIMESHARE_STATE_DIR", state_dir)]);
         let run = timeshare_app::testing::dev_run("r1", "app-00000000", Timestamp(1));
-        deps(&e, CallerMode::Cli).dev_runs.put(&run)?;
+        for mode in [CallerMode::Cli, CallerMode::Mcp, CallerMode::Hook] {
+            deps(&e, mode).dev_runs.put(&run)?;
+            assert_eq!(deps(&e, mode).dev_runs.list_all(), Ok(vec![run.clone()]));
+        }
         assert!(
             dir.path()
                 .join("projects/app-00000000/dev-runs/r1.json")
                 .is_file()
-        );
-        let future = dir
-            .path()
-            .join("projects/app-00000000/dev-runs/future.json");
-        std::fs::write(future, r#"{"schema":2,"value":{}}"#)?;
-
-        let refused = Err(timeshare_app::ports::store::StoreError::Schema { found: 2, ours: 1 });
-        assert_eq!(deps(&e, CallerMode::Cli).dev_runs.list_all(), refused);
-        assert_eq!(deps(&e, CallerMode::Mcp).dev_runs.list_all(), refused);
-        assert_eq!(
-            deps(&e, CallerMode::Hook).dev_runs.list_all(),
-            Ok(vec![run])
         );
         Ok(())
     }

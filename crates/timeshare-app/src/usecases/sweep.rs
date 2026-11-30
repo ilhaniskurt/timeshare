@@ -2,6 +2,7 @@
 
 use crate::deps::Deps;
 use crate::error::AppError;
+use crate::ports::store::StoreError;
 use crate::usecases::caller::{delete_session, emit_at, record_left};
 use crate::usecases::claims_view::{Holder, holders, reap_dead_supervisors, session_liveness};
 use std::collections::BTreeSet;
@@ -65,7 +66,7 @@ pub fn sweep(deps: &Deps) -> Result<SweepReport, AppError> {
     }
     report.released_sessions = delete_released_sessions(deps)?;
     report.deleted_files = delete_old_logs(deps)?;
-    report.deleted_dev_runs = delete_old_dev_runs(deps)?;
+    report.deleted_dev_runs = delete_old_dev_runs(deps, &mut report.warnings);
     {
         // The bad-port list is machine-global: it is written under the ports lock.
         let _ports = deps.lock.ports()?;
@@ -141,18 +142,51 @@ fn delete_old_logs(deps: &Deps) -> Result<usize, AppError> {
 }
 
 /// Deletes the dev run records that ended, or whose starter died, at least
-/// [`DEV_RUN_MAX_AGE`] ago. It takes no project lock: a record of a starter that may run
-/// is never deleted, and a dead starter writes nothing more.
-fn delete_old_dev_runs(deps: &Deps) -> Result<usize, AppError> {
+/// [`DEV_RUN_MAX_AGE`] ago, and returns how many. It takes no project lock: a record of a
+/// starter that may run is never deleted, and a dead starter writes nothing more. A record
+/// is read again right before its delete and goes only if it is still due.
+///
+/// A failure is a line in `warnings`, and the rest goes on: a dev run problem must not
+/// stop the sweep or lose its report.
+fn delete_old_dev_runs(deps: &Deps, warnings: &mut Vec<String>) -> usize {
     let now = deps.clock.now();
+    let runs = match deps.dev_runs.list_all() {
+        Ok(runs) => runs,
+        Err(e) => {
+            warnings.push(format!("could not list dev runs: {e}"));
+            return 0;
+        }
+    };
     let mut deleted = 0;
-    for run in deps.dev_runs.list_all()? {
-        if dev_run_ended_at(deps, &run, now).is_some_and(|at| now.since(at) >= DEV_RUN_MAX_AGE) {
-            deps.dev_runs.delete(&run.project, &run.id)?;
-            deleted += 1;
+    for run in runs.iter().filter(|run| dev_run_is_due(deps, run, now)) {
+        match delete_if_still_due(deps, run, now) {
+            Ok(true) => deleted += 1,
+            Ok(false) => {}
+            Err(e) => warnings.push(format!("could not delete dev run {}: {e}", run.id.0)),
         }
     }
-    Ok(deleted)
+    deleted
+}
+
+fn delete_if_still_due(
+    deps: &Deps,
+    listed: &DevRunRecord,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let (project, id) = (&listed.project, &listed.id);
+    let due = deps
+        .dev_runs
+        .get(project, id)?
+        .is_some_and(|run| dev_run_is_due(deps, &run, now));
+    if due {
+        deps.dev_runs.delete(project, id)?;
+    }
+    Ok(due)
+}
+
+/// Whether the run ended, or its starter died, at least [`DEV_RUN_MAX_AGE`] ago.
+fn dev_run_is_due(deps: &Deps, run: &DevRunRecord, now: Timestamp) -> bool {
+    dev_run_ended_at(deps, run, now).is_some_and(|at| now.since(at) >= DEV_RUN_MAX_AGE)
 }
 
 /// When the run ended; for an unfinished run with a dead starter, when it began. `None`

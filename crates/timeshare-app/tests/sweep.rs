@@ -10,7 +10,7 @@ use std::time::Duration;
 use timeshare_app::deps::Deps;
 use timeshare_app::ports::dev_runs::DevRunStore;
 use timeshare_app::ports::process::ExitInfo;
-use timeshare_app::ports::store::StateStore;
+use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{self, FAKE_BOOT, TestResult, World};
 use timeshare_app::usecases::claims_view::reap_dead_supervisors;
 use timeshare_app::usecases::sweep::{SweepReport, sweep};
@@ -581,5 +581,132 @@ fn sweep_handles_a_project_without_instances() -> TestResult {
     assert_eq!(world.lock().project_count(&project()), 0, "no lock needed");
     let missing = DevRunId("none".into());
     assert!(world.dev_runs().get(&project(), &missing)?.is_none());
+    Ok(())
+}
+
+/// Three finished runs that are long past due.
+#[track_caller]
+fn due_runs(world: &World) -> TestResult<[DevRunRecord; 3]> {
+    let ended = world.deps().clock.now();
+    let runs = ["a", "b", "c"].map(|id| DevRunRecord {
+        end: Some((ended, DevRunEnd::Succeeded)),
+        ..dev_run(world, id)
+    });
+    for run in &runs {
+        put_run(world, run)?;
+    }
+    world.clock().advance(HOUR);
+    Ok(runs)
+}
+
+/// An expired and an unexpired bad port, and the lock check that makes a purge without the
+/// ports lock panic.
+fn bad_ports(world: &World) -> TestResult {
+    let now = world.deps().clock.now();
+    world.store().add_bad_port(20001, Timestamp(now.0 - 1))?;
+    world.store().add_bad_port(20002, Timestamp(now.0 + 1000))?;
+    world.store().require_project_lock(world.lock());
+    Ok(())
+}
+
+#[test]
+fn sweep_reports_a_failing_dev_run_list_and_goes_on() -> TestResult {
+    let world = world(&[], &[]);
+    let runs = due_runs(&world)?;
+    bad_ports(&world)?;
+    world
+        .dev_runs()
+        .fail_next(StoreError::Io("dev-runs: denied".into()));
+
+    let report = sweep(&deps(&world))?;
+
+    assert_eq!(report.deleted_dev_runs, 0);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("dev-runs: denied"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(world.store().bad_port_marks(), 1, "the purge still ran");
+    assert!(exists(&world, &runs[0])?, "nothing was lost");
+    Ok(())
+}
+
+#[test]
+fn sweep_goes_on_after_a_failing_dev_run_delete() -> TestResult {
+    let world = world(&[], &[]);
+    let [first, middle, last] = due_runs(&world)?;
+    bad_ports(&world)?;
+    let denied = StoreError::Io("denied".into());
+    world.dev_runs().fail_delete_of(&middle.id, denied);
+
+    let report = sweep(&deps(&world))?;
+
+    assert_eq!(report.deleted_dev_runs, 2);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains(&middle.id.0),
+        "{:?}",
+        report.warnings
+    );
+    assert!(!exists(&world, &first)?);
+    assert!(exists(&world, &middle)?);
+    assert!(
+        !exists(&world, &last)?,
+        "the run after the failure goes too"
+    );
+    assert_eq!(world.store().bad_port_marks(), 1, "the purge still ran");
+    Ok(())
+}
+
+#[test]
+fn sweep_goes_on_after_a_dev_run_that_cannot_be_read_again() -> TestResult {
+    let world = world(&[], &[]);
+    let [first, middle, last] = due_runs(&world)?;
+    world
+        .dev_runs()
+        .fail_get_of(&middle.id, StoreError::Io("unreadable".into()));
+
+    let report = sweep(&deps(&world))?;
+
+    assert_eq!(report.deleted_dev_runs, 2);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(!exists(&world, &first)? && !exists(&world, &last)?);
+    let left: Vec<DevRunId> = world
+        .dev_runs()
+        .list_all()?
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(left, vec![middle.id]);
+    Ok(())
+}
+
+#[test]
+fn sweep_deletes_a_dev_run_only_if_it_is_still_due_when_it_reads_it_again() -> TestResult {
+    let world = world(&[], &[]);
+    let stale = DevRunRecord {
+        starter: Some(identity(500)),
+        ..dev_run(&world, "revived")
+    };
+    put_run(&world, &stale)?;
+    world.clock().advance(HOUR);
+    // After the sweep listed it, its starter is a live process again.
+    let live = DevRunRecord {
+        starter: Some(identity(600)),
+        ..stale.clone()
+    };
+    world.processes().add_live(identity(600));
+    let store = Arc::clone(&world.deps().dev_runs);
+    let log = testing::CallbackLog::default();
+    let hooked = log.clone();
+    let hook = Box::new(move || hooked.record(|| Ok(store.put(&live)?)));
+    world.dev_runs().on_next_list_all(hook);
+
+    let report = sweep(&deps(&world))?;
+
+    log.check()?;
+    assert_eq!(report.deleted_dev_runs, 0);
+    assert!(exists(&world, &stale)?);
     Ok(())
 }

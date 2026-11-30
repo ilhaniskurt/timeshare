@@ -8,8 +8,10 @@
 use fd_lock::RwLock;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, DirEntry, File};
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, DirEntry, File};
 use std::io::{self, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,6 +19,9 @@ use timeshare_app::ports::store::StoreError;
 use timeshare_domain::ids::is_file_name;
 
 pub(crate) const SCHEMA: u32 = 1;
+
+/// The directory under the state root that holds one directory per project.
+pub(crate) const PROJECTS_DIR: &str = "projects";
 
 #[derive(Serialize)]
 struct Envelope<'a, T> {
@@ -234,6 +239,45 @@ pub(crate) fn lock_file(root: &Path, name: &str) -> Result<RwLock<File>, StoreEr
         .open(&path)
         .map_err(|e| io_err(&path, e))?;
     Ok(RwLock::new(file))
+}
+
+/// Creates `dir` and its missing parents with mode 0700, as the locks do.
+pub(crate) fn create_private_dirs(dir: &Path) -> Result<(), StoreError> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| io_err(dir, e))
+}
+
+/// The files of one directory that a scan read, each with its path, and the ones it
+/// could not read.
+pub(crate) type Scan<T> = (Vec<(PathBuf, T)>, Vec<ReadError>);
+
+/// The envelope files `*.json` of `dir`, in path order. A hidden file (temp files too) is
+/// not listed. A file that cannot be read or parsed, or that has another schema, is in the
+/// second list, not an error. A missing directory is empty.
+pub(crate) fn scan_dir<T: DeserializeOwned>(dir: &Path) -> Result<Scan<T>, StoreError> {
+    let mut paths: Vec<PathBuf> = read_dir_or_empty(dir)?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let visible = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| !n.starts_with('.'));
+            visible && path.extension() == Some(OsStr::new("json"))
+        })
+        .collect();
+    paths.sort();
+    let (mut values, mut skipped) = (Vec::new(), Vec::new());
+    for path in paths {
+        match read_file(&path) {
+            Ok(value) => values.extend(value.map(|v| (path.clone(), v))),
+            Err(e) => skipped.push(e),
+        }
+    }
+    Ok((values, skipped))
 }
 
 /// The entries of `dir`; a missing directory is empty.

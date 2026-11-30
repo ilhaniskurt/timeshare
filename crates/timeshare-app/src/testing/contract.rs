@@ -1,6 +1,6 @@
 use super::TestResult;
 use crate::ports::dev_runs::DevRunStore;
-use crate::ports::store::{StateStore, SupervisorRequest};
+use crate::ports::store::{StateStore, StoreError, SupervisorRequest};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use timeshare_domain::dev_run::{DevRunEnd, DevRunId, DevRunLine, DevRunRecord, DevRunStep};
@@ -88,7 +88,9 @@ pub fn dev_run_store_contract(store: &dyn DevRunStore) -> TestResult {
     put_then_get(store)?;
     list_is_oldest_first(store)?;
     cancel_survives_a_put(store)?;
-    delete_is_idempotent(store)
+    cancel_needs_a_record(store)?;
+    delete_is_idempotent(store)?;
+    bad_ids_are_refused(store)
 }
 
 #[track_caller]
@@ -193,5 +195,59 @@ fn delete_is_idempotent(store: &dyn DevRunStore) -> TestResult {
     assert_eq!(store.get(&project, &keep.id)?, Some(keep.clone()));
     assert!(store.cancel_requested(&project, &keep.id)?);
     store.delete(&project, &keep.id)?;
+    Ok(())
+}
+
+#[track_caller]
+fn cancel_needs_a_record(store: &dyn DevRunStore) -> TestResult {
+    let project = ProjectId(PROJECT.into());
+    let id = run_id("early");
+
+    store.request_cancel(&project, &id)?;
+    assert!(!store.cancel_requested(&project, &id)?);
+
+    store.put(&run("early", PROJECT, 1))?;
+    assert!(
+        !store.cancel_requested(&project, &id)?,
+        "the early mark is gone"
+    );
+    store.request_cancel(&project, &id)?;
+    assert!(store.cancel_requested(&project, &id)?);
+    store.delete(&project, &id)?;
+    Ok(())
+}
+
+#[track_caller]
+fn bad_ids_are_refused(store: &dyn DevRunStore) -> TestResult {
+    let refused = |result: Result<(), StoreError>, what: &str| {
+        assert!(
+            matches!(result, Err(StoreError::Io(_))),
+            "{what}: {result:?}"
+        );
+    };
+    let bad_projects = ["", ".", "..", "../x", "a/b", "a..b"];
+    let bad_ids = ["", ".", "..", "../x", "a/b", "a..b", ".hidden"];
+    for bad in bad_projects {
+        let project = ProjectId(bad.into());
+        let ok = run_id("ok");
+        let what = format!("project {bad:?}");
+        refused(store.put(&run("ok", bad, 1)), &what);
+        refused(store.get(&project, &ok).map(drop), &what);
+        refused(store.list(&project).map(drop), &what);
+        refused(store.request_cancel(&project, &ok), &what);
+        refused(store.cancel_requested(&project, &ok).map(drop), &what);
+        refused(store.delete(&project, &ok), &what);
+    }
+    let project = ProjectId(PROJECT.into());
+    for bad in bad_ids {
+        let id = run_id(bad);
+        let what = format!("id {bad:?}");
+        refused(store.put(&run(bad, PROJECT, 1)), &what);
+        refused(store.get(&project, &id).map(drop), &what);
+        refused(store.request_cancel(&project, &id), &what);
+        refused(store.cancel_requested(&project, &id).map(drop), &what);
+        refused(store.delete(&project, &id), &what);
+    }
+    assert_eq!(store.list_all()?, vec![]);
     Ok(())
 }

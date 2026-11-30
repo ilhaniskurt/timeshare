@@ -31,7 +31,7 @@ line numbers.
 | Project config (`timeshare.toml`) | types `timeshare-app/src/config.rs`, parsing `timeshare-infra/src/config_toml/` (`validate.rs`), JSON schema `timeshare-infra/src/schema.rs` → `schema/timeshare.schema.json` |
 | User config and env overrides | `timeshare-infra/src/user_config.rs` (`apply_file`, `apply_env`) |
 | State store, schema version | `timeshare-infra/src/store_json.rs`, `timeshare-infra/src/fsx.rs` (`SCHEMA`, `guard_newer_schema`) |
-| Dev run records (`dev up`, `view`) | `timeshare-domain/src/dev_run.rs` (`DevRunRecord`, `is_dead`), port `timeshare-app/src/ports/dev_runs.rs` (`DevRunStore`), `timeshare-infra/src/dev_runs_json.rs` (`JsonDevRunStore`: record `<id>.json`, cancel mark `<id>.cancel`), fake `MemDevRuns` and `dev_run_store_contract` in `timeshare-app/src/testing/`, old ones deleted by `usecases/sweep.rs` |
+| Dev run records (`dev up`, `view`) | `timeshare-domain/src/dev_run.rs` (`DevRunRecord`, `is_dead`), port `timeshare-app/src/ports/dev_runs.rs` (`DevRunStore`), `timeshare-infra/src/dev_runs_json.rs` (`JsonDevRunStore`: record `<id>.json`, cancel mark `<id>.cancel`, only for an existing record; the directory scan is `fsx::scan_dir`, shared with `JsonStateStore`), fake `MemDevRuns` and `dev_run_store_contract` in `timeshare-app/src/testing/`, old ones deleted by `usecases/sweep.rs` |
 | Telemetry | `timeshare-domain/src/telemetry/`, `timeshare-app/src/telemetry.rs`, `timeshare-infra/src/telemetry_json.rs` |
 | Runtimes | `crates/timeshare-runtimes/src/` (`command`, `dotnet`, `npm`), `default_registry` in `lib.rs` |
 | Fingerprinters | `timeshare-infra/src/fingerprint_*.rs`, selection in `SelectingFingerprinter::new` |

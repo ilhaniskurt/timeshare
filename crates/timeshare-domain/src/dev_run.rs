@@ -140,6 +140,12 @@ impl DevRunRecord {
     }
 }
 
+/// `runs` oldest first: by `created_at`, then id.
+pub fn oldest_first(mut runs: Vec<DevRunRecord>) -> Vec<DevRunRecord> {
+    runs.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +250,14 @@ mod tests {
             latest[&service("db")],
             &DevRunStep::Planned { waits_for: vec![] }
         );
+    }
+
+    #[test]
+    fn oldest_first_orders_by_creation_then_id() {
+        let at = |id: &str, ms: u64| crate::testing::dev_run(id, "p", Timestamp(ms));
+        let sorted = oldest_first(vec![at("c", 3), at("b", 2), at("a", 2), at("z", 1)]);
+        let ids: Vec<&str> = sorted.iter().map(|r| r.id.0.as_str()).collect();
+        assert_eq!(ids, ["z", "a", "b", "c"]);
     }
 
     #[test]

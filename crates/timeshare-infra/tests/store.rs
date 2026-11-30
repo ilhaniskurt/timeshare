@@ -289,6 +289,22 @@ fn other_schema_instances_lists_each_file_with_its_schema() -> TestResult {
 }
 
 #[test]
+fn scans_skip_hidden_and_non_json_files() -> TestResult {
+    let (dir, store) = store()?;
+    let good = instance(0);
+    store.put_instance(&good)?;
+    let inst_dir = dir.path().join("instances");
+    let written = inst_dir.join(format!("{}.json", good.id.0));
+    fs::copy(&written, inst_dir.join(".copy.json"))?;
+    fs::copy(&written, inst_dir.join("copy.json.tmp"))?;
+    fs::copy(&written, inst_dir.join("copy.txt"))?;
+
+    assert_eq!(store.instances()?, vec![good]);
+    assert_eq!(store.unreadable()?, vec![]);
+    Ok(())
+}
+
+#[test]
 fn scans_skip_corrupt_files() -> TestResult {
     let (dir, store, good, ok) = store_with_bad_files()?;
     fs::remove_file(dir.path().join("instances/future.json"))?;
