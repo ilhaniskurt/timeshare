@@ -907,6 +907,7 @@ fn git_is_asked_once_per_root_within_five_seconds() -> TestResult {
     deps.config = Arc::new(GitBackedConfig {
         git: Arc::<CountingGit>::clone(&git),
         inner: world.deps().config,
+        guards: AtomicUsize::new(0),
     });
     let mut cache = WorktreeCache::default();
 
@@ -931,6 +932,8 @@ fn git_is_asked_once_per_root_within_five_seconds() -> TestResult {
 struct GitBackedConfig {
     git: Arc<dyn GitInfo>,
     inner: Arc<dyn ConfigLoader>,
+    /// The calls of `load_for_guard`.
+    guards: AtomicUsize,
 }
 
 impl ConfigLoader for GitBackedConfig {
@@ -941,6 +944,16 @@ impl ConfigLoader for GitBackedConfig {
     ) -> Result<Option<LoadedConfig>, ConfigError> {
         drop(self.git.checkout(cwd));
         self.inner.load(cwd, registry)
+    }
+
+    // The real loader finds the root without git here.
+    fn load_for_guard(
+        &self,
+        cwd: &Path,
+        registry: &RuntimeRegistry,
+    ) -> Result<Option<timeshare_app::config::ProjectConfig>, ConfigError> {
+        self.guards.fetch_add(1, Ordering::SeqCst);
+        Ok(self.inner.load(cwd, registry)?.map(|l| l.config))
     }
 }
 
@@ -1534,5 +1547,94 @@ fn probe_warnings_are_kept_per_cwd() -> TestResult {
 
     assert_eq!(main.warnings.len(), 1);
     assert_eq!(feat.warnings, Vec::<String>::new());
+    Ok(())
+}
+
+/// The deps of `world` with a counting git and a loader that costs what the real one does.
+fn probing_deps(
+    world: &World,
+) -> (
+    timeshare_app::deps::Deps,
+    Arc<CountingGit>,
+    Arc<GitBackedConfig>,
+) {
+    let git = CountingGit::new(world.deps().git);
+    let config = Arc::new(GitBackedConfig {
+        git: Arc::<CountingGit>::clone(&git),
+        inner: world.deps().config,
+        guards: AtomicUsize::new(0),
+    });
+    let mut deps = world.deps();
+    deps.git = Arc::<CountingGit>::clone(&git);
+    deps.config = Arc::<GitBackedConfig>::clone(&config);
+    (deps, git, config)
+}
+
+const ELSEWHERE: usize = 10;
+
+#[test]
+fn sessions_in_the_repos_of_other_projects_cost_no_git() -> TestResult {
+    let world = demo(&["web"])?;
+    for n in 0..ELSEWHERE {
+        let root = format!("/e/repo{n}");
+        add_config_in(&world, &root, &root, &format!("other{n}"), true)?;
+        put_agent(&world, &format!("s-{n}"), Some(&format!("{root}/src")))?;
+    }
+    put_agent(&world, "s-here", Some(FEAT))?;
+    let (deps, git, _) = probing_deps(&world);
+    let mut cache = WorktreeCache::default();
+
+    let v = view_with(&deps, &mut cache)?;
+
+    assert_eq!(all_session_labels(&v), ["s-here"]);
+    for n in 0..ELSEWHERE {
+        let dir = format!("/e/repo{n}/src");
+        assert_eq!(git.checkouts_of(&dir), 0, "{dir}");
+        assert_eq!(git.checkouts_of(&format!("/e/repo{n}")), 0, "repo {n}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_negative_answer_is_kept_for_a_minute() -> TestResult {
+    let world = demo(&["web"])?;
+    for n in 0..ELSEWHERE {
+        let root = format!("/e/repo{n}");
+        add_config_in(&world, &root, &root, &format!("other{n}"), true)?;
+        put_agent(&world, &format!("s-{n}"), Some(&root))?;
+    }
+    let (deps, _, config) = probing_deps(&world);
+    let mut cache = WorktreeCache::default();
+
+    view_with(&deps, &mut cache)?;
+    let asked = config.guards.load(Ordering::SeqCst);
+    assert_eq!(asked, ELSEWHERE);
+
+    world.clock().advance(Duration::from_secs(30));
+    view_with(&deps, &mut cache)?;
+    assert_eq!(config.guards.load(Ordering::SeqCst), asked, "after 30 s");
+
+    world.clock().advance(Duration::from_secs(31));
+    view_with(&deps, &mut cache)?;
+    assert_eq!(
+        config.guards.load(Ordering::SeqCst),
+        2 * asked,
+        "after 61 s"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_project_of_the_same_name_in_another_repo_is_decided_by_the_full_load() -> TestResult {
+    let world = demo(&["web"])?;
+    add_config_in(&world, "/y/clone", "/y/clone", "demo", true)?;
+    put_agent(&world, "s-clone", Some("/y/clone"))?;
+    put_agent(&world, "s-here", Some(MAIN))?;
+    let (deps, git, _) = probing_deps(&world);
+
+    let v = view_with(&deps, &mut WorktreeCache::default())?;
+
+    assert_eq!(all_session_labels(&v), ["s-here"]);
+    assert_eq!(git.checkouts_of("/y/clone"), 1);
     Ok(())
 }

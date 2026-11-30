@@ -15,13 +15,24 @@ use timeshare_domain::time::Timestamp;
 /// How long git, config and probe answers stay valid.
 const TTL: Duration = Duration::from_secs(5);
 
+/// How long the answer "no config of this project here" stays valid. It is the answer for
+/// every session in another repo, and a session rarely moves into this project.
+const NOT_HERE_TTL: Duration = Duration::from_secs(60);
+
 /// How many events the view shows.
 pub(super) const RECENT_EVENTS: usize = 10;
 
-/// An answer and when it was found.
+/// An answer, when it was found and how long it is good.
 struct Cached<T> {
     at: Timestamp,
+    ttl: Duration,
     value: T,
+}
+
+impl<T> Cached<T> {
+    fn fresh_at(&self, now: Timestamp) -> bool {
+        fresh(self.at, self.ttl, now)
+    }
 }
 
 type ConfigAnswer = Result<Option<LoadedConfig>, ConfigError>;
@@ -57,25 +68,42 @@ type ProbeKey = (ProjectId, PathBuf);
 
 /// Whether an answer found at `at` is still good at `now`. A clock that stepped back
 /// makes every answer stale.
-fn fresh(at: Timestamp, now: Timestamp) -> bool {
-    at <= now && now.since(at) < TTL
+fn fresh(at: Timestamp, ttl: Duration, now: Timestamp) -> bool {
+    at <= now && now.since(at) < ttl
 }
 
 fn kept<'a, V>(map: &'a BTreeMap<PathBuf, Cached<V>>, key: &Path, now: Timestamp) -> Option<&'a V> {
-    map.get(key).filter(|c| fresh(c.at, now)).map(|c| &c.value)
+    map.get(key).filter(|c| c.fresh_at(now)).map(|c| &c.value)
 }
 
 fn put<V>(map: &mut BTreeMap<PathBuf, Cached<V>>, key: PathBuf, now: Timestamp, value: V) {
-    map.insert(key, Cached { at: now, value });
+    put_for(map, key, now, TTL, value);
+}
+
+fn put_for<V>(
+    map: &mut BTreeMap<PathBuf, Cached<V>>,
+    key: PathBuf,
+    now: Timestamp,
+    ttl: Duration,
+    value: V,
+) {
+    map.insert(
+        key,
+        Cached {
+            at: now,
+            ttl,
+            value,
+        },
+    );
 }
 
 impl WorktreeCache {
     /// Forgets what is five seconds old. The next ask for it goes to git or config.
     pub(super) fn expire(&mut self, now: Timestamp) {
-        self.configs.retain(|_, c| fresh(c.at, now));
-        self.places.retain(|_, c| fresh(c.at, now));
-        self.checkouts.retain(|_, c| fresh(c.at, now));
-        if self.probed.as_ref().is_some_and(|p| !fresh(p.at, now)) {
+        self.configs.retain(|_, c| c.fresh_at(now));
+        self.places.retain(|_, c| c.fresh_at(now));
+        self.checkouts.retain(|_, c| c.fresh_at(now));
+        if self.probed.as_ref().is_some_and(|p| !p.fresh_at(now)) {
             self.probed = None;
         }
     }
@@ -93,9 +121,29 @@ impl WorktreeCache {
 
     /// The project and the checkout root of the config that covers `dir`; `None` when none
     /// loads. The config can sit anywhere in the checkout, so each directory is asked.
-    pub(super) fn place_of(&mut self, deps: &Deps, dir: &Path, now: Timestamp) -> Option<Place> {
+    ///
+    /// A config that is not named `project_name` is not this project's, whatever repo it is
+    /// in: the cheap load (no git) tells, and only a config of that name gets the full load
+    /// that decides by repo. The answer "not this project" is kept longer than the others.
+    pub(super) fn place_of(
+        &mut self,
+        deps: &Deps,
+        dir: &Path,
+        project_name: &str,
+        now: Timestamp,
+    ) -> Option<Place> {
         if let Some(place) = kept(&self.places, dir, now) {
             return place.clone();
+        }
+        let named_so = deps
+            .config
+            .load_for_guard(dir, &deps.runtimes)
+            .ok()
+            .flatten()
+            .is_some_and(|config| config.name == project_name);
+        if !named_so {
+            put_for(&mut self.places, dir.to_path_buf(), now, NOT_HERE_TTL, None);
+            return None;
         }
         let loaded = deps.config.load(dir, &deps.runtimes).ok().flatten();
         self.remember(dir, loaded.as_ref(), now)
@@ -146,7 +194,7 @@ impl WorktreeCache {
     ) -> Vec<String> {
         let key: ProbeKey = (key.0.clone(), key.1.to_path_buf());
         if let Some(kept) = &self.probed
-            && fresh(kept.at, now)
+            && kept.fresh_at(now)
             && kept.value.0 == key
         {
             return kept.value.1.clone();
@@ -154,6 +202,7 @@ impl WorktreeCache {
         let warnings = find();
         self.probed = Some(Cached {
             at: now,
+            ttl: TTL,
             value: (key, warnings.clone()),
         });
         warnings

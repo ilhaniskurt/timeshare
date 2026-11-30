@@ -130,6 +130,8 @@ struct Ctx<'a> {
     deps: &'a Deps,
     now: Timestamp,
     project: &'a ProjectId,
+    /// The name of the project in its config.
+    name: &'a str,
     here: &'a Path,
     /// The caller's session key; `None` when the caller cannot be resolved.
     caller: Option<&'a SessionKey>,
@@ -158,6 +160,7 @@ pub fn project_view(
         deps,
         now,
         project: &project,
+        name: &loaded.config.name,
         here: &here,
         caller: key.as_ref(),
     };
