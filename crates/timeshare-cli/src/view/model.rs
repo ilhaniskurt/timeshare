@@ -14,6 +14,7 @@ use crate::view::history::Dir;
 use crate::view::keys::{self, Intent, Mode};
 use crate::view::log_pane::{LogPane, PageRequest, PageResult, SearchRequest, SearchResult};
 use crate::view::tabs::Tabs;
+use crate::view::ui;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -133,6 +134,8 @@ pub struct Model {
     warning: Option<String>,
     panes: BTreeMap<InstanceId, LogPane>,
     pane_size: (u16, u16),
+    /// How many rows of Home are scrolled off; the renderer clamps it.
+    home_scroll: usize,
     pub(super) overlay: Overlay,
     status: Option<Status>,
     hits: HitMap,
@@ -155,7 +158,8 @@ impl Model {
             view_error: None,
             warning: None,
             panes: BTreeMap::new(),
-            pane_size: estimate(size),
+            pane_size: ui::pane_size(size, false, None),
+            home_scroll: 0,
             overlay: Overlay::None,
             status: None,
             hits: HitMap::default(),
@@ -173,6 +177,21 @@ impl Model {
 
     pub fn size(&self) -> (u16, u16) {
         self.size
+    }
+
+    /// How many rows of Home are scrolled off, at most `ui::home::max_scroll`.
+    pub fn home_scroll(&self) -> usize {
+        self.home_scroll
+    }
+
+    /// The size of the log area, which the layout of the renderer gives.
+    pub fn pane_size(&self) -> (u16, u16) {
+        self.pane_size
+    }
+
+    /// The time of the last tick.
+    pub fn now(&self) -> Timestamp {
+        self.now
     }
 
     pub fn tabs(&self) -> &Tabs {
@@ -248,8 +267,13 @@ impl Model {
         self.hits = hits;
     }
 
-    /// The renderer tells the size of the log area of the frame it drew.
-    pub fn set_pane_size(&mut self, width: u16, height: u16) {
+    /// Takes the log area that the layout gives the selected tab, and tells the panes. The
+    /// area depends on the size, on whether the tab shows an instance (it has a panel) and
+    /// on the failure text above the log; so it follows a resize, a new tab and a new view.
+    fn sync_pane_size(&mut self) {
+        let index = self.tabs.selected();
+        let has_instance = self.tabs.row(index).is_some();
+        let (width, height) = ui::pane_size(self.size, has_instance, self.failure_of(index));
         self.pane_size = (width, height);
         for pane in self.panes.values_mut() {
             pane.set_size(width, height);
@@ -262,8 +286,7 @@ impl Model {
             Msg::Mouse(mouse) => self.on_mouse(mouse),
             Msg::Resize(width, height) => {
                 self.size = (width, height);
-                let (w, h) = estimate(self.size);
-                self.set_pane_size(w, h);
+                self.sync_pane_size();
                 Vec::new()
             }
             Msg::Tick(now) => self.on_tick(now),
@@ -341,6 +364,7 @@ impl Model {
                 self.view_error = Some(e);
             }
         }
+        self.sync_pane_size();
         Vec::new()
     }
 
@@ -424,6 +448,36 @@ impl Model {
 
     fn normal(&mut self, intent: Intent) -> Vec<Effect> {
         let rows = i64::from(self.pane_size.1.saturating_sub(1).max(1));
+        if self.tabs.selected() == 0 {
+            match intent {
+                Intent::Up => return self.scroll_home(-1),
+                Intent::Down => return self.scroll_home(1),
+                Intent::PageUp => return self.scroll_home(-rows),
+                Intent::PageDown => return self.scroll_home(rows),
+                Intent::Top => return self.scroll_home(i64::MIN),
+                Intent::Bottom => return self.scroll_home(i64::MAX),
+                Intent::Quit
+                | Intent::LeaveAndQuit
+                | Intent::Tab(_)
+                | Intent::NextTab
+                | Intent::PrevTab
+                | Intent::Follow
+                | Intent::Search
+                | Intent::NextMatch
+                | Intent::PrevMatch
+                | Intent::Select
+                | Intent::Copy
+                | Intent::Restart
+                | Intent::Join
+                | Intent::Profiles
+                | Intent::Help
+                | Intent::Accept
+                | Intent::Cancel
+                | Intent::Yes
+                | Intent::Char(_)
+                | Intent::Backspace => {}
+            }
+        }
         match intent {
             Intent::Tab(n) => self.select(n),
             Intent::NextTab => self.select(self.tabs.step(true)),
@@ -496,12 +550,27 @@ impl Model {
         if !self.tabs.select(index) {
             return Vec::new();
         }
+        self.sync_pane_size();
         self.pane_mut();
         self.page(false).into_iter().collect()
     }
 
     fn scroll(&mut self, rows: i64) -> Vec<Effect> {
+        if self.tabs.selected() == 0 {
+            return self.scroll_home(rows);
+        }
         self.with_pane(|pane| pane.scroll(rows))
+    }
+
+    /// Moves Home by `rows` (clamped to its height; the extremes go to the ends).
+    fn scroll_home(&mut self, rows: i64) -> Vec<Effect> {
+        let max = ui::home::max_scroll(self);
+        let at = i64::try_from(self.home_scroll.min(max)).unwrap_or(i64::MAX);
+        let moved = at
+            .saturating_add(rows)
+            .clamp(0, i64::try_from(max).unwrap_or(i64::MAX));
+        self.home_scroll = usize::try_from(moved).unwrap_or(0);
+        Vec::new()
     }
 
     /// An arrow: the selection grows by a line, else the view moves by a row.
@@ -593,11 +662,6 @@ impl Model {
         self.say(format!("copied {count} {lines}"));
         vec![Effect::Copy(text)]
     }
-}
-
-/// The log area before the renderer says: the screen without the bars.
-fn estimate((width, height): (u16, u16)) -> (u16, u16) {
-    (width, height.saturating_sub(3).max(1))
 }
 
 fn due(last: Option<Timestamp>, now: Timestamp, every: Duration) -> bool {

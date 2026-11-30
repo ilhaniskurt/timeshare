@@ -26,8 +26,9 @@ struct H {
 
 impl H {
     fn new() -> Self {
-        let mut model = Model::new(PathBuf::from(HERE), (100, 30), at(0));
-        model.set_pane_size(60, 5);
+        // 60 columns and 11 rows give a log area of 60 x 5: a tab, a rule, the log, a rule
+        // and a panel of one row, a rule and the footer.
+        let model = Model::new(PathBuf::from(HERE), (60, 11), at(0));
         Self {
             model,
             log: FakeLog::numbered(50),

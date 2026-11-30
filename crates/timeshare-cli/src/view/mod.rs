@@ -11,3 +11,4 @@ pub mod keys;
 pub mod log_pane;
 pub mod model;
 pub mod tabs;
+pub mod ui;

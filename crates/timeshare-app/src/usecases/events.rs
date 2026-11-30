@@ -245,7 +245,8 @@ fn event_line(e: &Event, url: Option<&String>) -> String {
     format!("{head}: {text}")
 }
 
-fn reason_text(reason: StopReason) -> &'static str {
+/// The words for why an instance stopped.
+pub fn reason_text(reason: StopReason) -> &'static str {
     match reason {
         StopReason::LingerEnded => "linger ended",
         StopReason::Requested => "requested",
@@ -257,7 +258,7 @@ fn reason_text(reason: StopReason) -> &'static str {
 }
 
 /// The time of day in UTC, as `HH:MM UTC`.
-fn clock_text(at: Timestamp) -> String {
+pub fn clock_text(at: Timestamp) -> String {
     let minutes = at.0 / 60_000 % (24 * 60);
     format!("{:02}:{:02} UTC", minutes / 60, minutes % 60)
 }

@@ -1,0 +1,264 @@
+use super::super::support::*;
+use crate::view::fixtures::*;
+use crate::view::model::{Msg, Snapshot};
+use crossterm::event::KeyCode;
+use ratatui::style::{Color, Modifier};
+use std::collections::BTreeMap;
+use timeshare_app::testing::TestResult;
+use timeshare_app::usecases::project_view::{ProjectView, Relation, RunState};
+use timeshare_domain::instance::InstanceState;
+
+const FEAT: &str = "/work/app/.worktrees/feat-map";
+
+fn marks_view(feat_web: InstanceState) -> ProjectView {
+    view(
+        HERE,
+        &["api", "web"],
+        [
+            ready("api", HERE, Relation::Started),
+            row("web", HERE, Relation::Joined, InstanceState::Starting),
+            ready("api", FEAT, Relation::ViewOnly),
+            row("web", FEAT, Relation::ViewOnly, feat_web),
+        ],
+        Vec::new(),
+    )
+}
+
+#[test]
+fn marks_and_colors() -> TestResult {
+    let mut model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let shot = render(&model, 124, 30)?;
+    assert!(shot.has("0 Home"));
+    assert_eq!(
+        shot.style_of("◆")?.fg,
+        Some(Color::Green),
+        "{}",
+        shot.text()
+    );
+    assert_eq!(shot.style_of("◇")?.fg, Some(Color::Yellow));
+    let ring: Vec<_> = shot
+        .find_all("○")
+        .into_iter()
+        .filter(|(_, y)| *y == 0)
+        .collect();
+    assert_eq!(ring.len(), 2);
+    let (x, y) = *ring.first().ok_or("no view only mark")?;
+    assert_eq!(shot.style_at(x, y).fg, Some(Color::Green));
+    assert!(
+        shot.style_at(x, y).add_modifier.contains(Modifier::DIM),
+        "dim for view only"
+    );
+    let (x, y) = shot.find("api@feat-map").ok_or("no foreign tab")?;
+    assert!(shot.style_at(x, y).add_modifier.contains(Modifier::DIM));
+    let (x, y) = shot.find("api ").ok_or("no tab")?;
+    assert!(!shot.style_at(x, y).add_modifier.contains(Modifier::DIM));
+
+    // A crash while another tab is selected: red mark, a red `!` after the name.
+    let mut crashed = marks_view(InstanceState::Crashed);
+    crashed.worktrees[1].instances[0].instance.exit_code = Some(1);
+    model.update(Msg::View(Ok(snapshot(crashed))));
+    let shot = render(&model, 124, 30)?;
+    let ring: Vec<_> = shot
+        .find_all("○")
+        .into_iter()
+        .filter(|(_, y)| *y == 0)
+        .collect();
+    let (x, y) = *ring.get(1).ok_or("no second view only mark")?;
+    assert_eq!(shot.style_at(x, y).fg, Some(Color::Red));
+    assert_eq!(shot.style_of("!")?.fg, Some(Color::Red), "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn a_stopped_or_gone_instance_is_grey() -> TestResult {
+    let mut model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    // The instance of web leaves the view: its tab stays, grey.
+    let mut without = marks_view(InstanceState::Ready);
+    without.worktrees[0]
+        .instances
+        .retain(|r| r.instance.key.service.0 != "web");
+    model.update(Msg::View(Ok(snapshot(without))));
+    let shot = render(&model, 124, 30)?;
+    assert_eq!(
+        shot.style_of("◇")?.fg,
+        Some(Color::DarkGray),
+        "{}",
+        shot.text()
+    );
+    Ok(())
+}
+
+#[test]
+fn unread_output_has_a_dot_and_a_look_clears_it() -> TestResult {
+    let mut model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let view = marks_view(InstanceState::Ready);
+    let api = id_of(&view.worktrees[0].instances[0]);
+    for end in [1_u64, 9] {
+        let log_ends = BTreeMap::from([(api.clone(), end)]);
+        model.update(Msg::View(Ok(Snapshot {
+            view: view.clone(),
+            log_ends,
+        })));
+    }
+    let shot = render(&model, 124, 30)?;
+    assert!(shot.has("•"), "{}", shot.text());
+    let digit = KeyCode::Char('1');
+    press(&mut model, digit);
+    let shot = render(&model, 124, 30)?;
+    assert!(!shot.has("•"), "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn a_bar_between_the_groups() -> TestResult {
+    let model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let shot = render(&model, 124, 30)?;
+    let (bar, _) = shot.find("┊").ok_or("no separator")?;
+    let (web, _) = shot.find("web ").ok_or("no web tab")?;
+    let (foreign, _) = shot.find("api@feat-map").ok_or("no foreign tab")?;
+    assert!(web < bar && bar < foreign, "{}", shot.row(0));
+    assert_eq!(shot.find_all("┊").len(), 1);
+    Ok(())
+}
+
+#[test]
+fn no_bar_without_tabs_of_other_checkouts() -> TestResult {
+    let model = model_of(spec_view(), (124, 30));
+    assert!(!render(&model, 124, 30)?.has("┊"));
+    Ok(())
+}
+
+fn many(n: usize) -> ProjectView {
+    let names: Vec<String> = (1..=n).map(|i| format!("svc{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    view(
+        HERE,
+        &refs,
+        names.iter().map(|n| ready(n, HERE, Relation::Started)),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn tab_bar_scrolls_to_the_selected_tab() -> TestResult {
+    let mut model = model_of(many(19), (80, 24));
+    let first = render(&model, 80, 24)?;
+    assert!(first.has("0 Home"));
+    assert!(first.has("›") && !first.has("‹"), "{}", first.row(0));
+    for _ in 0..15 {
+        press(&mut model, KeyCode::Right);
+    }
+    let middle = render(&model, 80, 24)?;
+    assert_eq!(model.selected(), 15);
+    assert!(
+        middle.has("15 ") && middle.has("svc15"),
+        "{}",
+        middle.row(0)
+    );
+    assert!(!middle.has("0 Home"));
+    assert!(middle.row(0).starts_with('‹'), "{}", middle.row(0));
+    assert!(middle.row(0).ends_with('›'), "{}", middle.row(0));
+    for _ in 0..4 {
+        press(&mut model, KeyCode::Right);
+    }
+    let last = render(&model, 80, 24)?;
+    assert!(last.has("svc19"));
+    assert!(last.has("‹") && !last.has("›"), "{}", last.row(0));
+    for (columns, _) in &last.hits.cells {
+        assert!(columns.end <= 80);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_tab_after_the_selected_one_is_in_view() -> TestResult {
+    for width in [30_u16, 40, 55, 80] {
+        let mut model = model_of(many(12), (width, 12));
+        for tab in 0..12 {
+            let shot = render(&model, width, 12)?;
+            let next = shot.hits.cells.iter().any(|(_, t)| *t == tab + 1);
+            assert!(
+                next,
+                "tab {} after {tab} at {width}: {}",
+                tab + 1,
+                shot.row(0)
+            );
+            press(&mut model, KeyCode::Right);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_tab_of_the_bar_can_be_the_selected_one() -> TestResult {
+    for width in [20_u16, 40, 80] {
+        let mut model = model_of(many(12), (width, 12));
+        for tab in 0..=12 {
+            let shot = render(&model, width, 12)?;
+            let hit = shot.hits.cells.iter().any(|(_, t)| *t == tab);
+            assert!(hit, "tab {tab} of 12 at {width}: {}", shot.row(0));
+            press(&mut model, KeyCode::Right);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_selected_tab_is_reversed() -> TestResult {
+    let mut model = model_of(spec_view(), (124, 30));
+    press(&mut model, KeyCode::Char('2'));
+    let shot = render(&model, 124, 30)?;
+    assert!(
+        shot.style_of("web")?
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
+    assert!(
+        !shot
+            .style_of("api")?
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_planned_tab_has_no_mark_and_its_name_tells_if_a_run_plans_it() -> TestResult {
+    let mut v = marks_view(InstanceState::Ready);
+    v.worktrees.truncate(1);
+    v.worktrees[0].instances.truncate(1);
+    v.services = vec![svc("api"), svc("web")];
+    v.runs = vec![run(HERE, &["web"], RunState::Running, vec![plan("web")])];
+    let mut model = model_of(v.clone(), (124, 30));
+    let shot = render(&model, 124, 30)?;
+    let row = shot.row(0);
+    assert!(row.contains(" 2 web"), "{row}");
+    assert_eq!(shot.style_of("web")?.fg, Some(Color::Yellow));
+
+    // The run ends: the tab keeps its place, and its name is dim.
+    v.runs[0].state = RunState::Dead;
+    model.update(Msg::View(Ok(snapshot(v))));
+    let shot = render(&model, 124, 30)?;
+    let style = shot.style_of("web")?;
+    assert_ne!(style.fg, Some(Color::Yellow), "{}", shot.row(0));
+    assert!(
+        style.add_modifier.contains(Modifier::DIM),
+        "{}",
+        shot.row(0)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_hit_map_ranges_cover_the_labels_and_do_not_overlap() -> TestResult {
+    let model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let shot = render(&model, 124, 30)?;
+    let mut end = 0;
+    for (n, (columns, tab)) in shot.hits.cells.iter().enumerate() {
+        assert_eq!(*tab, n);
+        assert!(columns.start >= end && columns.end > columns.start);
+        end = columns.end;
+    }
+    assert_eq!(shot.hits.cells.len(), 5);
+    Ok(())
+}
