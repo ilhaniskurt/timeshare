@@ -253,6 +253,7 @@ impl Instance {
 mod tests {
     use super::*;
     use crate::ids::{ProjectId, ServiceName};
+    use crate::session::SessionKey;
     use crate::testing::{TestResult, expect_err};
 
     impl Instance {
@@ -651,15 +652,66 @@ mod tests {
         Ok(())
     }
 
+    /// An instance as the version before `starter_label` wrote it.
+    const OLD_INSTANCE: &str = r#"{
+        "key": {"project": "app-00000000", "service": "web", "checkout": "/work/app", "ordinal": 0},
+        "id": "app-00000000.web.70467eff.0",
+        "generation": "gen-0",
+        "state": "Ready",
+        "port": 20000,
+        "scheme": "http",
+        "url": "http://localhost:20000",
+        "branch": null,
+        "worktree": false,
+        "is_primary": true,
+        "head_at_start": null,
+        "dirty_at_start": false,
+        "fingerprint_at_start": {"full": "fp", "groups": {}},
+        "fingerprint_at_ready": null,
+        "reload": "Watch",
+        "last_ready_at": null,
+        "readiness": null,
+        "log_path": "/fake-logs/x.log",
+        "supervisor": null,
+        "child": null,
+        "child_pgid": null,
+        "capabilities": {},
+        "holders": [],
+        "started_at": 1,
+        "linger": {"secs": 600, "nanos": 0},
+        "linger_since": null,
+        "exit_code": null,
+        "orphan_since": null,
+        "config_hash": null
+    }"#;
+
     #[test]
     fn instance_without_starter_label_still_reads() -> TestResult {
-        let json = serde_json::to_value(Instance::sample())?;
-        assert!(
-            json.get("starter_label").is_none(),
-            "starter_label is not written when None"
-        );
-        let read: Instance = serde_json::from_value(json)?;
+        let read: Instance = serde_json::from_str(OLD_INSTANCE)?;
+        assert_eq!(read.starter, None);
         assert_eq!(read.starter_label, None);
+        let json = serde_json::to_value(&read)?;
+        for field in ["starter", "starter_label"] {
+            assert!(
+                json.get(field).is_none(),
+                "{field} is not written when None"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn starter_and_label_round_trip() -> TestResult {
+        let starter = SessionKey::Human { uid: 1 };
+        let set = Instance {
+            starter: Some(starter.clone()),
+            starter_label: Some("a".into()),
+            ..Instance::sample()
+        };
+        let read: Instance = serde_json::from_value(serde_json::to_value(&set)?)?;
+        assert_eq!(read.starter, Some(starter));
+        assert_eq!(read.starter_label.as_deref(), Some("a"));
+        assert_eq!(read, set);
         Ok(())
     }
 

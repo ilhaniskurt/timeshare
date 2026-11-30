@@ -382,6 +382,48 @@ async fn explicit_cwd_of_up_is_the_work_dir() -> TestResult {
 }
 
 #[tokio::test]
+async fn restart_stores_the_work_dir_only_with_an_explicit_cwd() -> TestResult {
+    let world = World::new()?;
+    let worktree = add_worktree(&world)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+    let up = json!({"services": ["web"], "mode": "here", "cwd": worktree});
+    let (is_error, env) = call(&client, "up", up).await?;
+    assert!(!is_error, "{env}");
+
+    let (is_error, env) = call(&client, "restart", json!({"service": "web"})).await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(
+        only_session(&world)?.work_dir,
+        Some(worktree.clone()),
+        "no cwd: the stored dir stays"
+    );
+    forget_work_dir(&world)?;
+    let (is_error, env) = call(&client, "restart", json!({"service": "web"})).await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(
+        only_session(&world)?.work_dir,
+        None,
+        "no cwd: nothing stored"
+    );
+
+    let with_cwd = json!({"service": "web", "cwd": worktree});
+    let (is_error, env) = call(&client, "restart", with_cwd).await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(only_session(&world)?.work_dir, Some(worktree));
+    client.cancel().await?;
+    Ok(())
+}
+
+/// Forgets the work dir of the one stored session.
+#[track_caller]
+fn forget_work_dir(world: &World) -> TestResult {
+    let mut session = only_session(world)?;
+    session.work_dir = None;
+    Ok(world.store().put_session(&session)?)
+}
+
+#[tokio::test]
 async fn cwd_of_ls_is_not() -> TestResult {
     let world = World::new()?;
     let worktree = add_worktree(&world)?;

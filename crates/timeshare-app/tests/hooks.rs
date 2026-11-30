@@ -541,6 +541,74 @@ fn record_work_dir_wins_over_the_hook_cwd() -> TestResult {
 }
 
 #[test]
+fn a_first_hook_cwd_keeps_the_work_dir_of_up() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let deps = world.deps();
+    let active = Activity::Active {
+        since: deps.clock.now(),
+    };
+    put_session(&world, "s-1", active)?;
+    assert_eq!(session(&world)?.cwd, None);
+
+    record_work_dir(&deps, &hint(), WT.as_ref())?;
+    world.clock().advance(MIN);
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+
+    let stored = session(&world)?;
+    assert_eq!(stored.cwd.as_deref(), Some(Path::new(MAIN)));
+    assert_eq!(stored.working_dir(), Some(Path::new(WT)));
+    Ok(())
+}
+
+#[test]
+fn record_work_dir_never_creates_a_session() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    set_caller(&world, "s-1");
+
+    record_work_dir(&world.deps(), &hint(), WT.as_ref())?;
+
+    assert_eq!(world.store().sessions()?, Vec::<Session>::new());
+    Ok(())
+}
+
+#[test]
+fn start_starts_the_dir_over_inside_the_refresh_window() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let deps = world.deps();
+    let active = Activity::Active {
+        since: deps.clock.now(),
+    };
+    put_session(&world, "s-1", active)?;
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+    record_work_dir(&deps, &hint(), WT.as_ref())?;
+    let puts = world.store().session_puts();
+
+    track_activity(&deps, &hint(), ActivityKind::Start, Some(MAIN.as_ref()))?;
+
+    let stored = session(&world)?;
+    assert_eq!(stored.working_dir(), Some(Path::new(MAIN)), "{stored:?}");
+    assert_eq!(world.store().session_puts(), puts + 1);
+    Ok(())
+}
+
+#[test]
+fn start_never_creates_a_session() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    set_caller(&world, "s-1");
+
+    let tracked = track_activity(
+        &world.deps(),
+        &hint(),
+        ActivityKind::Start,
+        Some(MAIN.as_ref()),
+    )?;
+
+    assert_eq!(tracked, None);
+    assert_eq!(world.store().sessions()?, Vec::<Session>::new());
+    Ok(())
+}
+
+#[test]
 fn session_start_returns_the_context_block() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let mut web = running(&world, "web", MAIN, 100)?;

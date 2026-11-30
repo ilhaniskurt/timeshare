@@ -24,6 +24,8 @@ pub enum ActivityKind {
     Active,
     /// The agent stopped and waits for the user.
     Idle,
+    /// A session started: like `Active`, and its directory starts over.
+    Start,
 }
 
 /// Marks the caller's session Active or Idle and returns the message to show when a
@@ -43,12 +45,18 @@ pub fn record_activity(
 }
 
 /// Records `dir` as the working directory of the caller's session, which wins over the
-/// hook `cwd` until a hook reports another directory.
+/// hook `cwd` until a hook reports another directory. A caller with no session record
+/// gets nothing: a sweep may have deleted it while `up` waited.
 pub fn record_work_dir(deps: &Deps, hint: &CallerHint, dir: &Path) -> Result<(), AppError> {
     let caller = deps.sessions.resolve(hint)?;
-    update_session(deps, &caller, deps.clock.now(), |s| {
-        s.work_dir = Some(dir.to_path_buf());
-    })?;
+    let _lock = deps.lock.sessions()?;
+    let Some(mut session) = deps.store.session(&caller.key())? else {
+        return Ok(());
+    };
+    if session.work_dir.as_deref() != Some(dir) {
+        session.work_dir = Some(dir.to_path_buf());
+        deps.store.put_session(&session)?;
+    }
     Ok(())
 }
 
@@ -81,14 +89,16 @@ pub fn track_activity(
     let was_parked = session_liveness(deps, &before, now) == Liveness::Parked;
     update_session(deps, &caller, now, |s| {
         match kind {
-            ActivityKind::Active => s.mark_active(now),
+            ActivityKind::Active | ActivityKind::Start => s.mark_active(now),
             ActivityKind::Idle => s.mark_idle(now),
         }
-        if let Some(dir) = cwd {
-            s.set_cwd(dir);
+        match (kind, cwd) {
+            (_, None) => {}
+            (ActivityKind::Start, Some(dir)) => s.start_in(dir),
+            (_, Some(dir)) => s.set_cwd(dir),
         }
     })?;
-    if !(was_parked && kind == ActivityKind::Active) {
+    if !(was_parked && kind != ActivityKind::Idle) {
         return Ok(Some(Tracked::default()));
     }
     // A claim on an instance that is already deleted names no service, so it is skipped.

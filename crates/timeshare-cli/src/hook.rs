@@ -163,8 +163,8 @@ fn dispatch(
     // The revive message and the unseen events, for any caller with a session record,
     // whatever the cwd: the instances it holds may be in another project. A caller
     // without a record costs one session read.
-    let news = || -> Result<Option<String>, AppError> {
-        let Some(tracked) = track_activity(&deps, &hint, ActivityKind::Active, cwd)? else {
+    let news = |kind: ActivityKind| -> Result<Option<String>, AppError> {
+        let Some(tracked) = track_activity(&deps, &hint, kind, cwd)? else {
             return Ok(None);
         };
         let unseen = unseen_context(&deps, &hint)?;
@@ -183,9 +183,9 @@ fn dispatch(
                 }
                 Ok(started.map(|c| context(event, &c)))
             }
-            None => news(),
+            None => news(ActivityKind::Start),
         },
-        HookEvent::UserPromptSubmit | HookEvent::PostToolUse => news(),
+        HookEvent::UserPromptSubmit | HookEvent::PostToolUse => news(ActivityKind::Active),
         HookEvent::PreToolUse => {
             if input.tool_name.as_deref() == Some("Bash")
                 && let Some(command) = bash_command(input)

@@ -646,6 +646,35 @@ fn post_tool_use_stores_cwd() -> TestResult {
 }
 
 #[test]
+fn session_start_without_a_config_starts_the_dir_over() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sess = Sess::new("s-1")?;
+    let outside = world.outside.path();
+    let startup = json!({"source": "startup"});
+
+    world.hook(&sess, "SessionStart", outside, &startup)?;
+    assert_eq!(
+        world.store().sessions()?,
+        Vec::<Session>::new(),
+        "an unknown session is not created"
+    );
+
+    world.start(&sess)?;
+    for _ in 0..2 {
+        let mut stored = world.session(&sess)?;
+        stored.work_dir = Some(world.root()?);
+        world.store().put_session(&stored)?;
+
+        world.hook(&sess, "SessionStart", outside, &startup)?;
+
+        let after = world.session(&sess)?;
+        assert_eq!(after.work_dir, None);
+        assert_eq!(after.cwd.as_deref(), Some(outside));
+    }
+    Ok(())
+}
+
+#[test]
 fn guard_deny_does_not_record_activity() -> TestResult {
     let world = World::new(Some(CONFIG))?;
     let sess = Sess::new("s-1")?;

@@ -160,6 +160,27 @@ pub(crate) struct Cwd {
     cwd: Option<String>,
 }
 
+impl Cwd {
+    /// The given `cwd`, and whether the call gave one.
+    fn take_explicit(&mut self) -> (Option<String>, bool) {
+        let cwd = self.cwd.take();
+        let explicit = cwd.is_some();
+        (cwd, explicit)
+    }
+}
+
+/// `result`, after storing the work dir of the session when the call gave its own `cwd`.
+fn noting_work_dir<T>(
+    explicit_cwd: bool,
+    call: &Call<'_>,
+    result: Result<T, AppError>,
+) -> Result<T, AppError> {
+    if explicit_cwd {
+        up::note_work_dir(call, &result);
+    }
+    result
+}
+
 /// Parameters of `up`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct UpParams {
@@ -387,8 +408,8 @@ worktree)."
         &self,
         Parameters(mut p): Parameters<UpParams>,
     ) -> Result<CallToolResult, McpError> {
-        let explicit_cwd = p.at.cwd.is_some();
-        self.blocking("up", p.at.cwd.take(), move |call| {
+        let (cwd, explicit_cwd) = p.at.take_explicit();
+        self.blocking("up", cwd, move |call| {
             let options = up::UpOptions {
                 mode: match p.mode {
                     UpMode::Auto => Mode::Auto,
@@ -400,10 +421,7 @@ worktree)."
                 note: p.note,
             };
             let result = up::view(call.deps, &up::request(call, &p.services, options));
-            if explicit_cwd {
-                up::note_work_dir(call, &result);
-            }
-            result
+            noting_work_dir(explicit_cwd, call, result)
         })
         .await
     }
@@ -542,13 +560,10 @@ worktree)."
         &self,
         Parameters(mut p): Parameters<RestartParams>,
     ) -> Result<CallToolResult, McpError> {
-        let explicit_cwd = p.at.cwd.is_some();
-        self.blocking("restart", p.at.cwd.take(), move |call| {
+        let (cwd, explicit_cwd) = p.at.take_explicit();
+        self.blocking("restart", cwd, move |call| {
             let result = restart::view(call.deps, &p.request(call.cwd, call.hint)?);
-            if explicit_cwd {
-                up::note_work_dir(call, &result);
-            }
-            result
+            noting_work_dir(explicit_cwd, call, result)
         })
         .await
     }
