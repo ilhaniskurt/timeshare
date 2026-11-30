@@ -1,7 +1,8 @@
 use super::*;
 use crate::view::fixtures::*;
 use timeshare_app::testing::{TestResult, expect_err};
-use timeshare_app::usecases::project_view::{ProjectView, Relation, RunState};
+use timeshare_app::usecases::project_view::{InstanceRow, ProjectView, Relation, RunRow, RunState};
+use timeshare_domain::ids::InstanceId;
 use timeshare_domain::instance::InstanceState;
 
 fn names(tabs: &Tabs) -> Vec<String> {
@@ -310,6 +311,7 @@ fn new_output_sets_unread_until_selected() -> TestResult {
         "the selected tab has no unread output"
     );
     tabs.select(0);
+    tabs.note_log_ends(&ends(10, 30));
     tabs.note_log_ends(&ends(10, 5));
     assert!(
         tab(&tabs, "web")?.unread,
@@ -365,4 +367,465 @@ fn one_crash_marks_once() -> TestResult {
     tabs.sync(&crash_view(InstanceState::Crashed));
     assert!(tab(&tabs, "web")?.crash_unseen, "a new crash marks again");
     Ok(())
+}
+
+const WT: &str = "/work/wt";
+
+fn main_web(relation: Relation) -> InstanceRow {
+    ready("web", HERE, relation)
+}
+
+fn is_slot(tab: &Tab, service: &str) -> bool {
+    tab.id == TabId::Here(svc(service))
+}
+
+fn run_with(state: RunState, instance: &InstanceRow) -> RunRow {
+    run(
+        WT,
+        &["web"],
+        state,
+        vec![plan("web"), committed("web", &id_of(instance))],
+    )
+}
+
+#[test]
+fn a_slot_that_adopts_an_instance_removes_its_tab_and_carries_the_marks() -> TestResult {
+    let mut tabs = Tabs::new();
+    let main = main_web(Relation::Joined);
+    let ends = |n: u64| [(id_of(&main), n)].into_iter().collect();
+    tabs.sync(&view(WT, &["web"], vec![], vec![]));
+    tabs.sync(&view(WT, &["web"], vec![main.clone()], vec![]));
+    assert_eq!(names(&tabs), ["Home", "web@main"]);
+    assert!(matches!(tabs.tabs()[1].id, TabId::Instance(_)));
+    tabs.note_log_ends(&ends(1));
+    tabs.note_log_ends(&ends(2));
+    assert!(tab(&tabs, "web@main")?.unread);
+    let run = run_with(RunState::Running, &main);
+    tabs.sync(&view(WT, &["web"], vec![main], vec![run]));
+    assert_eq!(names(&tabs), ["Home", "web@main"]);
+    let merged = tab(&tabs, "web@main")?;
+    assert!(is_slot(&merged, "web"), "{merged:?}");
+    assert!(merged.unread, "the marks go to the slot");
+    Ok(())
+}
+
+#[test]
+fn a_selected_instance_tab_that_is_merged_leaves_the_slot_selected() {
+    let mut tabs = Tabs::new();
+    let main = main_web(Relation::Joined);
+    let other = ready("api", "/work/feat", Relation::ViewOnly);
+    tabs.sync(&view(WT, &["web"], vec![], vec![]));
+    tabs.sync(&view(
+        WT,
+        &["web"],
+        vec![other.clone(), main.clone()],
+        vec![],
+    ));
+    assert_eq!(names(&tabs), ["Home", "api@feat", "web@main"]);
+    assert!(tabs.select(2));
+    let run = run_with(RunState::Running, &main);
+    tabs.sync(&view(WT, &["web"], vec![other, main], vec![run]));
+    assert_eq!(names(&tabs), ["Home", "web@main", "api@feat"]);
+    assert_eq!(tabs.selected(), 1);
+    assert!(is_slot(&tabs.tabs()[1], "web"));
+}
+
+#[test]
+fn a_merge_before_the_selected_tab_keeps_that_tab_selected() -> TestResult {
+    let mut tabs = Tabs::new();
+    let main = main_web(Relation::Joined);
+    let other = ready("api", "/work/feat", Relation::ViewOnly);
+    tabs.sync(&view(WT, &["web"], vec![], vec![]));
+    tabs.sync(&view(
+        WT,
+        &["web"],
+        vec![other.clone(), main.clone()],
+        vec![],
+    ));
+    assert!(tabs.select(index(&tabs, "api@feat")?));
+    let run = run_with(RunState::Running, &main);
+    tabs.sync(&view(WT, &["web"], vec![other, main], vec![run]));
+    assert_eq!(tabs.selected(), index(&tabs, "api@feat")?);
+    Ok(())
+}
+
+#[test]
+fn a_service_enabled_later_takes_its_instance_from_the_instance_tab() {
+    let mut tabs = Tabs::new();
+    let web = ready("web", HERE, Relation::Started);
+    tabs.sync(&view(HERE, &[], vec![web.clone()], vec![]));
+    assert_eq!(names(&tabs), ["Home", "web@main"]);
+    assert_eq!(
+        tabs.split(),
+        2,
+        "an instance of this checkout is before the split"
+    );
+    assert!(tabs.select(1));
+    tabs.sync(&view(HERE, &["web"], vec![web], vec![]));
+    assert_eq!(names(&tabs), ["Home", "web"]);
+    assert!(is_slot(&tabs.tabs()[1], "web"));
+    assert_eq!(tabs.selected(), 1);
+}
+
+#[test]
+fn a_live_instance_of_this_checkout_takes_the_slot_of_a_gone_foreign_one() -> TestResult {
+    let mut tabs = Tabs::new();
+    tabs.sync(&view(
+        WT,
+        &["web"],
+        vec![main_web(Relation::Joined)],
+        vec![],
+    ));
+    assert_eq!(names(&tabs), ["Home", "web@main"]);
+    assert!(is_slot(&tabs.tabs()[1], "web"));
+    assert!(tabs.select(1));
+    tabs.sync(&view(WT, &["web"], vec![], vec![]));
+    assert!(tab(&tabs, "web@main")?.gone);
+    let here = ready("web", WT, Relation::Started);
+    tabs.sync(&view(WT, &["web"], vec![here.clone()], vec![]));
+    assert_eq!(names(&tabs), ["Home", "web", "web@main"]);
+    assert_eq!(tabs.split(), 2);
+    let slot = tab(&tabs, "web")?;
+    assert!(is_slot(&slot, "web"));
+    assert_eq!(slot.instance, Some(id_of(&here)));
+    assert!(!slot.gone);
+    let old = tab(&tabs, "web@main")?;
+    assert!(matches!(old.id, TabId::Instance(_)));
+    assert!(old.gone, "the displaced instance keeps a grey tab");
+    assert_eq!(tabs.selected(), 1, "the selected slot stays selected");
+    assert_eq!(
+        tabs.row(2).map(|r| r.instance.state),
+        Some(InstanceState::Ready)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_live_instance_of_this_checkout_takes_the_slot_of_a_live_foreign_one() -> TestResult {
+    let mut tabs = Tabs::new();
+    let main = main_web(Relation::Joined);
+    tabs.sync(&view(WT, &["web"], vec![main.clone()], vec![]));
+    assert!(tabs.select(1));
+    let here = ready("web", WT, Relation::Started);
+    tabs.sync(&view(
+        WT,
+        &["web"],
+        vec![main.clone(), here.clone()],
+        vec![],
+    ));
+    assert_eq!(names(&tabs), ["Home", "web", "web@main"]);
+    assert_eq!(tab(&tabs, "web")?.instance, Some(id_of(&here)));
+    let old = tab(&tabs, "web@main")?;
+    assert_eq!(old.instance, Some(id_of(&main)));
+    assert!(!old.gone);
+    assert!(index(&tabs, "web@main")? >= tabs.split());
+    assert_eq!(tabs.selected(), 1);
+    Ok(())
+}
+
+#[test]
+fn other_instances_of_this_checkout_are_tabs_before_the_split_after_the_slots() {
+    let mut tabs = Tabs::new();
+    let rows = vec![
+        ready("web", "/work/feat", Relation::ViewOnly),
+        row_at("web", HERE, 1, Relation::ViewOnly, InstanceState::Ready),
+        ready("db", HERE, Relation::ViewOnly),
+        ready("web", HERE, Relation::ViewOnly),
+        ready("api", HERE, Relation::ViewOnly),
+    ];
+    tabs.sync(&view(HERE, &["api", "web"], rows.clone(), vec![]));
+    assert_eq!(
+        names(&tabs),
+        ["Home", "api", "web", "db@main", "web@main#1", "web@feat"]
+    );
+    assert_eq!(tabs.split(), 5);
+    let mut more = rows;
+    more.push(row_at(
+        "api",
+        HERE,
+        2,
+        Relation::ViewOnly,
+        InstanceState::Ready,
+    ));
+    tabs.sync(&view(HERE, &["api", "web"], more, vec![]));
+    assert_eq!(
+        names(&tabs),
+        [
+            "Home",
+            "api",
+            "web",
+            "db@main",
+            "web@main#1",
+            "api@main#2",
+            "web@feat"
+        ]
+    );
+    assert_eq!(tabs.split(), 6);
+}
+
+#[test]
+fn an_ended_run_opens_no_slot_and_fills_none_for_an_instance_that_is_not_held() {
+    let main = main_web(Relation::ViewOnly);
+    let ended = run_with(RunState::Ended, &main);
+    let mut tabs = Tabs::new();
+    tabs.sync(&view(WT, &["web"], vec![main.clone()], vec![ended.clone()]));
+    assert_eq!(names(&tabs), ["Home", "web@main"]);
+    assert!(
+        matches!(tabs.tabs()[1].id, TabId::Instance(_)),
+        "no slot on open"
+    );
+
+    let mut later = Tabs::new();
+    later.sync(&view(WT, &["web"], vec![], vec![]));
+    later.sync(&view(WT, &["web"], vec![main], vec![ended]));
+    assert_eq!(names(&later), ["Home", "web@main"]);
+    assert!(
+        matches!(later.tabs()[1].id, TabId::Instance(_)),
+        "no slot mid-view"
+    );
+}
+
+#[test]
+fn a_run_that_ends_between_two_polls_still_fills_its_slot() -> TestResult {
+    let main = main_web(Relation::Joined);
+    let mut tabs = Tabs::new();
+    let planned = run(WT, &["web"], RunState::Running, vec![plan("web")]);
+    tabs.sync(&view(WT, &["web"], vec![], vec![planned]));
+    assert_eq!(names(&tabs), ["Home", "web"]);
+    let ended = run_with(RunState::Ended, &main);
+    tabs.sync(&view(WT, &["web"], vec![main.clone()], vec![ended]));
+    assert_eq!(names(&tabs), ["Home", "web@main"]);
+    assert_eq!(tab(&tabs, "web@main")?.instance, Some(id_of(&main)));
+    assert!(is_slot(&tabs.tabs()[1], "web"));
+    Ok(())
+}
+
+#[test]
+fn a_gone_foreign_instance_stays_grey_unless_a_running_run_refills_the_slot() -> TestResult {
+    let mut tabs = Tabs::new();
+    tabs.sync(&view(
+        WT,
+        &["web"],
+        vec![main_web(Relation::Joined)],
+        vec![],
+    ));
+    tabs.sync(&view(WT, &["web"], vec![], vec![]));
+    assert!(tab(&tabs, "web@main")?.gone);
+    let other = ready("web", "/work/feat", Relation::Joined);
+    let ended = run_with(RunState::Ended, &other);
+    tabs.sync(&view(WT, &["web"], vec![other.clone()], vec![ended]));
+    assert_eq!(index(&tabs, "web@main")?, 1);
+    assert!(tab(&tabs, "web@main")?.gone, "an ended run does not refill");
+    let running = run_with(RunState::Running, &other);
+    tabs.sync(&view(WT, &["web"], vec![other.clone()], vec![running]));
+    assert_eq!(names(&tabs), ["Home", "web@feat", "web@main"]);
+    assert_eq!(tab(&tabs, "web@feat")?.instance, Some(id_of(&other)));
+    assert!(is_slot(&tabs.tabs()[1], "web"));
+    assert!(tab(&tabs, "web@main")?.gone);
+    assert!(matches!(tabs.tabs()[2].id, TabId::Instance(_)));
+    Ok(())
+}
+
+#[test]
+fn output_seen_on_the_selected_tab_does_not_mark_it_unread_after_switching_away() -> TestResult {
+    let mut tabs = Tabs::new();
+    let v = crash_view(InstanceState::Ready);
+    tabs.sync(&v);
+    let ids: Vec<_> = v.worktrees[0].instances.iter().map(id_of).collect();
+    let ends = |n: u64| {
+        [(ids[0].clone(), n), (ids[1].clone(), n)]
+            .into_iter()
+            .collect()
+    };
+    tabs.note_log_ends(&ends(10));
+    assert!(tabs.select(1));
+    tabs.note_log_ends(&ends(10));
+    assert!(tabs.select(0));
+    tabs.note_log_ends(&ends(20));
+    assert!(
+        !tab(&tabs, "api")?.unread,
+        "the output was shown while the tab was selected"
+    );
+    assert!(tab(&tabs, "web")?.unread, "web was left unseen and changed");
+    tabs.note_log_ends(&ends(30));
+    assert!(tab(&tabs, "api")?.unread, "later output is unread");
+    Ok(())
+}
+
+mod random_views {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+    use timeshare_app::usecases::project_view::RunRow;
+    use timeshare_domain::ids::InstanceKey;
+
+    const SERVICES: [&str; 3] = ["api", "web", "db"];
+    const CHECKOUTS: [&str; 3] = [HERE, WT, "/work/feat"];
+    const STATES: [InstanceState; 3] = [
+        InstanceState::Starting,
+        InstanceState::Ready,
+        InstanceState::Crashed,
+    ];
+    const RELATIONS: [Relation; 3] = [Relation::Started, Relation::Joined, Relation::ViewOnly];
+
+    /// One slot of the grid is (service, checkout, ordinal) and may be present.
+    type Cell = Option<(u8, u8)>;
+
+    #[derive(Clone, Debug)]
+    struct Step {
+        enabled: Vec<bool>,
+        cells: Vec<Cell>,
+        runs: Vec<Option<(u8, u8, u8)>>,
+        select: Option<usize>,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        (
+            prop::collection::vec(any::<bool>(), 3),
+            prop::collection::vec(prop::option::of((0u8..3, 0u8..3)), 18),
+            prop::collection::vec(prop::option::of((0u8..3, 0u8..3, 0u8..18)), 3),
+            prop::option::of(0usize..12),
+        )
+            .prop_map(|(enabled, cells, runs, select)| Step {
+                enabled,
+                cells,
+                runs,
+                select,
+            })
+    }
+
+    fn rows_of(step: &Step) -> Vec<InstanceRow> {
+        let mut rows = Vec::new();
+        for (n, cell) in step.cells.iter().enumerate() {
+            let Some((state, relation)) = cell else {
+                continue;
+            };
+            let (service, checkout, ordinal) = (n / 6, (n / 2) % 3, n % 2);
+            rows.push(row_at(
+                SERVICES[service],
+                CHECKOUTS[checkout],
+                u16::try_from(ordinal).unwrap_or(0),
+                RELATIONS[usize::from(*relation)],
+                STATES[usize::from(*state)],
+            ));
+        }
+        rows
+    }
+
+    fn grid_id(n: usize) -> InstanceId {
+        let key = InstanceKey::new(
+            timeshare_domain::ids::ProjectId(PROJECT.into()),
+            svc(SERVICES[n / 6]),
+            std::path::PathBuf::from(CHECKOUTS[(n / 2) % 3]),
+            u16::try_from(n % 2).unwrap_or(0),
+        );
+        key.id()
+    }
+
+    fn runs_of(step: &Step, here: &str) -> Vec<RunRow> {
+        let mut runs = Vec::new();
+        for (n, r) in step.runs.iter().enumerate() {
+            let Some((state, kind, target)) = r else {
+                continue;
+            };
+            let state = [RunState::Running, RunState::Ended, RunState::Dead][usize::from(*state)];
+            let mut history = vec![plan(SERVICES[n])];
+            if *kind > 0 {
+                history.push(committed(SERVICES[n], &grid_id(usize::from(*target))));
+            }
+            runs.push(run(here, &[SERVICES[n]], state, history));
+        }
+        runs
+    }
+
+    fn check(tabs: &Tabs, step: &Step, here: &str, before: &TabId) -> Result<(), TestCaseError> {
+        let list = tabs.tabs();
+        prop_assert_eq!(&list[0].id, &TabId::Home);
+        let ids: Vec<&InstanceId> = list.iter().filter_map(|t| t.instance.as_ref()).collect();
+        let unique: BTreeSet<&&InstanceId> = ids.iter().collect();
+        prop_assert_eq!(
+            unique.len(),
+            ids.len(),
+            "an instance has two tabs: {:?}",
+            list
+        );
+        let split = tabs.split();
+        prop_assert!(split >= 1 && split <= list.len());
+        for (i, t) in list.iter().enumerate() {
+            if matches!(t.id, TabId::Here(_)) {
+                prop_assert!(i >= 1 && i < split, "slot after the split: {list:?}");
+            }
+        }
+        let names: BTreeSet<&TabId> = list.iter().map(|t| &t.id).collect();
+        prop_assert_eq!(names.len(), list.len(), "two tabs with one id");
+        for (n, cell) in step.cells.iter().enumerate() {
+            if cell.is_none() {
+                continue;
+            }
+            let id = grid_id(n);
+            prop_assert!(ids.contains(&&id), "a live instance has no tab: {list:?}");
+            let service = SERVICES[n / 6];
+            let here_zero = CHECKOUTS[(n / 2) % 3] == here && n % 2 == 0;
+            if here_zero && step.enabled[n / 6] {
+                let slot = list.iter().find(|t| t.id == TabId::Here(svc(service)));
+                prop_assert_eq!(slot.and_then(|t| t.instance.clone()), Some(id));
+            }
+        }
+        let after = &list[tabs.selected()].id;
+        if after != before {
+            let merged = matches!(before, TabId::Instance(x)
+                if !list.iter().any(|t| t.id == *before)
+                    && list.iter().any(|t| t.instance.as_ref() == Some(x)));
+            prop_assert!(
+                merged,
+                "selection moved from {before:?} to {after:?}: {list:?}"
+            );
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn tabs_keep_their_rules_over_random_views(
+            steps in prop::collection::vec(step(), 1..24),
+            at_worktree in any::<bool>(),
+        ) {
+            let here = if at_worktree { WT } else { HERE };
+            let mut tabs = Tabs::new();
+            for step in steps {
+                let before = tabs.tabs()[tabs.selected()].id.clone();
+                let services: Vec<&str> = SERVICES
+                    .iter()
+                    .zip(&step.enabled)
+                    .filter(|(_, on)| **on)
+                    .map(|(s, _)| *s)
+                    .collect();
+                tabs.sync(&view(here, &services, rows_of(&step), runs_of(&step, here)));
+                check(&tabs, &step, here, &before)?;
+                if let Some(i) = step.select {
+                    tabs.select(i);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_filled_slot_does_not_change_when_a_run_commits_another_instance() {
+    let mut tabs = Tabs::new();
+    let main = main_web(Relation::Joined);
+    tabs.sync(&view(WT, &["web"], vec![main.clone()], vec![]));
+    let other = ready("web", "/work/feat", Relation::Joined);
+    let running = run_with(RunState::Running, &other);
+    tabs.sync(&view(
+        WT,
+        &["web"],
+        vec![main.clone(), other],
+        vec![running],
+    ));
+    assert_eq!(names(&tabs), ["Home", "web@main", "web@feat"]);
+    assert_eq!(tabs.tabs()[1].instance, Some(id_of(&main)));
+    assert!(is_slot(&tabs.tabs()[1], "web"));
 }

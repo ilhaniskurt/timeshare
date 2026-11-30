@@ -2,6 +2,7 @@
 //! model with its tabs, keys and log pane. The rendering and the terminal edge are added
 //! next to them.
 
+pub mod actions;
 pub mod ansi;
 #[cfg(test)]
 mod fixtures;

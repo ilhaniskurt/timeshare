@@ -46,11 +46,21 @@ pub(super) fn row(
     relation: Relation,
     state: InstanceState,
 ) -> InstanceRow {
+    row_at(service, checkout, 0, relation, state)
+}
+
+pub(super) fn row_at(
+    service: &str,
+    checkout: &str,
+    ordinal: u16,
+    relation: Relation,
+    state: InstanceState,
+) -> InstanceRow {
     let key = InstanceKey::new(
         ProjectId(PROJECT.into()),
         svc(service),
         PathBuf::from(checkout),
-        0,
+        ordinal,
     );
     let mut inst = instance(key, at(0));
     inst.state = state;

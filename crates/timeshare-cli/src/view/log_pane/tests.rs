@@ -211,7 +211,10 @@ fn scrolling_stops_at_the_start_and_at_the_end_of_the_log() -> TestResult {
     assert_eq!(screen(&pane, 20, 3), ["line 0", "line 1", "line 2"]);
     pane.scroll(1000);
     assert_eq!(screen(&pane, 20, 3), ["line 5", "line 6", "line 7"]);
-    assert!(!pane.follow(), "scrolling down does not start follow");
+    assert!(
+        pane.follow(),
+        "scrolling down to the last row resumes follow"
+    );
     Ok(())
 }
 
@@ -250,22 +253,190 @@ fn to_start_jumps_to_position_zero_and_set_follow_returns_to_the_end() -> TestRe
     Ok(())
 }
 
+/// The answer to `request` as a rotation that moved every held position by `delta`.
+fn rotated(log: &FakeLog, request: &PageRequest, delta: i64) -> TestResult<PageResult> {
+    let mut result = log.serve(request);
+    let Ok(read) = &mut result.page else {
+        return Err("no page".into());
+    };
+    read.rotated = true;
+    let shift = |p: Option<LogPos>| p.map(|p| LogPos(p.0.saturating_add_signed(delta)));
+    read.held = Held {
+        top: shift(read.held.top),
+        anchor: shift(read.held.anchor),
+        cursor: shift(read.held.cursor),
+        found: shift(read.held.found),
+    };
+    Ok(result)
+}
+
 #[test]
-fn a_rotation_moves_the_held_positions_and_ends_a_selection_it_cannot_follow() -> TestResult {
+fn a_rotation_moves_the_top() -> TestResult {
     let log = FakeLog::numbered(50);
     let mut pane = loaded(&log, 20, 4)?;
     pane.scroll(-2);
     let request = want(&mut pane, true)?;
     let old_top = request.held.top.ok_or("no top held")?;
-    let mut rotated = log.serve(&request);
-    let Ok(read) = &mut rotated.page else {
-        return Err("no page".into());
-    };
-    read.rotated = true;
-    read.held.top = Some(LogPos(old_top.0 - 100));
-    let outcome = pane.apply_page(rotated);
+    let outcome = pane.apply_page(rotated(&log, &request, -100)?);
     assert_eq!(pane.top_pos(), Some(LogPos(old_top.0 - 100)));
     assert!(outcome.rotated);
+    assert_eq!(
+        outcome.status, None,
+        "no selection and no search: nothing to say"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rotation_always_ends_the_selection_and_says_so() -> TestResult {
+    let log = FakeLog::numbered(50);
+    let mut pane = loaded(&log, 20, 4)?;
+    assert!(pane.begin_selection());
+    pane.extend_selection(true);
+    let request = want(&mut pane, true)?;
+    assert!(request.held.anchor.is_some() && request.held.cursor.is_some());
+    let outcome = pane.apply_page(rotated(&log, &request, -100)?);
+    assert!(!pane.selecting(), "the old numbers are not kept");
+    assert_eq!(pane.copy_text(), None);
+    let status = outcome.status.ok_or("no status")?;
+    assert!(
+        status.contains("rotated") && status.contains("selection"),
+        "{status}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rotation_keeps_and_moves_the_match() -> TestResult {
+    let log = FakeLog::numbered(50);
+    let mut pane = loaded(&log, 20, 4)?;
+    let first = pane.start_search("line 47", Dir::Forward);
+    pane.apply_found(log.search(&first));
+    assert_eq!(pane.matched(), Some(log.pos(47)));
+    let request = want(&mut pane, true)?;
+    assert_eq!(request.held.found, Some(log.pos(47)));
+    let outcome = pane.apply_page(rotated(&log, &request, -50)?);
+    assert_eq!(pane.matched(), Some(LogPos(log.pos(47).0 - 50)));
+    assert_eq!(
+        outcome.status, None,
+        "the search position is kept, so nothing is lost"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_top_that_moved_while_the_request_was_in_flight_keeps_a_nearby_position() -> TestResult {
+    let log = FakeLog::numbered(100);
+    let mut pane = loaded(&log, 20, 4)?;
+    pane.scroll(-2);
+    let request = want(&mut pane, true)?;
+    let sent = request.held.top.ok_or("no top held")?;
+    pane.scroll(-1);
+    let now = pane.top_pos().ok_or("no top")?;
+    assert!(now < sent);
+    pane.apply_page(rotated(&log, &request, -100)?);
+    assert_eq!(
+        pane.top_pos(),
+        Some(LogPos(now.0 - 100)),
+        "moved by the same shift, not to 0"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_view_at_the_end_follows_the_end_after_a_rotation_it_scrolled_away_during() -> TestResult {
+    let log = FakeLog::numbered(100);
+    let mut pane = loaded(&log, 20, 4)?;
+    let request = want(&mut pane, true)?;
+    assert_eq!(request.held.top, None, "sent while following");
+    pane.scroll(-2);
+    assert!(!pane.follow());
+    pane.apply_page(rotated(&log, &request, -100)?);
+    assert!(pane.follow(), "it was at the end when the request left");
+    Ok(())
+}
+
+#[test]
+fn scrolling_down_resumes_follow_only_at_the_last_row() -> TestResult {
+    let log = FakeLog::numbered(8);
+    let mut pane = loaded(&log, 20, 3)?;
+    pane.scroll(-3);
+    pane.scroll(2);
+    assert!(!pane.follow());
+    pane.scroll(1);
+    assert!(pane.follow());
+    assert_eq!(screen(&pane, 20, 3), ["line 5", "line 6", "line 7"]);
+    let request = want(&mut pane, false)?;
+    assert_eq!(request.from, Anchor::End);
+    Ok(())
+}
+
+#[test]
+fn a_selection_does_not_resume_follow_by_scrolling_down() -> TestResult {
+    let log = FakeLog::numbered(8);
+    let mut pane = loaded(&log, 20, 3)?;
+    pane.scroll(-3);
+    assert!(pane.begin_selection());
+    pane.scroll(100);
+    assert!(!pane.follow());
+    Ok(())
+}
+
+#[test]
+fn a_scroll_before_the_page_of_a_jump_arrives_keeps_the_jump() -> TestResult {
+    let log = FakeLog::numbered(100);
+    let mut pane = loaded(&log, 20, 3)?;
+    pane.to_start();
+    pane.scroll(3);
+    pane.scroll(-1);
+    assert_eq!(pane.top_pos(), Some(LogPos(0)), "the jump is not lost");
+    let request = want(&mut pane, false)?;
+    let outcome = pane.apply_page(log.serve(&request));
+    assert_eq!(
+        screen(&pane, 20, 3),
+        ["line 2", "line 3", "line 4"],
+        "the scrolls apply to the new page"
+    );
+    assert!(outcome.next.is_some(), "the new top needs its own page");
+    Ok(())
+}
+
+#[test]
+fn a_search_jump_is_not_lost_to_a_scroll_either() -> TestResult {
+    let log = FakeLog::numbered(100);
+    let mut pane = loaded(&log, 20, 3)?;
+    let first = pane.start_search("line 10", Dir::Back);
+    pane.apply_found(log.search(&first));
+    pane.scroll(-1);
+    assert_eq!(pane.top_pos(), Some(log.pos(10)));
+    Ok(())
+}
+
+#[test]
+fn an_arrow_with_the_cursor_outside_the_window_reveals_the_cursor_first() -> TestResult {
+    let log = FakeLog::numbered(200);
+    let mut pane = loaded(&log, 20, 5)?;
+    assert!(pane.begin_selection());
+    let cursor = pane.selection().ok_or("no selection")?.0;
+    pane.to_start();
+    let request = want(&mut pane, false)?;
+    pane.apply_page(log.serve(&request));
+    assert!(pane.lines().iter().all(|l| l.line.pos != cursor));
+    assert_eq!(pane.extend_selection(true), None);
+    assert_eq!(
+        pane.top_pos(),
+        Some(cursor),
+        "the view goes back to the cursor"
+    );
+    assert_eq!(
+        pane.selection(),
+        Some((cursor, cursor)),
+        "the arrow itself did nothing"
+    );
+    let request = want(&mut pane, false)?;
+    pane.apply_page(log.serve(&request));
+    pane.extend_selection(true);
+    assert_eq!(pane.copy_text().map(|(_, n)| n), Some(2));
     Ok(())
 }
 

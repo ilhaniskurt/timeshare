@@ -1,7 +1,7 @@
 use super::*;
 use crate::view::fixtures::*;
 use crate::view::history::{Dir, LogPos};
-use crate::view::log_pane::Anchor;
+use crate::view::log_pane::{Anchor, Held, Page, SearchResult};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use proptest::prelude::*;
 use std::ops::Range;
@@ -307,14 +307,20 @@ enum Op {
     Good(u8),
     Bad(bool),
     Resize(u16, u16),
+    Done(u8, bool),
+    Page(u64, u8),
+    Found(u64, u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         (0u64..3_000).prop_map(Op::Tick),
-        (0u8..4).prop_map(Op::Good),
+        (0u8..5).prop_map(Op::Good),
         any::<bool>().prop_map(Op::Bad),
         (0u16..200, 0u16..60).prop_map(|(w, h)| Op::Resize(w, h)),
+        (0u8..4, any::<bool>()).prop_map(|(a, ok)| Op::Done(a, ok)),
+        (0u64..6, 0u8..4).prop_map(|(id, kind)| Op::Page(id, kind)),
+        (0u64..6, 0u8..3).prop_map(|(id, kind)| Op::Found(id, kind)),
     ]
 }
 
@@ -323,6 +329,7 @@ fn good(kind: u8) -> ProjectView {
         ready("api", HERE, Relation::Started),
         vec![holder("you", HolderKind::Human, Liveness::Live, true)],
     );
+    let running = run(HERE, &["web"], RunState::Running, vec![plan("web")]);
     match kind {
         0 => with(vec![mine]),
         1 => with(vec![
@@ -330,8 +337,49 @@ fn good(kind: u8) -> ProjectView {
             row("web", HERE, Relation::Joined, InstanceState::Crashed),
         ]),
         2 => with(vec![ready("web", "/work/feat", Relation::ViewOnly)]),
+        3 => view(HERE, &["api", "web"], vec![mine], vec![running]),
         _ => with(vec![]),
     }
+}
+
+fn page_of(id: u64, kind: u8) -> Msg {
+    let log = FakeLog::numbered(5);
+    let page = match kind {
+        0 => Err(AppError::Internal("read failed".into())),
+        _ => Ok(Page {
+            lines: (0..usize::from(kind) * 2)
+                .map(|i| log.line(i % 5))
+                .collect(),
+            log_end: log.end(),
+            more_before: kind == 2,
+            more_after: kind == 3,
+            rotated: kind == 3,
+            held: Held::default(),
+        }),
+    };
+    Msg::Page(api_id(), PageResult { id, page })
+}
+
+fn found_of(id: u64, kind: u8) -> Msg {
+    let found = match kind {
+        0 => Err(AppError::Internal("search failed".into())),
+        1 => Ok(None),
+        _ => Ok(Some(LogPos(id * 7))),
+    };
+    Msg::Found(SearchResult {
+        id,
+        instance: api_id(),
+        found,
+    })
+}
+
+fn action_of(n: u8) -> Action {
+    [
+        Action::BeginRun,
+        Action::Restart,
+        Action::Join,
+        Action::Leave,
+    ][usize::from(n)]
 }
 
 proptest! {
@@ -339,7 +387,7 @@ proptest! {
 
     #[test]
     fn nothing_is_claimed_without_a_key(ops in prop::collection::vec(op(), 1000)) {
-        let mut h = H::new();
+        let mut h = H::opened();
         let mut ms = 0;
         for op in ops {
             let effects = match op {
@@ -353,6 +401,13 @@ proptest! {
                     h.model.update(Msg::View(Err(e)))
                 }
                 Op::Resize(w, hh) => h.model.update(Msg::Resize(w, hh)),
+                Op::Done(a, ok) => {
+                    // A leave that worked quits; that is the answer to a key, not a claim.
+                    let result = if ok && a != 3 { Ok("done".into()) } else { Err(AppError::Internal("no".into())) };
+                    h.model.update(Msg::Done(action_of(a), result))
+                }
+                Op::Page(id, kind) => h.model.update(page_of(id, kind)),
+                Op::Found(id, kind) => h.model.update(found_of(id, kind)),
             };
             for effect in &effects {
                 prop_assert!(
@@ -374,13 +429,13 @@ fn u_opens_profiles_and_enter_begins() {
     v.profiles = profiles();
     h.show(v);
     assert_eq!(h.press(KeyCode::Char('u')), []);
-    assert_eq!(h.model.overlay(), &Overlay::Profiles(0));
+    assert_eq!(h.model.overlay(), &Overlay::Profiles("default".into()));
     h.press(KeyCode::Down);
-    assert_eq!(h.model.overlay(), &Overlay::Profiles(1));
+    assert_eq!(h.model.overlay(), &Overlay::Profiles("full".into()));
     h.press(KeyCode::Down);
     assert_eq!(
         h.model.overlay(),
-        &Overlay::Profiles(1),
+        &Overlay::Profiles("full".into()),
         "the list stops at its end"
     );
     assert_eq!(h.press(KeyCode::Enter), [Effect::BeginRun("full".into())]);
@@ -1098,4 +1153,85 @@ fn home_lists_the_failed_runs_newest_first() {
         .map(|(_, f)| f.message.as_str())
         .collect();
     assert_eq!(messages, ["second", "first"]);
+}
+
+#[test]
+fn ctrl_q_in_the_search_box_leaves_and_quits() {
+    let mut h = H::opened();
+    h.press(KeyCode::Char('/'));
+    h.text("ab");
+    assert_eq!(h.ctrl('q'), [Effect::LeaveAndQuit]);
+}
+
+#[test]
+fn a_clock_that_steps_back_does_not_stop_the_reads() {
+    let mut h = H::new();
+    assert_eq!(h.tick(10_000), [Effect::Refresh]);
+    h.show(two());
+    assert_eq!(h.model.update(Msg::Tick(at(2_000))), [Effect::Refresh]);
+}
+
+#[test]
+fn scrolling_down_to_the_last_row_resumes_follow() {
+    let mut h = H::opened();
+    h.press(KeyCode::Char('f'));
+    for (name, down) in [("arrow", KeyCode::Down), ("page", KeyCode::PageDown)] {
+        let mut g = H::opened();
+        let up = g.press(KeyCode::Up);
+        g.serve(up);
+        assert!(!g.follow().unwrap_or(true), "{name}");
+        let effects = g.press(down);
+        assert!(g.follow().unwrap_or(false), "{name}");
+        assert!(
+            matches!(&effects[..], [Effect::Page(r)] if r.from == Anchor::End),
+            "{name}: {effects:?}"
+        );
+    }
+    let wheel = |kind| {
+        Msg::Mouse(MouseEvent {
+            kind,
+            column: 3,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    h.model.update(wheel(MouseEventKind::ScrollUp));
+    h.model.update(wheel(MouseEventKind::ScrollDown));
+    assert!(h.follow().unwrap_or(false), "wheel");
+}
+
+#[test]
+fn the_profile_list_keeps_the_name_when_the_list_changes() {
+    let mut h = H::new();
+    let mut v = two();
+    v.profiles = profiles();
+    h.show(v.clone());
+    h.press(KeyCode::Char('u'));
+    h.press(KeyCode::Down);
+    assert_eq!(h.model.overlay(), &Overlay::Profiles("full".into()));
+    v.profiles.reverse();
+    v.profiles.insert(
+        0,
+        ProfileView {
+            name: "extra".into(),
+            services: vec![],
+            mode: ResolveMode::Auto,
+        },
+    );
+    h.show(v);
+    assert_eq!(h.press(KeyCode::Enter), [Effect::BeginRun("full".into())]);
+}
+
+#[test]
+fn a_profile_that_went_away_while_the_list_was_open_launches_nothing() {
+    let mut h = H::new();
+    let mut v = two();
+    v.profiles = profiles();
+    h.show(v.clone());
+    h.press(KeyCode::Char('u'));
+    h.press(KeyCode::Down);
+    v.profiles.retain(|p| p.name != "full");
+    h.show(v);
+    assert_eq!(h.press(KeyCode::Enter), []);
+    assert_eq!(h.model.overlay(), &Overlay::None);
 }

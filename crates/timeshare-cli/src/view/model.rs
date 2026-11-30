@@ -9,21 +9,20 @@
 //!   the order of the effects of the same kind. `Renew` has no answer.
 //! - `Done(Leave, Ok(text))` quits, and `farewell` has the text for the normal screen.
 
+use crate::view::actions::Action;
 use crate::view::history::Dir;
 use crate::view::keys::{self, Intent, Mode};
 use crate::view::log_pane::{LogPane, PageRequest, PageResult, SearchRequest, SearchResult};
-use crate::view::tabs::{Tab, Tabs};
+use crate::view::tabs::Tabs;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use timeshare_app::error::AppError;
-use timeshare_app::usecases::dev_run::ProfileView;
-use timeshare_app::usecases::project_view::{InstanceRow, ProjectView, Relation, RunRow};
+use timeshare_app::usecases::project_view::{ProjectView, Relation, RunRow};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunFailure};
 use timeshare_domain::ids::InstanceId;
-use timeshare_domain::instance::InstanceState;
 use timeshare_domain::session::{HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
 
@@ -35,26 +34,6 @@ const RENEW_EVERY: Duration = Duration::from_mins(1);
 const STATUS_FOR: Duration = Duration::from_secs(5);
 /// The rows of one wheel step.
 const WHEEL_ROWS: i64 = 3;
-
-/// What a worker does and answers with `Done`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    BeginRun,
-    Restart,
-    Join,
-    Leave,
-}
-
-impl Action {
-    const fn verb(self) -> &'static str {
-        match self {
-            Self::BeginRun => "launch",
-            Self::Restart => "restart",
-            Self::Join => "join",
-            Self::Leave => "leave",
-        }
-    }
-}
 
 /// One read of the state: the view and the end offset of each instance's log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,8 +111,8 @@ pub enum Overlay {
     /// The search box and its text.
     Search(String),
     Confirm(Confirm),
-    /// The profile list of Home and the selected row.
-    Profiles(usize),
+    /// The profile list of Home and the name of the selected profile.
+    Profiles(String),
     Help,
 }
 
@@ -148,21 +127,21 @@ pub struct Model {
     cwd: PathBuf,
     size: (u16, u16),
     now: Timestamp,
-    tabs: Tabs,
-    view: Option<ProjectView>,
-    view_error: Option<AppError>,
+    pub(super) tabs: Tabs,
+    pub(super) view: Option<ProjectView>,
+    pub(super) view_error: Option<AppError>,
     warning: Option<String>,
     panes: BTreeMap<InstanceId, LogPane>,
     pane_size: (u16, u16),
-    overlay: Overlay,
+    pub(super) overlay: Overlay,
     status: Option<Status>,
     hits: HitMap,
     refresh_in_flight: bool,
     last_refresh: Option<Timestamp>,
     last_renew: Option<Timestamp>,
     /// Actions that run: the action and its target.
-    pending: Vec<(Action, String)>,
-    farewell: Option<String>,
+    pub(super) pending: Vec<(Action, String)>,
+    pub(super) farewell: Option<String>,
 }
 
 impl Model {
@@ -296,7 +275,7 @@ impl Model {
         }
     }
 
-    fn say(&mut self, text: impl Into<String>) {
+    pub(super) fn say(&mut self, text: impl Into<String>) {
         self.status = Some(Status {
             text: text.into(),
             at: self.now,
@@ -389,26 +368,6 @@ impl Model {
             self.say(text);
         }
         effects
-    }
-
-    fn on_done(&mut self, action: Action, result: Result<String, AppError>) -> Vec<Effect> {
-        if let Some(at) = self.pending.iter().position(|(a, _)| *a == action) {
-            self.pending.remove(at);
-        }
-        match result {
-            Ok(text) if action == Action::Leave => {
-                self.farewell = Some(text);
-                vec![Effect::Quit]
-            }
-            Ok(text) => {
-                self.say(text);
-                Vec::new()
-            }
-            Err(e) => {
-                self.say(format!("{} failed: {e}", action.verb()));
-                Vec::new()
-            }
-        }
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent) -> Vec<Effect> {
@@ -634,172 +593,6 @@ impl Model {
         self.say(format!("copied {count} {lines}"));
         vec![Effect::Copy(text)]
     }
-
-    /// Takes `action` on `target` when the same one does not run. `label` is for the status.
-    fn begin(&mut self, action: Action, target: &str, label: &str) -> bool {
-        if self
-            .pending
-            .iter()
-            .any(|(a, t)| *a == action && t == target)
-        {
-            self.say(format!("{} {label} is already running", action.verb()));
-            return false;
-        }
-        self.pending.push((action, target.to_owned()));
-        true
-    }
-
-    fn leave(&mut self) -> Vec<Effect> {
-        if !self.begin(Action::Leave, "project", "of the project") {
-            return Vec::new();
-        }
-        vec![Effect::LeaveAndQuit]
-    }
-
-    /// The tab of an instance, for `r` and `j`: its row, or a status why there is none.
-    fn instance_row(&mut self) -> Option<(Tab, InstanceRow)> {
-        let index = self.tabs.selected();
-        let tab = self.tabs.get(index)?.clone();
-        tab.service.as_ref()?;
-        let Some(row) = self.tabs.row(index).cloned() else {
-            self.say(format!("{} has no instance yet", tab.name));
-            return None;
-        };
-        if tab.gone {
-            self.say(format!("{} has stopped", tab.name));
-            return None;
-        }
-        Some((tab, row))
-    }
-
-    fn restart(&mut self) -> Vec<Effect> {
-        let Some((tab, row)) = self.instance_row() else {
-            return Vec::new();
-        };
-        if row.relation == Relation::ViewOnly {
-            self.say(format!(
-                "you do not hold {}: join it first, press j",
-                tab.name
-            ));
-            return Vec::new();
-        }
-        let holders: Vec<String> = row
-            .holders
-            .iter()
-            .filter(|h| !h.line.is_caller && h.line.liveness == Liveness::Live)
-            .map(|h| h.line.label.clone())
-            .collect();
-        let instance = row.instance.id;
-        if holders.is_empty() {
-            return self.send_restart(instance, &tab.name);
-        }
-        self.overlay = Overlay::Confirm(Confirm {
-            instance,
-            name: tab.name,
-            holders,
-        });
-        Vec::new()
-    }
-
-    fn send_restart(&mut self, instance: InstanceId, name: &str) -> Vec<Effect> {
-        if !self.begin(Action::Restart, &instance.0, name) {
-            return Vec::new();
-        }
-        vec![Effect::Restart(instance)]
-    }
-
-    fn confirm(&mut self, intent: Intent) -> Vec<Effect> {
-        let Overlay::Confirm(confirm) = self.overlay.clone() else {
-            return Vec::new();
-        };
-        if intent == Intent::Yes {
-            self.overlay = Overlay::None;
-            return self.send_restart(confirm.instance, &confirm.name);
-        }
-        if intent == Intent::Cancel {
-            self.overlay = Overlay::None;
-        }
-        Vec::new()
-    }
-
-    fn join(&mut self) -> Vec<Effect> {
-        let Some((tab, row)) = self.instance_row() else {
-            return Vec::new();
-        };
-        if row.relation != Relation::ViewOnly {
-            self.say(format!("you already hold {}", tab.name));
-            return Vec::new();
-        }
-        let running = matches!(
-            row.instance.state,
-            InstanceState::Starting | InstanceState::Ready | InstanceState::Restarting
-        );
-        if !running {
-            self.say(format!("{} does not run: nothing to join", tab.name));
-            return Vec::new();
-        }
-        let instance = row.instance.id;
-        if !self.begin(Action::Join, &instance.0, &tab.name) {
-            return Vec::new();
-        }
-        vec![Effect::Join(instance)]
-    }
-
-    /// The profiles of the last good view, or why there is no list.
-    fn profile_list(&self) -> Result<&[ProfileView], String> {
-        if let Some(AppError::Config(e)) = &self.view_error {
-            return Err(format!("config error: {e}; no profiles to show"));
-        }
-        match &self.view {
-            Some(view) if view.profiles.is_empty() => Err("this project has no profiles".into()),
-            Some(view) => Ok(&view.profiles),
-            None => Err("the profiles are not read yet".into()),
-        }
-    }
-
-    fn open_profiles(&mut self) -> Vec<Effect> {
-        if self.tabs.selected() != 0 {
-            return Vec::new();
-        }
-        match self.profile_list() {
-            Ok(_) => self.overlay = Overlay::Profiles(0),
-            Err(text) => self.say(text),
-        }
-        Vec::new()
-    }
-
-    fn profile_keys(&mut self, intent: Intent) -> Vec<Effect> {
-        let Overlay::Profiles(selected) = self.overlay else {
-            return Vec::new();
-        };
-        let count = self.profile_list().map_or(0, <[ProfileView]>::len);
-        if intent == Intent::Up {
-            self.overlay = Overlay::Profiles(selected.saturating_sub(1));
-        } else if intent == Intent::Down {
-            self.overlay = Overlay::Profiles((selected + 1).min(count.saturating_sub(1)));
-        } else if intent == Intent::Cancel {
-            self.overlay = Overlay::None;
-        } else if intent == Intent::Accept {
-            return self.begin_run(selected);
-        }
-        Vec::new()
-    }
-
-    fn begin_run(&mut self, selected: usize) -> Vec<Effect> {
-        self.overlay = Overlay::None;
-        let Some(name) = self
-            .profile_list()
-            .ok()
-            .and_then(|list| list.get(selected))
-            .map(|p| p.name.clone())
-        else {
-            return Vec::new();
-        };
-        if !self.begin(Action::BeginRun, &name, &format!("of profile {name}")) {
-            return Vec::new();
-        }
-        vec![Effect::BeginRun(name)]
-    }
 }
 
 /// The log area before the renderer says: the screen without the bars.
@@ -808,7 +601,7 @@ fn estimate((width, height): (u16, u16)) -> (u16, u16) {
 }
 
 fn due(last: Option<Timestamp>, now: Timestamp, every: Duration) -> bool {
-    last.is_none_or(|l| now.since(l) >= every)
+    last.is_none_or(|l| now < l || now.since(l) >= every)
 }
 
 #[cfg(test)]

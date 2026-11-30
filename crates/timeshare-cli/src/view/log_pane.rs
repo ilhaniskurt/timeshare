@@ -206,6 +206,8 @@ pub struct LogPane {
     /// A need that came while a request was in flight; the flag is whether any of them
     /// wanted a refresh.
     queued: Option<bool>,
+    /// Rows that were scrolled before the page of a jump arrived.
+    pending_rows: i64,
     search: Search,
     selection: Option<Selection>,
 }
@@ -225,6 +227,7 @@ impl LogPane {
             next_id: 0,
             in_flight: None,
             queued: None,
+            pending_rows: 0,
             search: Search::default(),
             selection: None,
         }
@@ -304,13 +307,19 @@ impl LogPane {
         });
     }
 
-    /// Moves the view by `rows` (up when negative). Up stops follow; down does not start it
-    /// and stops at the last row. The view stays inside the lines that are loaded; the next
-    /// page loads more around it.
+    /// Moves the view by `rows` (up when negative). Up stops follow. Down stops at the last
+    /// row, and a view that gets there follows again, unless a selection is going on. The
+    /// view stays inside the lines that are loaded; the next page loads more around it.
+    /// While the page of a jump (search, Home) is on its way the rows wait for it, so that
+    /// the jump is not lost.
     pub fn scroll(&mut self, rows: i64) {
         if rows < 0 {
             self.set_follow(false);
         } else if self.follow {
+            return;
+        }
+        if !self.top_loaded() {
+            self.pending_rows = self.pending_rows.saturating_add(rows);
             return;
         }
         if self.lines.is_empty() {
@@ -329,10 +338,25 @@ impl LogPane {
             let Some(next) = moved else { break };
             cell = next;
         }
+        if rows > 0 && !self.selecting() && limit == Some(cell) {
+            self.set_follow(true);
+            return;
+        }
         self.top = self.lines.get(cell.0).map(|l| Top {
             pos: l.line.pos,
             row: cell.1,
         });
+    }
+
+    /// The top line is among the lines that are loaded (or the view follows the end).
+    fn top_loaded(&self) -> bool {
+        match self.top.filter(|_| !self.follow) {
+            Some(top) => self
+                .lines
+                .binary_search_by_key(&top.pos, |l| l.line.pos)
+                .is_ok(),
+            None => true,
+        }
     }
 
     /// A page of lines for the view as it is now. When a request is in flight, the need is
@@ -388,7 +412,7 @@ impl LogPane {
             Ok(page) => {
                 outcome.rotated = page.rotated;
                 if page.rotated {
-                    outcome.status = Some(self.rebase(&flight.sent, &page.held));
+                    outcome.status = self.rebase(&flight.sent, &page.held, page.log_end);
                 }
                 self.lines = page
                     .lines
@@ -398,6 +422,11 @@ impl LogPane {
                 self.more_before = page.more_before;
                 self.more_after = page.more_after;
                 self.log_end = page.log_end;
+                let waiting = std::mem::take(&mut self.pending_rows);
+                if waiting != 0 {
+                    self.scroll(waiting);
+                    self.queued.get_or_insert(false);
+                }
             }
         }
         outcome.next = self
@@ -407,22 +436,40 @@ impl LogPane {
         outcome
     }
 
-    /// The log rotated: a position that the request carried moves, any other is lost.
-    fn rebase(&mut self, sent: &Held, back: &Held) -> String {
-        let moved = |pos: LogPos| sent.translate(back, pos);
-        if let Some(top) = &mut self.top {
-            top.pos = moved(top.pos).unwrap_or(LogPos(0));
+    /// The log rotated. The positions that the request carried come back moved. A top that
+    /// the view moved after the request left is moved by the same shift (a view that was at
+    /// the end then follows the end). The selection ends, for its lines have old numbers.
+    /// The answer says what the user lost.
+    fn rebase(&mut self, sent: &Held, back: &Held, log_end: LogPos) -> Option<String> {
+        let shift = [
+            (sent.top, back.top),
+            (sent.anchor, back.anchor),
+            (sent.cursor, back.cursor),
+            (sent.found, back.found),
+        ]
+        .into_iter()
+        .find_map(|(from, to)| Some(i128::from(to?.0) - i128::from(from?.0)));
+        let moved = |pos: LogPos| {
+            sent.translate(back, pos).or_else(|| {
+                let at = (i128::from(pos.0) + shift?).clamp(0, i128::from(log_end.0));
+                Some(LogPos(u64::try_from(at).ok()?))
+            })
+        };
+        if let Some(top) = self.top {
+            match moved(top.pos).filter(|_| sent.top.is_some()) {
+                Some(pos) => self.top = Some(Top { pos, ..top }),
+                None => self.set_follow(true),
+            }
         }
         self.search.found = self.search.found.and_then(moved);
-        self.search.pending = None;
-        let selection_kept = self
-            .selection
-            .as_ref()
-            .is_some_and(|s| moved(s.anchor).is_some() && moved(s.cursor).is_some());
-        if !selection_kept {
-            self.selection = None;
+        let mut lost = Vec::new();
+        if self.selection.take().is_some() {
+            lost.push("the selection ended");
         }
-        "the log rotated: the search and the selection ended".into()
+        if self.search.pending.take().is_some() {
+            lost.push("the search was cancelled");
+        }
+        (!lost.is_empty()).then(|| format!("the log rotated: {}", lost.join(" and ")))
     }
 
     /// The first search of a needle: from the top line, which counts when it goes forward.
@@ -516,6 +563,9 @@ impl LogPane {
     /// Starts a selection at the top visible line and stops follow, so that the lines stay.
     /// `false` when no line is loaded.
     pub fn begin_selection(&mut self) -> bool {
+        if !self.top_loaded() {
+            return false;
+        }
         let (index, _) = self.top_cell(self.rows_high());
         let Some(line) = self.lines.get(index) else {
             return false;
@@ -534,11 +584,17 @@ impl LogPane {
     /// Moves the cursor of the selection by one line, and scrolls to keep it in view. It
     /// answers with a status when the selection is at its limit.
     pub fn extend_selection(&mut self, down: bool) -> Option<String> {
+        let cursor = self.selection.as_ref()?.cursor;
+        let Ok(index) = self.lines.binary_search_by_key(&cursor, |l| l.line.pos) else {
+            // The cursor is not loaded: show it first, and the next arrow moves it.
+            self.follow = false;
+            self.top = Some(Top {
+                pos: cursor,
+                row: 0,
+            });
+            return None;
+        };
         let sel = self.selection.as_mut()?;
-        let index = self
-            .lines
-            .binary_search_by_key(&sel.cursor, |l| l.line.pos)
-            .ok()?;
         let next = if down {
             index + 1
         } else {
@@ -577,6 +633,9 @@ impl LogPane {
 
     /// The position of the first visible line; the start of the log when nothing is loaded.
     fn top_line_pos(&self) -> LogPos {
+        if let Some(top) = self.top.filter(|_| !self.follow) {
+            return top.pos;
+        }
         let (index, _) = self.top_cell(self.rows_high());
         self.lines.get(index).map_or(LogPos(0), |l| l.line.pos)
     }
