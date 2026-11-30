@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use timeshare_app::config::ProjectConfig;
+use timeshare_app::config::{ProjectConfig, ServiceConfig};
+use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{
@@ -257,7 +258,7 @@ fn worktree_gets_range_port() -> TestResult {
     played.check()
 }
 
-fn with_pay(limit_without: bool) -> timeshare_app::config::ServiceConfig {
+fn with_pay(limit_without: bool) -> ServiceConfig {
     let mut web = svc("web");
     web.capabilities = vec![pay()];
     if limit_without {
@@ -1056,20 +1057,27 @@ enum Seen {
 /// poll number `cancel_from_poll` on.
 struct Recorder<'a> {
     seen: Mutex<Vec<Seen>>,
+    /// How often `cancelled` was called when each entry of `seen` was recorded.
+    polls_at: Mutex<Vec<usize>>,
     steps: Mutex<Vec<CommittedStep>>,
     cancel_on: Option<Seen>,
     cancel_from_poll: Option<usize>,
     cancel: AtomicBool,
     polls: Arc<AtomicUsize>,
-    /// Whether the project lock was held at each `cancelled` call.
+    /// Whether the calling thread held the project lock at each `cancelled` call.
     lock_at_poll: Mutex<Vec<bool>>,
     lock: &'a FakeLock,
+    /// With deps: at the second `cancelled` call under the lock, a thread takes the lock
+    /// and reports whether `web` is stored by then.
+    racer: Option<Deps>,
+    race: Mutex<Option<std::thread::JoinHandle<TestResult<bool>>>>,
 }
 
 impl<'a> Recorder<'a> {
     fn new(world: &'a World) -> Self {
         Self {
             seen: Mutex::default(),
+            polls_at: Mutex::default(),
             steps: Mutex::default(),
             cancel_on: None,
             cancel_from_poll: None,
@@ -1077,7 +1085,25 @@ impl<'a> Recorder<'a> {
             polls: Arc::default(),
             lock_at_poll: Mutex::default(),
             lock: world.lock(),
+            racer: None,
+            race: Mutex::default(),
         }
+    }
+
+    fn racing(mut self, deps: Deps) -> Self {
+        self.racer = Some(deps);
+        self
+    }
+
+    /// What the racing thread saw: whether `web` was stored when it got the lock.
+    fn race_result(&self) -> TestResult<bool> {
+        let handle = self
+            .race
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or("the race did not start")?;
+        handle.join().map_err(|_| "the racing thread panicked")?
     }
 
     fn cancelling_on(mut self, seen: Seen) -> Self {
@@ -1098,10 +1124,24 @@ impl<'a> Recorder<'a> {
         if self.cancel_on.as_ref() == Some(&seen) {
             self.cancel.store(true, Ordering::SeqCst);
         }
+        self.polls_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.polls.load(Ordering::SeqCst));
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(seen);
+    }
+
+    /// How often `cancelled` was called when `wanted` was recorded.
+    fn polls_when(&self, wanted: &Seen) -> Option<usize> {
+        let at = self.seen().iter().position(|s| s == wanted)?;
+        self.polls_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(at)
+            .copied()
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -1126,6 +1166,32 @@ impl<'a> Recorder<'a> {
     }
 }
 
+impl Recorder<'_> {
+    /// Counts the checks under the lock; the second one starts the racing thread.
+    fn start_race(&self) {
+        let under_lock = self
+            .lock_at_poll
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|held| **held)
+            .count();
+        let Some(deps) = self.racer.clone().filter(|_| under_lock == 2) else {
+            return;
+        };
+        let handle = std::thread::spawn(move || -> TestResult<bool> {
+            let _lock = deps.lock.project(&project())?;
+            Ok(deps.store.instance(&new_id("web", MAIN))?.is_some())
+        });
+        *self.race.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        // Let the thread queue for the lock before `up` goes on.
+        let give_up = std::time::Instant::now() + Duration::from_secs(5);
+        while self.lock.project_waiters(&project()) == 0 && std::time::Instant::now() < give_up {
+            std::thread::yield_now();
+        }
+    }
+}
+
 impl UpObserver for Recorder<'_> {
     fn planned(&self, services: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
         self.note(Seen::Planned(services.to_vec()));
@@ -1145,10 +1211,14 @@ impl UpObserver for Recorder<'_> {
     }
     fn cancelled(&self) -> Result<bool, AppError> {
         let poll = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+        let mine = self.lock.project_held_by_me(&project());
         self.lock_at_poll
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(self.lock.project_held(&project()));
+            .push(mine);
+        if mine {
+            self.start_race();
+        }
         Ok(self.cancel.load(Ordering::SeqCst) || self.cancel_from_poll.is_some_and(|p| poll >= p))
     }
 }
@@ -1160,10 +1230,7 @@ fn watched<'a>(observer: &'a Recorder<'_>, wait_on_join: bool) -> UpOptions<'a> 
     }
 }
 
-fn api_and_web() -> (
-    timeshare_app::config::ServiceConfig,
-    timeshare_app::config::ServiceConfig,
-) {
+fn api_and_web() -> (ServiceConfig, ServiceConfig) {
     let mut web = svc("web");
     web.depends_on = vec![name("api")];
     (svc("api"), web)
@@ -1192,14 +1259,14 @@ fn wait_for_polls(polls: &AtomicUsize, count: usize) -> TestResult {
 }
 
 /// Plays the supervisor of `id` on a thread once the observer was polled `polls` times:
-/// takes the project lock and applies `event`. Sleeps are held until it is done.
+/// takes the project lock and applies `events`. Sleeps are held until it is done.
 #[must_use]
 fn after_polls(
     world: &World,
     polls: &Arc<AtomicUsize>,
     count: usize,
     id: &InstanceId,
-    event: InstanceEvent,
+    events: Vec<InstanceEvent>,
 ) -> CallbackLog {
     world.clock().hold_sleeps();
     let (deps, clock, polls, id) = (
@@ -1215,7 +1282,9 @@ fn after_polls(
             wait_for_polls(&polls, count)?;
             let _lock = deps.lock.project(&project())?;
             let mut inst = deps.store.instance(&id)?.ok_or("the instance is gone")?;
-            inst.apply(event, deps.clock.now())?;
+            for event in events {
+                inst.apply(event, deps.clock.now())?;
+            }
             deps.store.put_instance(&inst)?;
             Ok(())
         });
@@ -1264,7 +1333,9 @@ fn observer_sees_plan_commit_and_ready_in_order() -> TestResult {
 #[test]
 fn a_ready_service_with_nothing_to_wait_for_is_ready_at_once() -> TestResult {
     let world = world(&[svc("web")], &[]);
-    running(&world, "web", MAIN, 100)?;
+    let mut web = running(&world, "web", MAIN, 100)?;
+    web.readiness = Some(ReadinessOutcome::Answered);
+    world.store().put_instance(&web)?;
     let observer = Recorder::new(&world);
 
     up_with(
@@ -1368,6 +1439,32 @@ fn the_cancel_check_runs_under_the_project_lock() -> TestResult {
     let held = observer.lock_at_poll();
     assert_eq!(held.first(), Some(&true), "before the first layer");
     assert_eq!(held.last(), Some(&true), "before the second layer");
+    assert_eq!(
+        held.iter().filter(|h| **h).count(),
+        2,
+        "one check per layer; the readiness wait holds no lock: {held:?}"
+    );
+    played.check()
+}
+
+#[test]
+fn nothing_gets_between_the_cancel_check_and_the_commit() -> TestResult {
+    let (api, web) = api_and_web();
+    let world = world(&[api, web], &[]);
+    let played = answer(&world);
+    world.lock().hand_off_to_waiters();
+    let observer = Recorder::new(&world).racing(world.deps());
+
+    up_with(
+        &world.deps(),
+        &req(MAIN, &["web"], Mode::Auto),
+        &watched(&observer, false),
+    )?;
+
+    assert!(
+        observer.race_result()?,
+        "a thread that takes the lock after the check sees web committed"
+    );
     played.check()
 }
 
@@ -1434,7 +1531,7 @@ fn wait_on_join_waits_for_a_starting_instance() -> TestResult {
     let played = answer(&world);
     let observer = Recorder::new(&world);
     let ready = InstanceEvent::Readiness(ReadinessOutcome::Answered);
-    let flipped = after_polls(&world, &observer.polls, 2, &api.id, ready);
+    let flipped = after_polls(&world, &observer.polls, 2, &api.id, vec![ready]);
 
     let report = up_with(
         &world.deps(),
@@ -1469,7 +1566,7 @@ fn wait_on_join_fails_when_the_joined_service_crashes() -> TestResult {
     let api = starting_api(&world)?;
     let observer = Recorder::new(&world);
     let crash = InstanceEvent::ChildExited { code: Some(2) };
-    let crashed = after_polls(&world, &observer.polls, 2, &api.id, crash);
+    let crashed = after_polls(&world, &observer.polls, 2, &api.id, vec![crash]);
 
     let err = expect_err(up_with(
         &world.deps(),
@@ -1570,4 +1667,164 @@ fn an_observer_error_ends_the_up_and_keeps_what_is_committed() -> TestResult {
     assert_eq!(err, AppError::Internal("observer failed".into()));
     assert!(world.store().instance(&new_id("web", MAIN))?.is_some());
     played.check()
+}
+
+/// Deletes `victim` when `trigger` is committed.
+struct DeletesOnCommit {
+    deps: Deps,
+    trigger: ServiceName,
+    victim: InstanceId,
+}
+
+impl UpObserver for DeletesOnCommit {
+    fn planned(&self, _: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn committed(&self, step: &CommittedStep) -> Result<(), AppError> {
+        if step.service == self.trigger {
+            self.deps.store.delete_instance(&self.victim)?;
+        }
+        Ok(())
+    }
+    fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn cancelled(&self) -> Result<bool, AppError> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn an_instance_deleted_between_commit_and_wait_is_exited() -> TestResult {
+    let world = world(&[svc("api"), svc("web")], &[]);
+    let mut api = running(&world, "api", MAIN, 100)?;
+    api.readiness = Some(ReadinessOutcome::Answered);
+    world.store().put_instance(&api)?;
+    let observer = DeletesOnCommit {
+        deps: world.deps(),
+        trigger: name("api"),
+        victim: new_id("web", MAIN),
+    };
+    let options = UpOptions {
+        observer: &observer,
+        wait_on_join: false,
+    };
+
+    let err = expect_err(up_with(
+        &world.deps(),
+        &req(MAIN, &["api", "web"], Mode::Auto),
+        &options,
+    ))?;
+
+    assert_eq!(
+        err,
+        AppError::Readiness {
+            service: name("web"),
+            outcome: ReadinessOutcome::Exited { code: None },
+            log_tail: Vec::new(),
+        }
+    );
+    Ok(())
+}
+
+/// A Ready instance whose readiness was forgotten for a queued relaunch.
+#[track_caller]
+fn relaunching_api(world: &World) -> TestResult<Instance> {
+    let mut api = running(world, "api", MAIN, 100)?;
+    api.readiness = None;
+    hold(world, &mut api, "agent", HolderKind::Agent)?;
+    Ok(api)
+}
+
+#[test]
+fn wait_on_join_waits_for_a_queued_relaunch() -> TestResult {
+    let (api, web) = api_and_web();
+    let world = world(&[api, web], &[]);
+    let api = relaunching_api(&world)?;
+    let played = answer(&world);
+    let observer = Recorder::new(&world);
+    let relaunched = vec![
+        InstanceEvent::RestartRequested,
+        InstanceEvent::Readiness(ReadinessOutcome::Answered),
+    ];
+    let flipped = after_polls(&world, &observer.polls, 2, &api.id, relaunched);
+
+    up_with(
+        &world.deps(),
+        &req(MAIN, &["web"], Mode::Auto),
+        &watched(&observer, true),
+    )?;
+
+    let seen = observer.seen();
+    let at = |wanted: &Seen| seen.iter().position(|s| s == wanted);
+    let api_ready = at(&Seen::Ready(name("api"), ReadinessOutcome::Answered));
+    let web_committed = at(&Seen::Committed(name("web")));
+    assert!(
+        api_ready.is_some() && api_ready < web_committed,
+        "web is committed after api is ready again: {seen:?}"
+    );
+    let wait_polls = observer.polls_when(&Seen::Ready(name("api"), ReadinessOutcome::Answered));
+    assert!(
+        wait_polls >= Some(2),
+        "ready came from the wait, not at once: {wait_polls:?}"
+    );
+    assert_eq!(
+        world.stored(&api.id)?.readiness,
+        Some(ReadinessOutcome::Answered)
+    );
+    played.check()?;
+    flipped.check()
+}
+
+#[test]
+fn plain_up_does_not_wait_for_a_queued_relaunch_nor_call_it_ready() -> TestResult {
+    let (api, web) = api_and_web();
+    let world = world(&[api, web], &[]);
+    let api = relaunching_api(&world)?;
+    let played = answer(&world);
+    let observer = Recorder::new(&world);
+
+    up_with(
+        &world.deps(),
+        &req(MAIN, &["web"], Mode::Auto),
+        &watched(&observer, false),
+    )?;
+
+    let seen = observer.seen();
+    assert!(
+        seen.iter()
+            .all(|s| !matches!(s, Seen::Ready(service, _) if *service == name("api"))),
+        "no known outcome for api: {seen:?}"
+    );
+    assert!(seen.contains(&Seen::Committed(name("web"))));
+    assert_eq!(world.stored(&api.id)?.readiness, None);
+    played.check()
+}
+
+#[test]
+fn a_joined_starting_instance_that_already_timed_out_ends_the_wait_at_once() -> TestResult {
+    let (api, web) = api_and_web();
+    let world = world(&[api, web], &[]);
+    let mut api = starting_api(&world)?;
+    api.readiness = Some(ReadinessOutcome::TimedOut);
+    world.store().put_instance(&api)?;
+    let begin = world.deps().clock.now();
+    let observer = Recorder::new(&world);
+
+    let err = expect_err(up_with(
+        &world.deps(),
+        &req(MAIN, &["web"], Mode::Auto),
+        &watched(&observer, true),
+    ))?;
+
+    assert_eq!(
+        err,
+        AppError::Readiness {
+            service: name("api"),
+            outcome: ReadinessOutcome::TimedOut,
+            log_tail: Vec::new(),
+        }
+    );
+    assert_eq!(world.deps().clock.now(), begin, "no poll turn slept");
+    Ok(())
 }

@@ -73,7 +73,9 @@ pub fn up(deps: &Deps, req: &UpRequest) -> Result<UpReport, AppError> {
 
 /// Resolves every service and plans all starts, then starts the layers in order and
 /// waits for each layer to be ready before the next one starts. The observer in
-/// `options` sees each step and can cancel between layers.
+/// `options` sees each step. It can cancel before each layer is committed, the first
+/// included, and during the readiness wait. With `wait_on_join`, a joined instance that
+/// is still starting is waited for like a started one.
 pub fn up_with(
     deps: &Deps,
     req: &UpRequest,

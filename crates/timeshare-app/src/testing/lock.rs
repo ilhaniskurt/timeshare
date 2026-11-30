@@ -13,6 +13,8 @@ struct LockState {
     project_counts: BTreeMap<ProjectId, usize>,
     ports_count: usize,
     projects: BTreeMap<ProjectId, ThreadId>,
+    project_waiters: BTreeMap<ProjectId, usize>,
+    hand_off: bool,
     ports: Option<ThreadId>,
     sessions: Option<ThreadId>,
 }
@@ -57,10 +59,43 @@ impl Drop for Release {
             }
         }
         self.shared.released.notify_all();
+        if let Held::Project(p) = &self.held {
+            self.hand_off(p);
+        }
+    }
+}
+
+impl Release {
+    /// With `hand_off_to_waiters`: returns only when a waiting thread has taken the
+    /// project lock, so that this thread cannot take it again first.
+    fn hand_off(&self, p: &ProjectId) {
+        let deadline = Instant::now() + WAIT_LIMIT;
+        let mut st = lock_of(&self.shared.state);
+        while st.hand_off
+            && st.project_waiters.get(p).copied().unwrap_or(0) > 0
+            && !st.projects.contains_key(p)
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            st = self
+                .shared
+                .released
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 }
 
 impl FakeLock {
+    /// Makes releasing a project lock wait until a thread that waits for it has taken it,
+    /// as if the lock were handed over. A test uses this to make a release followed by a
+    /// retake in the same thread lose to a waiting thread.
+    pub fn hand_off_to_waiters(&self) {
+        self.state().hand_off = true;
+    }
     /// How often the project lock for `p` was taken.
     pub fn project_count(&self, p: &ProjectId) -> usize {
         self.state().project_counts.get(p).copied().unwrap_or(0)
@@ -72,6 +107,15 @@ impl FakeLock {
     /// Whether any thread holds the project lock for `p`.
     pub fn project_held(&self, p: &ProjectId) -> bool {
         self.state().projects.contains_key(p)
+    }
+    /// How many threads wait for the project lock for `p`, which another thread held when
+    /// they asked.
+    pub fn project_waiters(&self, p: &ProjectId) -> usize {
+        self.state().project_waiters.get(p).copied().unwrap_or(0)
+    }
+    /// Whether the current thread holds the project lock for `p`.
+    pub fn project_held_by_me(&self, p: &ProjectId) -> bool {
+        self.state().projects.get(p) == Some(&thread::current().id())
     }
     /// Whether any thread holds the ports lock.
     pub fn ports_held(&self) -> bool {
@@ -150,10 +194,20 @@ impl Lock for FakeLock {
             );
         }
         let what = format!("project lock {}", p.0);
+        {
+            let mut st = self.state();
+            if st.projects.contains_key(p) {
+                *st.project_waiters.entry(p.clone()).or_default() += 1;
+            }
+        }
         let mut st = self.wait_until_free(&what, |st| st.projects.contains_key(p));
+        if let Some(n) = st.project_waiters.get_mut(p) {
+            *n = n.saturating_sub(1);
+        }
         st.projects.insert(p.clone(), me);
         *st.project_counts.entry(p.clone()).or_default() += 1;
         drop(st);
+        self.0.released.notify_all();
         Ok(self.guard(Held::Project(p.clone())))
     }
     fn sessions(&self) -> Result<LockGuard, LockError> {

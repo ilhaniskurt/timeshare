@@ -104,9 +104,7 @@ pub(super) fn execute_plan(
     let mut first = Some((first_layer, first_takes, plan.global_evictions));
     let mut guard = Some(guard);
     let mut services = Vec::new();
-    if guard.is_some() {
-        announce_plan(cx, &order)?;
-    }
+    announce_plan(cx, &order)?;
     for layer in order {
         let lock = match guard.take() {
             Some(g) => g,
@@ -124,8 +122,9 @@ pub(super) fn execute_plan(
         record_resolved(&ex, caller.kind, &planned);
         let committed = commit_layer(&ex, &planned, &takes, &global)?;
         record_takes(ex.deps, &ex.project, gained_takes(&takes));
+        let announced = snapshot(&ex, &committed)?;
         drop(lock);
-        announce_committed(&ex, &committed)?;
+        announce_committed(&ex, &announced)?;
         let outcomes = wait_ready(&ex, &committed)?;
         for c in committed {
             services.push(report(&ex, c, &outcomes)?);
@@ -153,28 +152,47 @@ fn announce_plan(cx: &UpCtx<'_>, order: &[Vec<ServiceName>]) -> Result<(), AppEr
     cx.options.observer.planned(&planned)
 }
 
-/// Tells the observer about each committed service. A service with nothing to wait for
-/// that is already ready is ready at once.
-fn announce_committed(ex: &Exec<'_>, committed: &[Committed]) -> Result<(), AppError> {
+/// What the observer is told about one committed service.
+struct Announced {
+    step: CommittedStep,
+    /// Set when there is nothing to wait for and the outcome is known.
+    ready: Option<ReadinessOutcome>,
+}
+
+/// Reads what the observer is told about `committed`. Runs under the project lock, so
+/// that an instance deleted after the unlock cannot fail the `up`.
+fn snapshot(ex: &Exec<'_>, committed: &[Committed]) -> Result<Vec<Announced>, AppError> {
+    committed
+        .iter()
+        .map(|c| {
+            let inst = load(ex, &c.instance)?;
+            let joined = matches!(
+                c.action,
+                UpAction::Joined | UpAction::JoinedDespiteMismatch { .. }
+            );
+            let ready = inst
+                .readiness
+                .filter(|_| c.wait.is_none() && inst.state == InstanceState::Ready);
+            let step = CommittedStep {
+                service: c.service.clone(),
+                instance: c.instance.clone(),
+                url: inst.url,
+                branch: inst.branch,
+                action: c.action.clone(),
+                started_by: inst.starter_label.filter(|_| joined),
+            };
+            Ok(Announced { step, ready })
+        })
+        .collect()
+}
+
+/// Tells the observer about each committed service, and ready when it is known at once.
+fn announce_committed(ex: &Exec<'_>, announced: &[Announced]) -> Result<(), AppError> {
     let observer = ex.options.observer;
-    for c in committed {
-        let inst = load(ex, &c.instance)?;
-        let joined = matches!(
-            c.action,
-            UpAction::Joined | UpAction::JoinedDespiteMismatch { .. }
-        );
-        observer.committed(&CommittedStep {
-            service: c.service.clone(),
-            instance: c.instance.clone(),
-            url: inst.url.clone(),
-            branch: inst.branch.clone(),
-            action: c.action.clone(),
-            started_by: inst.starter_label.clone().filter(|_| joined),
-        })?;
-        if c.wait.is_none() && inst.state == InstanceState::Ready {
-            // A ready instance has answered or listened; the outcome is only unset in old state.
-            let outcome = inst.readiness.unwrap_or(ReadinessOutcome::Answered);
-            observer.ready(&c.service, outcome)?;
+    for a in announced {
+        observer.committed(&a.step)?;
+        if let Some(outcome) = a.ready {
+            observer.ready(&a.step.service, outcome)?;
         }
     }
     Ok(())
@@ -471,7 +489,7 @@ fn join(ex: &Exec<'_>, id: &InstanceId, despite: Option<Vec<String>>) -> Result<
 }
 
 /// How long a join waits for the joined instance: only with `wait_on_join`, and only
-/// while it is starting or restarting.
+/// while it is starting or restarting, or ready with no outcome (a relaunch is queued).
 fn join_wait(
     ex: &Exec<'_>,
     id: &InstanceId,
@@ -480,11 +498,15 @@ fn join_wait(
     if !ex.options.wait_on_join {
         return Ok(None);
     }
-    let starting = matches!(
-        load(ex, id)?.state,
-        InstanceState::Starting | InstanceState::Restarting
-    );
-    if !starting {
+    let inst = load(ex, id)?;
+    let settling = match inst.state {
+        InstanceState::Starting | InstanceState::Restarting => true,
+        InstanceState::Ready => inst.readiness.is_none(),
+        InstanceState::Stopping { .. } | InstanceState::Stopped { .. } | InstanceState::Crashed => {
+            false
+        }
+    };
+    if !settling {
         return Ok(None);
     }
     Ok(Some(
@@ -582,8 +604,8 @@ fn start(
     Ok(plan.ready.timeout)
 }
 
-/// Polls until every instance with a wait has a readiness outcome or its
-/// deadline (timeout + 5 s) passes. Fails with `Cancelled` on a turn where the observer cancels. Fails on the first `TimedOut` or Exited, in layer order.
+/// Polls until every instance with a wait has a readiness outcome or its deadline
+/// (timeout + 5 s) passes. Fails with `Cancelled` on a turn where the observer cancels. Fails on the first `TimedOut` or Exited, in layer order.
 /// An instance that is deleted during the wait counts as Exited with no log tail.
 pub(super) fn wait_ready(
     ex: &Exec<'_>,
