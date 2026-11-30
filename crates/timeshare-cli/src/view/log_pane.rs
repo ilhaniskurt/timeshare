@@ -21,6 +21,7 @@
 
 use crate::view::ansi::{Piece, plain, styled};
 use crate::view::history::{Dir, HistoryLine, LogPos};
+use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::Span;
 use std::collections::BTreeMap;
@@ -729,28 +730,32 @@ impl LogPane {
     }
 }
 
-/// How many columns a character takes.
-fn cell_width(c: char) -> usize {
-    let mut buf = [0u8; 4];
-    Span::raw(&*c.encode_utf8(&mut buf)).width()
+/// The rows of `pieces` cut at `width` columns. A cluster of characters that does not fit
+/// goes to the next row whole, and one wider than the pane still gets a row. A line with no
+/// text is one empty row. The clusters and their widths are the ones ratatui draws, so no
+/// character is cut in two or lost at the edge.
+pub fn wrap(pieces: &[Piece], width: u16) -> Vec<Vec<Piece>> {
+    wrap_hanging(pieces, width, width)
 }
 
-/// The rows of `pieces` cut at `width` columns. A character that does not fit goes to the
-/// next row whole, and a character wider than the pane still gets a row. A line with no
-/// text is one empty row.
-pub fn wrap(pieces: &[Piece], width: u16) -> Vec<Vec<Piece>> {
-    let width = usize::from(width).max(1);
+/// [`wrap`] with `first` columns in the first row and `next` in the others.
+pub fn wrap_hanging(pieces: &[Piece], first: u16, next: u16) -> Vec<Vec<Piece>> {
+    let mut width = usize::from(first).max(1);
     let mut rows: Vec<Vec<Piece>> = vec![Vec::new()];
     let mut column = 0;
     for piece in pieces {
-        for c in piece.text.chars() {
-            let w = cell_width(c);
+        for cluster in Span::raw(piece.text.as_str()).styled_graphemes(Style::default()) {
+            let w = usize::from(cluster.symbol.cell_width());
+            if w == 0 {
+                continue;
+            }
             if column > 0 && column + w > width {
                 rows.push(Vec::new());
                 column = 0;
+                width = usize::from(next).max(1);
             }
             if let Some(row) = rows.last_mut() {
-                push_char(row, c, piece.style);
+                push_str(row, cluster.symbol, piece.style);
             }
             column += w;
         }
@@ -763,11 +768,11 @@ pub fn wrap_rows(pieces: &[Piece], width: u16) -> usize {
     wrap(pieces, width).len()
 }
 
-fn push_char(row: &mut Vec<Piece>, c: char, style: Style) {
+fn push_str(row: &mut Vec<Piece>, text: &str, style: Style) {
     match row.last_mut() {
-        Some(last) if last.style == style => last.text.push(c),
+        Some(last) if last.style == style => last.text.push_str(text),
         _ => row.push(Piece {
-            text: c.to_string(),
+            text: text.to_owned(),
             style,
         }),
     }

@@ -1,18 +1,26 @@
 //! What the parts of the screen share: times, state words and colors, and the helpers that
 //! turn pieces of styled text into lines of the buffer. Colors are the named ANSI ones, so
-//! the theme of the terminal decides how they look.
+//! the theme of the terminal decides how they look. Every text that comes from outside
+//! (labels, notes, messages, paths) goes through [`piece`], which turns newlines and other
+//! control characters into spaces.
 
 use crate::view::ansi::Piece;
-use crate::view::log_pane::wrap;
-use ratatui::buffer::Buffer;
+use crate::view::log_pane::{wrap, wrap_hanging};
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::time::Duration;
-use timeshare_app::usecases::events::{clock_text, reason_text};
+use timeshare_app::usecases::events::reason_text;
 use timeshare_app::usecases::project_view::{InstanceRow, ProjectView, Relation, TimeLeft};
 use timeshare_domain::instance::InstanceState;
-use timeshare_domain::time::{Timestamp, duration_text};
+use timeshare_domain::time::duration_text;
+
+/// The room that the rest of a line needs after its prefix; with less, the prefix and the
+/// rest wrap together.
+const MIN_REST: usize = 10;
+/// The indent of the rows after the first when the prefix is that long.
+const SMALL_INDENT: usize = 2;
 
 /// A time span for people: `42s`, `5m`, `1h 12m`. It is [`duration_text`] with seconds.
 pub fn short(d: Duration) -> String {
@@ -32,21 +40,49 @@ pub fn time_left(t: TimeLeft) -> String {
     }
 }
 
-/// The time of day as the `events` command prints it: UTC.
-pub fn clock(at: Timestamp) -> String {
-    clock_text(at)
+/// How long ago: `3m ago`.
+pub fn ago(d: Duration) -> String {
+    format!("{} ago", short(d))
 }
 
-pub fn dim() -> Style {
-    Style::new().add_modifier(Modifier::DIM)
+/// The columns of `s` as ratatui draws it: by clusters of characters, not by characters.
+pub fn width(s: &str) -> usize {
+    Span::raw(s)
+        .styled_graphemes(Style::default())
+        .map(|g| usize::from(g.symbol.cell_width()))
+        .sum()
 }
 
-pub fn bold() -> Style {
-    Style::new().add_modifier(Modifier::BOLD)
+/// `s` with spaces up to `cells` columns; a longer `s` stays as it is.
+pub fn pad(s: &str, cells: usize) -> String {
+    format!("{s}{}", " ".repeat(cells.saturating_sub(width(s))))
 }
 
-pub fn colored(color: Color) -> Style {
-    Style::new().fg(color)
+/// `s` with each control character, a newline and an escape too, turned into a space.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// The end of `s` that fits in `cells` columns.
+pub fn tail(s: &str, cells: usize) -> String {
+    let span = Span::raw(s);
+    let clusters: Vec<&str> = span
+        .styled_graphemes(Style::default())
+        .map(|g| g.symbol)
+        .collect();
+    let mut used = 0;
+    let mut start = clusters.len();
+    while start > 0 {
+        let w = usize::from(clusters[start - 1].cell_width());
+        if used + w > cells {
+            break;
+        }
+        used += w;
+        start -= 1;
+    }
+    clusters[start..].concat()
 }
 
 /// Yellow starting or restarting, green ready, red crashed, grey stopping, stopped or gone.
@@ -84,6 +120,18 @@ pub const fn mark(relation: Relation) -> &'static str {
         Relation::Joined => "◇",
         Relation::ViewOnly => "○",
     }
+}
+
+pub fn dim() -> Style {
+    Style::new().add_modifier(Modifier::DIM)
+}
+
+pub fn bold() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
+}
+
+pub fn colored(color: Color) -> Style {
+    Style::new().fg(color)
 }
 
 /// The style of the mark and the name of an instance: the color of its state, and dim for
@@ -127,15 +175,32 @@ pub fn started_by(view: &ProjectView, row: &InstanceRow) -> String {
     }
 }
 
+/// What an instance without a holder says: `no holders`, and when it stops.
+pub fn no_holders(row: &InstanceRow) -> String {
+    row.linger_left.map_or_else(
+        || "no holders".to_owned(),
+        |left| format!("no holders · stops in {}", short(left)),
+    )
+}
+
 pub fn piece(text: impl Into<String>, style: Style) -> Piece {
     Piece {
-        text: text.into(),
+        text: clean(&text.into()),
         style,
     }
 }
 
 pub fn plain(text: impl Into<String>) -> Piece {
     piece(text, Style::default())
+}
+
+/// The label of a session: blue for the caller.
+pub fn label_piece(label: &str, is_caller: bool) -> Piece {
+    if is_caller {
+        piece(label, colored(Color::Blue))
+    } else {
+        plain(label)
+    }
 }
 
 pub fn line_of(pieces: Vec<Piece>) -> Line<'static> {
@@ -149,39 +214,102 @@ pub fn line_of(pieces: Vec<Piece>) -> Line<'static> {
 
 /// The columns that `pieces` take.
 pub fn cells(pieces: &[Piece]) -> usize {
-    pieces
-        .iter()
-        .map(|p| Span::raw(p.text.as_str()).width())
-        .sum()
+    pieces.iter().map(|p| width(&p.text)).sum()
 }
 
-/// `rest` cut to `width` columns, with `prefix` before the first row and as many spaces
-/// before the others.
-pub fn hanging(prefix: &[Piece], rest: &[Piece], width: u16) -> Vec<Line<'static>> {
-    let indent = cells(prefix);
-    let inner = u16::try_from(usize::from(width).saturating_sub(indent)).unwrap_or(0);
-    let mut lines = Vec::new();
-    for (n, row) in wrap(rest, inner.max(1)).into_iter().enumerate() {
-        let mut pieces = if n == 0 {
-            prefix.to_vec()
-        } else {
-            vec![plain(" ".repeat(indent))]
-        };
-        pieces.extend(row);
-        lines.push(line_of(pieces));
+/// `pieces` in one line of at most `limit` columns; a longer text is cut and ends with `…`.
+pub fn clip(pieces: Vec<Piece>, limit: u16) -> Line<'static> {
+    let limit = usize::from(limit);
+    if cells(&pieces) <= limit {
+        return line_of(pieces);
     }
-    lines
-}
-
-/// A text cut into rows of `width` columns, one `Line` each. `\n` starts a new row.
-pub fn wrapped(text: &str, style: Style, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for part in text.split('\n') {
-        for row in wrap(&[piece(part, style)], width.max(1)) {
-            lines.push(line_of(row));
+    let mut kept: Vec<Piece> = Vec::new();
+    let mut used = 0;
+    let mut last_style = Style::default();
+    'pieces: for p in &pieces {
+        for g in Span::raw(p.text.as_str()).styled_graphemes(Style::default()) {
+            let w = usize::from(g.symbol.cell_width());
+            if used + w + 1 > limit {
+                break 'pieces;
+            }
+            used += w;
+            last_style = p.style;
+            match kept.last_mut() {
+                Some(l) if l.style == p.style => l.text.push_str(g.symbol),
+                _ => kept.push(Piece {
+                    text: g.symbol.to_owned(),
+                    style: p.style,
+                }),
+            }
         }
     }
-    lines
+    if limit > 0 {
+        kept.push(Piece {
+            text: "…".to_owned(),
+            style: last_style,
+        });
+    }
+    line_of(kept)
+}
+
+/// `line` clipped to `limit` columns, as [`clip`] does.
+pub fn clip_line(line: Line<'static>, limit: u16) -> Line<'static> {
+    if line.width() <= usize::from(limit) {
+        return line;
+    }
+    let pieces = line
+        .spans
+        .into_iter()
+        .map(|s| Piece {
+            text: s.content.into_owned(),
+            style: s.style,
+        })
+        .collect();
+    clip(pieces, limit)
+}
+
+/// `rest` cut to `limit` columns, with `prefix` before the first row and as many spaces
+/// before the others. When the prefix leaves less than ten columns, the prefix and the rest
+/// wrap together and the later rows have a small indent.
+pub fn hanging(prefix: &[Piece], rest: &[Piece], limit: u16) -> Vec<Line<'static>> {
+    let indent = cells(prefix);
+    let limit_cells = usize::from(limit);
+    if limit_cells < indent + MIN_REST {
+        let all: Vec<Piece> = prefix.iter().chain(rest).cloned().collect();
+        let next = u16::try_from(limit_cells.saturating_sub(SMALL_INDENT)).unwrap_or(0);
+        return wrap_hanging(&all, limit, next)
+            .into_iter()
+            .enumerate()
+            .map(|(n, row)| {
+                if n == 0 {
+                    line_of(row)
+                } else {
+                    line_of([vec![plain(" ".repeat(SMALL_INDENT))], row].concat())
+                }
+            })
+            .collect();
+    }
+    let inner = u16::try_from(limit_cells - indent).unwrap_or(0);
+    wrap(rest, inner)
+        .into_iter()
+        .enumerate()
+        .map(|(n, row)| {
+            let head = if n == 0 {
+                prefix.to_vec()
+            } else {
+                vec![plain(" ".repeat(indent))]
+            };
+            line_of([head, row].concat())
+        })
+        .collect()
+}
+
+/// A text cut into rows of `limit` columns, one `Line` each. Newlines are spaces.
+pub fn wrapped(text: &str, style: Style, limit: u16) -> Vec<Line<'static>> {
+    wrap(&[piece(text, style)], limit.max(1))
+        .into_iter()
+        .map(line_of)
+        .collect()
 }
 
 /// Draws `lines` from the top of `area`, as many as fit.
@@ -192,16 +320,16 @@ pub fn put(buf: &mut Buffer, area: Rect, lines: &[Line<'_>]) {
     }
 }
 
-/// `text` right-aligned in the last row of `area`, when it fits.
+/// `line` at the right end of the first row of `area`, when it fits.
 pub fn put_right(buf: &mut Buffer, area: Rect, line: &Line<'_>) {
     let area = buf.area.intersection(area);
-    let Ok(width) = u16::try_from(line.width()) else {
+    let Ok(cols) = u16::try_from(line.width()) else {
         return;
     };
-    if area.height == 0 || width > area.width {
+    if area.height == 0 || cols > area.width {
         return;
     }
-    buf.set_line(area.right() - width, area.y, line, width);
+    buf.set_line(area.right() - cols, area.y, line, cols);
 }
 
 #[cfg(test)]

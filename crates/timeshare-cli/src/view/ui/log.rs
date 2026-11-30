@@ -3,10 +3,16 @@
 
 use crate::view::ansi::Piece;
 use crate::view::log_pane::{LogPane, wrap};
-use crate::view::ui::text::{line_of, piece};
+use crate::view::ui::text::line_of;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+
+/// The look of a selected line. Both colors are set, so that no color of the log can melt
+/// into it.
+fn selected_style() -> Style {
+    Style::new().fg(Color::White).bg(Color::Blue)
+}
 
 pub fn draw(buf: &mut Buffer, area: Rect, pane: &LogPane) {
     let area = buf.area.intersection(area);
@@ -18,21 +24,28 @@ pub fn draw(buf: &mut Buffer, area: Rect, pane: &LogPane) {
         if y >= area.height {
             break;
         }
-        let pieces = match needle {
-            Some(n) => highlight(&line.pieces, n, pane.matched() == Some(line.line.pos)),
-            None => line.pieces.clone(),
-        };
         let selected = selection.is_some_and(|(a, b)| a <= line.line.pos && line.line.pos <= b);
+        let mut pieces = line.pieces.clone();
+        if selected {
+            for p in &mut pieces {
+                p.style = p.style.patch(selected_style());
+            }
+        }
+        if let Some(n) = needle {
+            pieces = highlight(&pieces, n, pane.matched() == Some(line.line.pos));
+        }
         let skip = if i == 0 { visible.skip } else { 0 };
         for row in wrap(&pieces, area.width).into_iter().skip(skip) {
             if y >= area.height {
                 break;
             }
-            buf.set_line(area.x, area.y + y, &line_of(row), area.width);
             if selected {
-                let row_area = Rect::new(area.x, area.y + y, area.width, 1);
-                buf.set_style(row_area, Style::new().bg(Color::DarkGray));
+                buf.set_style(
+                    Rect::new(area.x, area.y + y, area.width, 1),
+                    selected_style(),
+                );
             }
+            buf.set_line(area.x, area.y + y, &line_of(row), area.width);
             y += 1;
         }
     }
@@ -76,7 +89,10 @@ fn highlight(pieces: &[Piece], needle: &str, current: bool) -> Vec<Piece> {
         let style = if hit { style.patch(mark) } else { style };
         match out.last_mut() {
             Some(last) if last.style == style => last.text.push(c),
-            _ => out.push(piece(c.to_string(), style)),
+            _ => out.push(Piece {
+                text: c.to_string(),
+                style,
+            }),
         }
     }
     out

@@ -11,7 +11,8 @@ use timeshare_app::usecases::project_view::{ProjectView, Relation, RunState};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunStep};
 use timeshare_domain::event::EventKind;
 use timeshare_domain::resolution::Mode as ResolveMode;
-use timeshare_domain::session::{Activity, HolderKind};
+use timeshare_domain::session::{Activity, HolderKind, Liveness};
+use timeshare_domain::time::Timestamp;
 
 /// The rows of `shot` that hold each of `texts`, in order of `texts`.
 fn in_order(shot: &Shot, texts: &[&str]) -> TestResult {
@@ -186,7 +187,7 @@ fn idle_and_parked_sessions_say_how_long() -> TestResult {
         "{}",
         shot.text()
     );
-    v.worktrees[0].sessions[1].liveness = timeshare_domain::session::Liveness::Parked;
+    v.worktrees[0].sessions[1].liveness = Liveness::Parked;
     v.worktrees[0].sessions[1].time_left = None;
     model.update(Msg::View(Ok(snapshot(v))));
     let shot = render(&model, 124, 32)?;
@@ -262,7 +263,7 @@ fn launches_that_run_or_failed_come_after_the_header_and_before_the_worktrees() 
         failed_run(&["web"]),
         run(HERE, &["api", "web"], RunState::Running, vec![plan("api")]),
     ];
-    v.runs[0].record.end = Some((at(1), failure("web did not become ready")));
+    v.runs[0].record.end = Some((at(1), unresolved_end("web", 0)));
     let model = model_of(v, (124, 40));
     let shot = render(&model, 124, 40)?;
     in_order(
@@ -271,8 +272,8 @@ fn launches_that_run_or_failed_come_after_the_header_and_before_the_worktrees() 
             "LAUNCHES",
             "running",
             "failed",
-            "web did not become ready",
-            "timeshare logs web",
+            "running instances differ",
+            "timeshare up web --shared",
             "main",
         ],
     )?;
@@ -329,12 +330,9 @@ fn a_succeeded_or_cancelled_run_is_not_listed() -> TestResult {
 fn warnings_and_events_come_last() -> TestResult {
     let mut v = spec_view();
     v.warnings = vec!["port 7078 is used by another program".into()];
-    v.events = vec![event(
-        EventKind::Crashed { code: Some(1) },
-        "web",
-        14 * 3_600_000 + 2 * 60_000,
-    )];
-    let model = model_of(v, (124, 40));
+    v.events = vec![event(EventKind::Crashed { code: Some(1) }, "web", 0)];
+    let mut model = model_of(v, (124, 40));
+    model.update(Msg::Tick(Timestamp(3 * 60_000)));
     let shot = render(&model, 124, 40)?;
     in_order(
         &shot,
@@ -347,10 +345,30 @@ fn warnings_and_events_come_last() -> TestResult {
         ],
     )?;
     let row = shot.row(shot.row_of("crashed, exit 1")?);
-    assert!(row.contains("14:02 UTC") && row.contains("web"), "{row}");
+    assert!(row.contains("3m ago") && row.contains("web"), "{row}");
+    assert!(!shot.has("UTC"), "{}", shot.text());
     Ok(())
 }
 
+#[test]
+fn a_lingering_event_says_when_the_instance_stops() -> TestResult {
+    let mut v = spec_view();
+    let until = |ms| EventKind::Lingering {
+        until: Timestamp(ms),
+    };
+    v.events = vec![
+        event(until(10 * 60_000), "web", 0),
+        event(until(60_000), "api", 0),
+    ];
+    let mut model = model_of(v, (124, 40));
+    model.update(Msg::Tick(Timestamp(7 * 60_000)));
+    let shot = render(&model, 124, 40)?;
+    let future = shot.row(shot.row_of("no holders; stops in")?);
+    assert!(future.contains("no holders; stops in 3m"), "{future}");
+    let past = shot.row(shot.row_of("api  no holders")?);
+    assert!(!past.contains("stops in"), "{past}");
+    Ok(())
+}
 #[test]
 fn home_scrolls_when_higher_than_the_screen() -> TestResult {
     let mut v = spec_view();
@@ -366,10 +384,7 @@ fn home_scrolls_when_higher_than_the_screen() -> TestResult {
         press(&mut model, KeyCode::Down);
     }
     let moved = render(&model, 80, 12)?;
-    assert!(
-        !moved.has("0 Home") || moved.has("0 Home"),
-        "the tab bar stays"
-    );
+    assert!(moved.row(0).contains("0 Home"), "the tab bar stays");
     assert!(moved.row(2) != top.row(2), "{}", moved.text());
     press(&mut model, KeyCode::End);
     let end = render(&model, 80, 12)?;
@@ -445,7 +460,6 @@ fn a_view_with_a_second_instance_shows_its_ordinal() -> TestResult {
     let model = model_of(v, (124, 24));
     let shot = render(&model, 124, 24)?;
     assert!(shot.has("web#1"), "{}", shot.text());
-    let _ = HolderKind::Agent;
     Ok(())
 }
 
@@ -530,5 +544,146 @@ fn the_state_column_keeps_its_width_when_a_state_changes() -> TestResult {
     let starting_model = model_of(v, (124, 32));
     let starting = render(&starting_model, 124, 32)?;
     assert_eq!(ready.find("by you"), starting.find("by you"));
+    Ok(())
+}
+
+#[test]
+fn a_session_hides_a_service_only_when_an_instance_of_this_checkout_lists_it() -> TestResult {
+    let feat = "/work/app/.worktrees/fix-auth";
+    // `api` runs in both checkouts. The session s-44ae works in fix-auth and holds the
+    // api of the primary checkout; the api of fix-auth is held by another session.
+    let mut mine = ready("api", HERE, Relation::Joined);
+    mine.holders = vec![holder("s-44ae", HolderKind::Agent, Liveness::Live, false)];
+    let mut theirs = ready("api", feat, Relation::ViewOnly);
+    theirs.holders = vec![holder("s-99zz", HolderKind::Agent, Liveness::Live, false)];
+    let mut v = view(HERE, &["api"], [mine, theirs], Vec::new());
+    let session = session_row(
+        "s-44ae",
+        HolderKind::Agent,
+        Activity::Active { since: at(0) },
+        None,
+        &["api"],
+    );
+    let in_feat = v
+        .worktrees
+        .iter_mut()
+        .find(|w| w.root.ends_with("fix-auth"))
+        .ok_or("no fix-auth")?;
+    in_feat.sessions = vec![session.clone()];
+    let model = model_of(v.clone(), (124, 32));
+    let shot = render(&model, 124, 32)?;
+    assert!(
+        shot.row(shot.row_of("agent · active")?)
+            .contains("holds api"),
+        "{}",
+        shot.text()
+    );
+
+    // The same session in the checkout whose instance it holds: nothing to say.
+    v.worktrees.iter_mut().for_each(|w| w.sessions.clear());
+    v.worktrees[0].sessions = vec![session];
+    let model = model_of(v, (124, 32));
+    let shot = render(&model, 124, 32)?;
+    assert!(
+        !shot.row(shot.row_of("agent · active")?).contains("holds"),
+        "{}",
+        shot.text()
+    );
+    Ok(())
+}
+
+#[test]
+fn an_event_of_a_gone_instance_keeps_its_checkout_only_when_a_tab_knows_it() -> TestResult {
+    let feat = ready("web", "/work/app/.worktrees/feat-map", Relation::ViewOnly);
+    let mut with = view(HERE, &["web"], [feat.clone()], Vec::new());
+    let mut e = event(EventKind::Started, "web", 0);
+    e.instance = id_of(&feat);
+    with.events = vec![e.clone()];
+    let mut model = model_of(with, (124, 32));
+    let mut without = view(HERE, &["web"], [], Vec::new());
+    without.events = vec![e];
+    model.update(Msg::View(Ok(snapshot(without.clone()))));
+    let shot = render(&model, 124, 32)?;
+    assert!(
+        shot.has("web@feat-map  started"),
+        "a tab knows it\n{}",
+        shot.text()
+    );
+    // No tab knows an instance that was never seen: no guess.
+    let fresh = model_of(without, (124, 32));
+    let shot = render(&fresh, 124, 32)?;
+    assert!(
+        shot.has("web  started") && !shot.has("web@"),
+        "{}",
+        shot.text()
+    );
+    Ok(())
+}
+
+#[test]
+fn columns_are_padded_by_display_cells() -> TestResult {
+    let wide = "漢字";
+    let mut v = view(
+        HERE,
+        &["api", wide],
+        [
+            ready("api", HERE, Relation::Started),
+            ready(wide, HERE, Relation::Started),
+        ],
+        Vec::new(),
+    );
+    v.name = "app".into();
+    let model = model_of(v, (124, 32));
+    let shot = render(&model, 124, 32)?;
+    let columns: Vec<u16> = shot.find_all("ready").into_iter().map(|(x, _)| x).collect();
+    assert_eq!(columns.len(), 2, "{}", shot.text());
+    assert_eq!(columns[0], columns[1], "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn clipped_lines_end_with_an_ellipsis() -> TestResult {
+    let mut v = spec_view();
+    v.worktrees[0].instances[0].holders = (0..12)
+        .map(|i| {
+            holder(
+                &format!("holder-{i:02}"),
+                HolderKind::Agent,
+                Liveness::Live,
+                false,
+            )
+        })
+        .collect();
+    let names: Vec<String> = (0..12).map(|i| format!("service{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    v.runs = vec![run(HERE, &refs, RunState::Running, vec![plan("api")])];
+    let model = model_of(v, (80, 40));
+    let shot = render(&model, 80, 40)?;
+    for needle in ["held by holder-00", "service00 queued"] {
+        let row = shot.row(shot.row_of(needle)?);
+        assert!(row.ends_with('…'), "{row}");
+    }
+    let mut hint = spec_view();
+    hint.runs = vec![failed_run(&["web"])];
+    hint.runs[0].record.end = Some((at(1), unresolved_end(&"w".repeat(120), 0)));
+    let model = model_of(hint, (60, 40));
+    let shot = render(&model, 60, 40)?;
+    let row = shot.row(shot.row_of("timeshare up wwww")?);
+    assert!(row.ends_with('…'), "{row}");
+    Ok(())
+}
+
+#[test]
+fn newlines_in_labels_notes_and_messages_become_spaces_on_home() -> TestResult {
+    let mut v = spec_view();
+    v.worktrees[0].sessions[1].label = "multi\nline".into();
+    v.warnings = vec!["two\nlines".into()];
+    v.runs = vec![failed_run(&["web"])];
+    v.runs[0].record.end = Some((at(1), failure("one\ntwo")));
+    let model = model_of(v, (124, 40));
+    let shot = render(&model, 124, 40)?;
+    for text in ["multi line", "two lines", "one two"] {
+        assert!(shot.has(text), "{text}\n{}", shot.text());
+    }
     Ok(())
 }

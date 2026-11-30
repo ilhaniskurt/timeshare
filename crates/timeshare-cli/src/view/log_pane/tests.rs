@@ -60,6 +60,22 @@ fn a_wide_char_moves_to_the_next_row_whole() {
 }
 
 #[test]
+fn a_cluster_is_cut_as_the_terminal_draws_it() {
+    // A heart with the emoji selector is one unit of two cells; so is a family of three
+    // people joined by zero-width joiners, and a letter with its accent is one cell.
+    assert_eq!(
+        texts(&wrap(&[piece("❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}")], 4)),
+        ["❤\u{fe0f}❤\u{fe0f}", "❤\u{fe0f}"]
+    );
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    assert_eq!(
+        texts(&wrap(&[piece(&format!("a{family}b"))], 3)),
+        [format!("a{family}"), "b".to_owned()]
+    );
+    assert_eq!(wrap_rows(&[piece("e\u{301}e\u{301}e\u{301}")], 2), 2);
+}
+
+#[test]
 fn wrap_keeps_styles_across_rows() {
     let red = Style::default().fg(Color::Red);
     let pieces = [

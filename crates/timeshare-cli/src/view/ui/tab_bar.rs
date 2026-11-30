@@ -3,9 +3,9 @@
 //! cut ends, and gives the columns of each tab to the hit map.
 
 use crate::view::ansi::Piece;
-use crate::view::model::{HitMap, Model};
+use crate::view::model::{HitMap, Model, newest_run};
 use crate::view::tabs::Tab;
-use crate::view::ui::text::{self, cells, dim, line_of, piece, plain};
+use crate::view::ui::text::{self, cells, colored, dim, line_of, piece, plain};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -97,10 +97,16 @@ fn label(model: &Model, index: usize, tab: &Tab) -> Label {
         None if tab.service.is_some() => planned_style(model, tab),
         None => Style::default(),
     };
+    let name_style = if tab.gone {
+        colored(Color::DarkGray)
+    } else {
+        name_style
+    };
     pieces.push(piece(tab.name.clone(), name_style));
     if tab.crash_unseen {
         pieces.push(piece(" !", Style::new().fg(Color::Red)));
-    } else if tab.unread {
+    }
+    if tab.unread {
         pieces.push(piece(" •", Style::new().fg(Color::Yellow)));
     }
     pieces.push(plain(" "));
@@ -120,13 +126,8 @@ fn planned_style(model: &Model, tab: &Tab) -> Style {
     let planned = model
         .view()
         .zip(tab.service.as_ref())
-        .is_some_and(|(view, service)| {
-            view.runs
-                .iter()
-                .rev()
-                .find(|r| r.record.checkout == view.here && r.record.covers(service))
-                .is_some_and(|r| r.state == RunState::Running)
-        });
+        .and_then(|(view, service)| newest_run(view, service))
+        .is_some_and(|r| r.state == RunState::Running);
     if planned {
         Style::new().fg(Color::Yellow)
     } else {

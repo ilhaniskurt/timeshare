@@ -10,6 +10,7 @@ use timeshare_app::ports::config::ConfigError;
 use timeshare_app::testing::TestResult;
 use timeshare_app::usecases::dev_run::ProfileView;
 use timeshare_app::usecases::project_view::{Relation, RunState};
+use timeshare_domain::dev_run::DevRunEnd;
 use timeshare_domain::resolution::Mode as ResolveMode;
 
 #[test]
@@ -138,7 +139,7 @@ fn a_resize_moves_the_pane_size_with_the_layout() {
 #[test]
 fn a_failure_text_takes_rows_from_the_log() {
     let failure = match failed_run(&["web"]).record.end {
-        Some((_, timeshare_domain::dev_run::DevRunEnd::Failed(f))) => Some(f),
+        Some((_, DevRunEnd::Failed(f))) => Some(f),
         _ => None,
     };
     let plain = pane_size((124, 32), true, None);
@@ -269,19 +270,29 @@ fn the_hit_map_is_the_tab_bar_and_a_click_selects() -> TestResult {
 }
 
 fn every_screen(w: u16, h: u16, overlay: usize, tab: usize) -> TestResult {
-    let mut view = spec_view();
+    let mut view = hostile_view(false);
     view.profiles = vec![ProfileView {
-        name: "default".into(),
+        name: "default\nprofile".into(),
         services: vec![svc("api"), svc("web")],
         mode: ResolveMode::Auto,
     }];
-    view.services.push(svc("db"));
-    view.runs = vec![run(HERE, &["db"], RunState::Running, vec![plan("db")])];
-    let log = FakeLog::numbered(40);
+    let log = FakeLog {
+        lines: vec![
+            "a\u{301}❤\u{fe0f}漢".repeat(30),
+            "\x1b[31mred\x1b[0m".into(),
+        ],
+    };
     let mut model = model_of(view, (w, h));
-    assert_eq!(model.tabs().len(), 4, "api, web and the planned db");
-    let planned_tab = 3;
-    open(&mut model, [0, 1, 2, planned_tab][tab % 4], &log);
+    model.update(Msg::View(Ok(snapshot(hostile_view(true)))));
+    assert_eq!(
+        model.tabs().len(),
+        21,
+        "Home and 20 services (10 of them gone)"
+    );
+    for _ in 0..tab {
+        let effects = press(&mut model, KeyCode::Right);
+        serve(&mut model, &log, effects);
+    }
     let keys: &[KeyCode] = match overlay % 5 {
         0 => &[],
         1 => &[KeyCode::Char('/'), KeyCode::Char('x')],
@@ -292,15 +303,28 @@ fn every_screen(w: u16, h: u16, overlay: usize, tab: usize) -> TestResult {
     for key in keys {
         press(&mut model, *key);
     }
-    render(&model, w, h)?;
+    let shot = render(&model, w, h)?;
+    for row in 0..h {
+        for x in 0..w {
+            let symbol = shot.buffer.cell((x, row)).map(|c| c.symbol().to_owned());
+            assert!(
+                symbol.is_some_and(|s| !s.chars().any(char::is_control)),
+                "a control character at {x},{row}"
+            );
+        }
+    }
     Ok(())
 }
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
-    fn tiny_terminals_do_not_panic(w in 0u16..=40, h in 0u16..=12, overlay in 0usize..5, tab in 0usize..4) {
+    fn tiny_terminals_do_not_panic(
+        w in 0u16..=130,
+        h in 0u16..=40,
+        overlay in 0usize..5,
+        tab in 0usize..21,
+    ) {
         prop_assert!(every_screen(w, h, overlay, tab).is_ok());
     }
 
@@ -321,9 +345,22 @@ proptest! {
     }
 
     #[test]
-    fn the_pane_never_exceeds_the_body(w in 0u16..=200, h in 0u16..=60, has in any::<bool>()) {
-        let (pw, ph) = pane_size((w, h), has, None);
+    fn the_pane_never_exceeds_the_body(w in 0u16..=200, h in 0u16..=60, has in any::<bool>(), tail in 0usize..30) {
+        let failure = if let DevRunEnd::Failed(f) = readiness_end("web", tail) {
+            Some(f)
+        } else {
+            None
+        };
         let body = areas((w, h)).body;
-        prop_assert!(pw <= body.width && ph <= body.height);
+        for failure in [None, failure.as_ref()] {
+            let (pw, ph) = pane_size((w, h), has, failure);
+            prop_assert!(pw <= body.width && ph <= body.height);
+            if let Some(f) = failure {
+                let a = process::areas(body, h, has, Some(f));
+                let cap = if has { body.height / 2 + 1 } else { body.height };
+                prop_assert!(a.failure.height <= cap);
+                prop_assert!(a.failure.height + a.log.height <= body.height);
+            }
+        }
     }
 }

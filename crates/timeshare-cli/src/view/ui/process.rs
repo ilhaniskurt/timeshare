@@ -2,13 +2,13 @@
 //! info panel at the right (110 columns and more) or at the bottom.
 
 use crate::view::ansi::Piece;
-use crate::view::model::Model;
+use crate::view::model::{Model, newest_run};
 use crate::view::tabs::Tab;
 use crate::view::ui::SIDE_PANEL_MIN;
 use crate::view::ui::log;
 use crate::view::ui::text::{
-    self, colored, dim, hanging, line_of, piece, plain, put, short, started_by, state_color,
-    state_word, wrapped,
+    self, cells, clip, colored, dim, hanging, label_piece, line_of, no_holders, pad, piece, plain,
+    put, short, started_by, state_color, state_word, wrapped,
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -22,12 +22,13 @@ use timeshare_app::usecases::project_view::{
 use timeshare_domain::dev_run::{DevRunFailure, DevRunStep};
 use timeshare_domain::ids::ServiceName;
 use timeshare_domain::instance::InstanceState;
-use timeshare_domain::session::Liveness;
 
 /// The width of the side panel with its rule.
 const SIDE_WIDTH: u16 = 38;
 /// The most rows of the bottom panel, without its rule.
 const BOTTOM_ROWS: u16 = 6;
+/// The most rows of the bottom panel that fields have; the rest are for the holders.
+const BOTTOM_FIELD_ROWS: u16 = 3;
 /// The screen height from which the bottom panel has all its rows.
 const FULL_PANEL_HEIGHT: u16 = 12;
 /// The body height from which the panel shrinks to one row: its rule, its row and a row of
@@ -60,7 +61,8 @@ pub struct Areas {
 }
 
 /// The parts of `body` for a tab of a screen `screen_height` rows high. The panel is only
-/// for a tab with an instance; the failure text takes up to half of the log area.
+/// for a tab with an instance. The failure text takes up to half of the log area when a log
+/// follows it, and the whole area when the tab has no instance.
 pub fn areas(
     body: Rect,
     screen_height: u16,
@@ -69,10 +71,13 @@ pub fn areas(
 ) -> Areas {
     let (panel, rest) = split_panel(body, screen_height, has_instance);
     let rows = failure.map_or(0, |f| {
-        let wanted = failure_lines(f, rest.width).len();
-        u16::try_from(wanted)
-            .unwrap_or(u16::MAX)
-            .min(rest.height / 2)
+        let cap = if has_instance {
+            rest.height / 2
+        } else {
+            rest.height
+        };
+        let lines = failure_lines(f, rest.width, usize::from(cap), has_instance);
+        u16::try_from(lines.len()).unwrap_or(u16::MAX)
     });
     Areas {
         failure: Rect::new(rest.x, rest.y, rest.width, rows),
@@ -103,21 +108,65 @@ fn split_panel(body: Rect, screen_height: u16, has_instance: bool) -> (Panel, Re
     (Panel::Bottom { area, rows }, rest)
 }
 
-/// The text of a failed dev run: the message, the full text when it says more, and the
-/// commands that help.
-pub fn failure_lines(failure: &DevRunFailure, width: u16) -> Vec<Line<'static>> {
-    let mut lines = wrapped(
-        &failure.message,
-        colored(Color::Red).add_modifier(Modifier::BOLD),
-        width,
+/// The detail lines of the text of a failure: what `up` printed after the message, without
+/// the `try:` lines (the hints are listed once) and, when the log shows below, without the
+/// log tail.
+fn detail_lines(failure: &DevRunFailure, with_log: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for (n, line) in failure.text.lines().enumerate() {
+        if n == 0 && line.starts_with("timeshare: ") {
+            continue;
+        }
+        if line.starts_with("  try: ") {
+            continue;
+        }
+        if with_log && line == "  log:" {
+            break;
+        }
+        if !line.trim().is_empty() {
+            out.push(line.to_owned());
+        }
+    }
+    out
+}
+
+/// The text of a failed dev run: the message, the detail, and the hint commands once. At
+/// most `cap` rows: the message and the hints are kept, and the detail is cut with `…`.
+pub fn failure_lines(
+    failure: &DevRunFailure,
+    limit: u16,
+    cap: usize,
+    with_log: bool,
+) -> Vec<Line<'static>> {
+    let red = colored(Color::Red).add_modifier(Modifier::BOLD);
+    let message = wrapped(&failure.message, red, limit);
+    let detail: Vec<Line<'static>> = detail_lines(failure, with_log)
+        .iter()
+        .flat_map(|line| wrapped(line, Style::default(), limit))
+        .collect();
+    let hints: Vec<Line<'static>> = failure
+        .hint_commands
+        .iter()
+        .flat_map(|command| wrapped(&format!("  {command}"), dim(), limit))
+        .collect();
+    if message.len() + detail.len() + hints.len() <= cap {
+        return [message, detail, hints].concat();
+    }
+    let keep_message = message.len().min(cap);
+    let keep_hints = hints.len().min(cap - keep_message);
+    let keep_detail = (cap - keep_message - keep_hints).min(detail.len());
+    let mut out: Vec<Line<'static>> = message.into_iter().take(keep_message).collect();
+    let cut = keep_detail < detail.len();
+    out.extend(
+        detail
+            .into_iter()
+            .take(keep_detail.saturating_sub(usize::from(cut))),
     );
-    if failure.text != failure.message {
-        lines.extend(wrapped(&failure.text, Style::default(), width));
+    if cut && keep_detail > 0 {
+        out.push(line_of(vec![piece("…", dim())]));
     }
-    for command in &failure.hint_commands {
-        lines.extend(wrapped(&format!("  {command}"), dim(), width));
-    }
-    lines
+    out.extend(hints.into_iter().take(keep_hints));
+    out
 }
 
 /// The tab at `body`: the screen is `screen_height` rows high.
@@ -131,10 +180,12 @@ pub fn draw(frame: &mut Frame<'_>, body: Rect, screen_height: u16, model: &Model
     let a = areas(body, screen_height, row.is_some(), failure);
     let buf = frame.buffer_mut();
     if let Some(failure) = failure {
-        put(buf, a.failure, &failure_lines(failure, a.failure.width));
+        let cap = usize::from(a.failure.height);
+        let lines = failure_lines(failure, a.failure.width, cap, row.is_some());
+        put(buf, a.failure, &lines);
     }
     if row.is_none() {
-        put(buf, a.log, &placeholder(model, tab));
+        put(buf, a.log, &placeholder(model, tab, a.log.width));
     } else if let Some(pane) = model.pane() {
         log::draw(buf, a.log, pane);
     }
@@ -157,22 +208,13 @@ struct Shown<'a> {
 }
 
 /// What a tab with no instance says in the log area.
-fn placeholder(model: &Model, tab: &Tab) -> Vec<Line<'static>> {
+fn placeholder(model: &Model, tab: &Tab, limit: u16) -> Vec<Line<'static>> {
     let (Some(view), Some(service)) = (model.view(), tab.service.as_ref()) else {
         return Vec::new();
     };
-    let run = view
-        .runs
-        .iter()
-        .rev()
-        .find(|r| r.record.checkout == view.here && r.record.covers(service));
     let name = &tab.name;
-    let Some(run) = run.filter(|r| r.state == RunState::Running) else {
-        return wrapped(
-            &format!("{name} has no instance yet."),
-            dim(),
-            model.size().0,
-        );
+    let Some(run) = newest_run(view, service).filter(|r| r.state == RunState::Running) else {
+        return wrapped(&format!("{name} has no instance yet."), dim(), limit);
     };
     let text = match run.record.latest().get(service) {
         Some(DevRunStep::Planned { waits_for }) if !waits_for.is_empty() => format!(
@@ -181,7 +223,7 @@ fn placeholder(model: &Model, tab: &Tab) -> Vec<Line<'static>> {
         ),
         _ => format!("Starting {name}. Output shows here once it runs."),
     };
-    wrapped(&text, dim(), model.size().0)
+    wrapped(&text, dim(), limit)
 }
 
 /// `api`, `api and db`, `a, b and c`.
@@ -233,36 +275,69 @@ fn state_pieces(tab: &Tab, row: &InstanceRow) -> Vec<Piece> {
     out
 }
 
-/// The fields of the side panel, in order.
-fn fields(shown: &Shown<'_>) -> Vec<(&'static str, Vec<Piece>)> {
+fn branch_pieces(row: &InstanceRow) -> Vec<Piece> {
+    vec![plain(
+        row.instance
+            .branch
+            .clone()
+            .unwrap_or_else(|| "none".to_owned()),
+    )]
+}
+
+type Field = (&'static str, Vec<Piece>);
+
+/// The fields of the panel that both forms have.
+struct Common {
+    state: Field,
+    you: Field,
+    url: Field,
+    branch: Field,
+    started_by: Field,
+    uptime: Field,
+}
+
+fn common(shown: &Shown<'_>) -> Common {
     let Shown { view, tab, row } = *shown;
+    Common {
+        state: ("state", state_pieces(tab, row)),
+        you: ("you", relation_text(row.relation)),
+        url: ("url", vec![plain(row.instance.url.clone())]),
+        branch: ("branch", branch_pieces(row)),
+        started_by: ("started by", vec![plain(started_by(view, row))]),
+        uptime: ("uptime", vec![plain(short(row.uptime))]),
+    }
+}
+
+/// The fields of the bottom panel, the important ones first.
+fn main_fields(shown: &Shown<'_>) -> Vec<Field> {
+    let c = common(shown);
+    vec![c.state, c.url, c.you, c.branch, c.started_by, c.uptime]
+}
+
+/// The fields of the side panel, in order.
+fn fields(shown: &Shown<'_>) -> Vec<Field> {
+    let Shown { view, row, .. } = *shown;
     let inst = &row.instance;
-    let mut out = vec![
-        ("state", state_pieces(tab, row)),
-        ("you", relation_text(row.relation)),
-        ("url", vec![plain(inst.url.clone())]),
-        (
-            "branch",
-            vec![plain(inst.branch.clone().unwrap_or_else(|| "none".into()))],
-        ),
-        (
-            "checkout",
-            vec![plain(checkout_text(
-                view,
-                &inst.key.checkout,
-                inst.is_primary,
-            ))],
-        ),
-        ("started by", vec![plain(started_by(view, row))]),
-        ("uptime", vec![plain(short(row.uptime))]),
+    let c = common(shown);
+    let checkout = vec![plain(checkout_text(
+        view,
+        &inst.key.checkout,
+        inst.is_primary,
+    ))];
+    let linger = match row.linger_left {
+        Some(left) => format!("ends in {}", short(left)),
+        None => format!("{} after last holder", short(inst.linger)),
+    };
+    let mut out: Vec<Field> = vec![
+        c.state,
+        c.you,
+        c.url,
+        c.branch,
+        ("checkout", checkout),
+        c.started_by,
+        c.uptime,
+        ("linger", vec![plain(linger)]),
     ];
-    out.push(match row.linger_left {
-        Some(left) => ("linger", vec![plain(format!("ends in {}", short(left)))]),
-        None => (
-            "linger",
-            vec![plain(format!("{} after last holder", short(inst.linger)))],
-        ),
-    });
     if !inst.capabilities.is_empty() {
         let caps: Vec<String> = inst
             .capabilities
@@ -297,169 +372,200 @@ fn side_panel(buf: &mut Buffer, area: Rect, shown: &Shown<'_>) {
     );
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (label, value) in fields(shown) {
-        let prefix = vec![piece(format!("{label:<LABEL$}"), dim())];
+        let prefix = vec![piece(pad(label, LABEL), dim())];
         lines.extend(hanging(&prefix, &value, inner.width));
     }
     lines.push(Line::default());
     lines.push(line_of(vec![piece("holders", dim())]));
     if row.holders.is_empty() {
-        lines.push(line_of(vec![piece("nobody", dim())]));
+        lines.push(line_of(vec![piece(no_holders(row), dim())]));
     }
-    for holder in &row.holders {
-        lines.extend(holder_lines(holder, inner.width));
-    }
+    let room = usize::from(inner.height).saturating_sub(lines.len());
+    lines.extend(holder_block(&row.holders, inner.width, room));
     put(buf, inner, &lines);
+}
+
+/// The lines of the holders in `room` rows: all of them, or as many as leave one row for
+/// `+N more`.
+fn holder_block(holders: &[HolderRow], limit: u16, room: usize) -> Vec<Line<'static>> {
+    let groups: Vec<Vec<Line<'static>>> = holders.iter().map(|h| holder_lines(h, limit)).collect();
+    if groups.iter().map(Vec::len).sum::<usize>() <= room {
+        return groups.concat();
+    }
+    let mut taken = 0;
+    let mut shown = 0;
+    for group in &groups {
+        if taken + group.len() + 1 > room {
+            break;
+        }
+        taken += group.len();
+        shown += 1;
+    }
+    let mut out: Vec<Line<'static>> = groups.into_iter().take(shown).flatten().collect();
+    let more = holders.len() - shown;
+    out.push(line_of(vec![piece(format!("+{more} more"), dim())]));
+    out
+}
+
+/// The liveness and the time left of a holder: `live · 11h 58m left`.
+fn status_pieces(holder: &HolderRow) -> Vec<Piece> {
+    let mut status = vec![plain(holder.line.liveness.as_str())];
+    if let Some(left) = holder.time_left {
+        status.push(plain(format!(" · {}", text::time_left(left))));
+    }
+    status
 }
 
 /// A holder: the label (the caller's in blue), the liveness and the time left; then the
 /// note and the mismatch, each on a dim line of its own.
-fn holder_lines(holder: &HolderRow, width: u16) -> Vec<Line<'static>> {
+fn holder_lines(holder: &HolderRow, limit: u16) -> Vec<Line<'static>> {
     let line = &holder.line;
-    let label = if line.is_caller {
-        piece(line.label.clone(), colored(Color::Blue))
-    } else {
-        plain(line.label.clone())
-    };
-    let mut status = vec![plain(liveness_word(line.liveness))];
-    if let Some(left) = holder.time_left {
-        status.push(plain(format!(" · {}", text::time_left(left))));
-    }
-    let mut lines = hanging(&[label, plain("  ")], &status, width);
+    let prefix = [label_piece(&line.label, line.is_caller), plain("  ")];
+    let mut lines = hanging(&prefix, &status_pieces(holder), limit);
     if let Some(note) = &line.note {
-        lines.extend(wrapped(&format!("  \"{note}\""), dim(), width));
+        lines.extend(wrapped(&format!("  \"{note}\""), dim(), limit));
     }
     if let Some(names) = line.mismatch.as_ref().filter(|m| !m.is_empty()) {
         lines.extend(wrapped(
             &format!("  differs: {}", names.join(", ")),
             dim(),
-            width,
+            limit,
         ));
     }
     lines
 }
 
-fn liveness_word(liveness: Liveness) -> &'static str {
-    liveness.as_str()
+/// One holder in a row: `you@pts/3 live · 11h 58m left`.
+fn holder_entry(holder: &HolderRow) -> Vec<Piece> {
+    let mut out = vec![label_piece(&holder.line.label, holder.line.is_caller)];
+    out.push(plain(" "));
+    out.extend(status_pieces(holder));
+    out
+}
+
+/// A cell of the bottom panel: the label and the value.
+fn cell(label: &str, value: &[Piece]) -> Vec<Piece> {
+    let mut pieces = vec![piece(pad(label, BOTTOM_LABEL), dim())];
+    pieces.extend(value.iter().cloned());
+    pieces
+}
+
+/// The fields in rows of two cells; a field that does not fit half the width has a row to
+/// itself.
+fn pack(fields: Vec<Field>, total: u16) -> Vec<Vec<Vec<Piece>>> {
+    let half = usize::from(total / 2);
+    let mut rows: Vec<Vec<Vec<Piece>>> = Vec::new();
+    let mut pending: Option<Vec<Piece>> = None;
+    for (label, value) in fields {
+        let c = cell(label, &value);
+        let fits = cells(&c) <= half;
+        match (pending.take(), fits) {
+            (Some(left), true) => rows.push(vec![left, c]),
+            (Some(left), false) => {
+                rows.push(vec![left]);
+                rows.push(vec![c]);
+            }
+            (None, true) => pending = Some(c),
+            (None, false) => rows.push(vec![c]),
+        }
+    }
+    rows.extend(pending.map(|c| vec![c]));
+    rows
 }
 
 /// The bottom panel: two columns of fields, then the holders.
 fn bottom_panel(buf: &mut Buffer, area: Rect, rows: u16, shown: &Shown<'_>) {
-    let Shown { view, tab, row } = *shown;
     let area = buf.area.intersection(area);
     if area.height == 0 {
         return;
     }
     buf.set_string(area.x, area.y, "─".repeat(usize::from(area.width)), dim());
     let content = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
-    let inst = &row.instance;
+    let row = shown.row;
     if rows == 1 {
-        let line = line_of(
-            [
-                vec![piece("state ", dim())],
-                state_pieces(tab, row),
-                vec![piece("  url ", dim()), plain(inst.url.clone())],
-            ]
-            .concat(),
-        );
-        put(buf, content, &[line]);
+        put(buf, content, &[one_row(shown, content.width)]);
         return;
     }
-    let pairs: [[(&str, Vec<Piece>); 2]; 3] = [
-        [
-            ("state", state_pieces(tab, row)),
-            ("url", vec![plain(inst.url.clone())]),
-        ],
-        [
-            ("you", relation_text(row.relation)),
-            (
-                "branch",
-                vec![plain(inst.branch.clone().unwrap_or_else(|| "none".into()))],
-            ),
-        ],
-        [
-            ("started by", vec![plain(started_by(view, row))]),
-            ("uptime", vec![plain(short(row.uptime))]),
-        ],
-    ];
-    let field_rows = (rows - 1).min(3);
+    let field_rows = (rows - 1).min(BOTTOM_FIELD_ROWS);
     let half = content.width / 2;
-    let mut lines = Vec::new();
-    for (n, pair) in pairs.into_iter().enumerate().take(usize::from(field_rows)) {
+    let packed = pack(main_fields(shown), content.width);
+    for (n, cells_of_row) in packed.into_iter().take(usize::from(field_rows)).enumerate() {
         let y = content.y + u16::try_from(n).unwrap_or(0);
-        for (col, (label, value)) in pair.into_iter().enumerate() {
-            let x = content.x + if col == 0 { 0 } else { half };
-            let width = if col == 0 { half } else { content.width - half };
-            let mut pieces = vec![piece(format!("{label:<BOTTOM_LABEL$}"), dim())];
-            pieces.extend(value);
-            buf.set_line(x, y, &line_of(pieces), width);
+        let single = cells_of_row.len() == 1;
+        for (col, c) in cells_of_row.into_iter().enumerate() {
+            let (x, room) = match (col, single) {
+                (0, true) => (content.x, content.width),
+                (0, false) => (content.x, half),
+                (_, _) => (content.x + half, content.width - half),
+            };
+            buf.set_line(x, y, &clip(c, room), room);
         }
     }
-    lines.extend(bottom_holders(row, usize::from(rows - field_rows)));
     let below = Rect::new(
         content.x,
         content.y + field_rows,
         content.width,
         content.height.saturating_sub(field_rows),
     );
-    put(buf, below, &lines);
+    put(
+        buf,
+        below,
+        &bottom_holders(row, usize::from(rows - field_rows), below.width),
+    );
 }
 
-/// The holders in `rows` rows: one each, with `+N more` when they do not fit, or all in one
-/// row when there is only one.
-fn bottom_holders(row: &InstanceRow, rows: usize) -> Vec<Line<'static>> {
+/// The one row of a small screen: state, url and the holders as far as they fit.
+fn one_row(shown: &Shown<'_>, limit: u16) -> Line<'static> {
+    let row = shown.row;
+    let mut pieces = vec![piece("state ", dim())];
+    pieces.extend(state_pieces(shown.tab, row));
+    pieces.push(piece("  url ", dim()));
+    pieces.push(plain(row.instance.url.clone()));
+    pieces.push(piece("  holders ", dim()));
+    if row.holders.is_empty() {
+        pieces.push(piece(no_holders(row), dim()));
+    }
+    for (n, h) in row.holders.iter().enumerate() {
+        if n > 0 {
+            pieces.push(plain(", "));
+        }
+        pieces.extend(holder_entry(h));
+    }
+    clip(pieces, limit)
+}
+
+/// The holders in `rows` rows: one each, `+N more` when they do not fit.
+fn bottom_holders(row: &InstanceRow, rows: usize, limit: u16) -> Vec<Line<'static>> {
     let label = |first: bool| {
         if first {
-            piece(format!("{:<BOTTOM_LABEL$}", "holders"), dim())
+            piece(pad("holders", BOTTOM_LABEL), dim())
         } else {
             plain(" ".repeat(BOTTOM_LABEL))
         }
     };
-    let entry = |h: &HolderRow| -> Vec<Piece> {
-        let mut out = vec![if h.line.is_caller {
-            piece(h.line.label.clone(), colored(Color::Blue))
-        } else {
-            plain(h.line.label.clone())
-        }];
-        out.push(plain(format!(" {}", liveness_word(h.line.liveness))));
-        if let Some(left) = h.time_left {
-            out.push(plain(format!(" · {}", text::time_left(left))));
-        }
-        out
-    };
     if row.holders.is_empty() {
-        return vec![line_of(vec![label(true), piece("nobody", dim())])];
+        return vec![line_of(vec![label(true), piece(no_holders(row), dim())])];
     }
-    if row.holders.len() <= rows {
-        return row
-            .holders
-            .iter()
-            .enumerate()
-            .map(|(n, h)| line_of([vec![label(n == 0)], entry(h)].concat()))
-            .collect();
-    }
-    if rows == 1 {
-        let mut pieces = vec![label(true)];
-        for (n, h) in row.holders.iter().enumerate() {
-            if n > 0 {
-                pieces.push(piece("  ·  ", dim()));
-            }
-            pieces.extend(entry(h));
-        }
-        return vec![line_of(pieces)];
-    }
-    let shown = rows - 1;
+    let fits = row.holders.len() <= rows;
+    let shown = if fits {
+        row.holders.len()
+    } else {
+        rows.saturating_sub(1)
+    };
     let mut lines: Vec<Line<'static>> = row
         .holders
         .iter()
         .take(shown)
         .enumerate()
-        .map(|(n, h)| line_of([vec![label(n == 0)], entry(h)].concat()))
+        .map(|(n, h)| clip([vec![label(n == 0)], holder_entry(h)].concat(), limit))
         .collect();
-    let more = row.holders.len() - shown;
-    lines.push(line_of(vec![
-        label(false),
-        piece(format!("+{more} more"), dim()),
-    ]));
+    if !fits {
+        let more = row.holders.len() - shown;
+        lines.push(line_of(vec![
+            label(shown == 0),
+            piece(format!("+{more} more"), dim()),
+        ]));
+    }
     lines
 }
 

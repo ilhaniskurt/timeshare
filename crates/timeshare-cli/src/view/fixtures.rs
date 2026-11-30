@@ -1,5 +1,6 @@
 //! Builders for the tests of the tabs, the keys and the model.
 
+use crate::commands::up::up_error_text;
 use crate::view::ansi::plain;
 use crate::view::history::{Dir, HistoryLine, LogPos};
 use crate::view::log_pane::{
@@ -9,6 +10,7 @@ use crate::view::model::Snapshot;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
+use timeshare_app::error::AppError;
 use timeshare_app::testing::{dev_run, instance};
 use timeshare_app::usecases::claims_view::HolderLine;
 use timeshare_app::usecases::project_view::{
@@ -16,7 +18,8 @@ use timeshare_app::usecases::project_view::{
 };
 use timeshare_domain::dev_run::{DevRunEnd, DevRunFailure, DevRunLine, DevRunStep};
 use timeshare_domain::ids::{InstanceId, InstanceKey, ProjectId, ServiceName};
-use timeshare_domain::instance::InstanceState;
+use timeshare_domain::instance::{InstanceState, ReadinessOutcome};
+use timeshare_domain::resolution::{MismatchEntry, MismatchReport};
 use timeshare_domain::session::{HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
 
@@ -130,13 +133,45 @@ pub(super) fn committed(service: &str, instance: &InstanceId) -> DevRunLine {
     }
 }
 
-pub(super) fn failure(message: &str) -> DevRunEnd {
+/// A failed end as `dev up` stores it: the message, the text of `up_error_text` and the
+/// hints of the error.
+pub(super) fn failed_end(e: &AppError) -> DevRunEnd {
     DevRunEnd::Failed(DevRunFailure {
-        code: "readiness".into(),
-        exit_code: 12,
-        message: message.into(),
-        text: format!("{message} in full"),
-        hint_commands: vec!["timeshare logs web".into()],
+        code: e.code().to_owned(),
+        exit_code: e.exit_code(),
+        message: e.to_string(),
+        text: up_error_text(e),
+        hint_commands: e.hint_commands(),
+    })
+}
+
+pub(super) fn failure(message: &str) -> DevRunEnd {
+    failed_end(&AppError::Usage(message.into()))
+}
+
+/// A mismatch: the message, `notes` lines of candidates and the two hints.
+pub(super) fn unresolved_end(service: &str, notes: usize) -> DevRunEnd {
+    failed_end(&AppError::Unresolved {
+        reports: vec![MismatchReport {
+            service: svc(service),
+            candidates: vec![MismatchEntry {
+                instance: InstanceId(format!("{PROJECT}.{service}.1.0")),
+                groups: vec!["deps".into()],
+                notes: (0..notes)
+                    .map(|i| (format!("s-{i:02}"), format!("note {i}")))
+                    .collect(),
+            }],
+        }],
+        requested: vec![svc(service)],
+    })
+}
+
+/// A readiness failure with `tail` lines of the log (`tail 0`, `tail 1` …).
+pub(super) fn readiness_end(service: &str, tail: usize) -> DevRunEnd {
+    failed_end(&AppError::Readiness {
+        service: svc(service),
+        outcome: ReadinessOutcome::TimedOut,
+        log_tail: (0..tail).map(|i| format!("tail {i}")).collect(),
     })
 }
 

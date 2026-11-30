@@ -262,3 +262,46 @@ fn the_hit_map_ranges_cover_the_labels_and_do_not_overlap() -> TestResult {
     assert_eq!(shot.hits.cells.len(), 5);
     Ok(())
 }
+
+#[test]
+fn a_crash_and_unread_output_both_show() -> TestResult {
+    let mut model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let first = marks_view(InstanceState::Ready);
+    let web = id_of(&first.worktrees[1].instances[1]);
+    let ends = |end| BTreeMap::from([(web.clone(), end)]);
+    model.update(Msg::View(Ok(Snapshot {
+        view: first,
+        log_ends: ends(1),
+    })));
+    model.update(Msg::View(Ok(Snapshot {
+        view: marks_view(InstanceState::Crashed),
+        log_ends: ends(9),
+    })));
+    let shot = render(&model, 124, 30)?;
+    let row = shot.row(0);
+    assert!(row.contains("web@feat-map ! •"), "{row}");
+    Ok(())
+}
+
+#[test]
+fn the_name_of_a_gone_tab_is_grey_too() -> TestResult {
+    let mut model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let mut without = marks_view(InstanceState::Ready);
+    without.worktrees[0]
+        .instances
+        .retain(|r| r.instance.key.service.0 != "web");
+    model.update(Msg::View(Ok(snapshot(without))));
+    let shot = render(&model, 124, 30)?;
+    let (x, y) = shot
+        .find_all("web")
+        .into_iter()
+        .find(|(_, y)| *y == 0)
+        .ok_or("no web tab")?;
+    assert_eq!(
+        shot.style_at(x, y).fg,
+        Some(Color::DarkGray),
+        "{}",
+        shot.row(0)
+    );
+    Ok(())
+}

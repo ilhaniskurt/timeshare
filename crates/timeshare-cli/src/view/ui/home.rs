@@ -7,12 +7,12 @@ use crate::view::model::Model;
 use crate::view::ui::SIDE_PANEL_MIN;
 use crate::view::ui::process::checkout_text;
 use crate::view::ui::text::{
-    self, bold, colored, dim, hanging, instance_style, line_of, piece, plain, put, short,
-    started_by, state_color, state_word,
+    self, ago, bold, clip_line, colored, dim, hanging, instance_style, label_piece, line_of,
+    no_holders, pad, piece, plain, put, short, started_by, state_color, state_word, width,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use timeshare_app::usecases::events::reason_text;
 use timeshare_app::usecases::project_view::{
@@ -28,6 +28,8 @@ use timeshare_domain::session::{Activity, HolderKind, Liveness};
 const NAME_MIN: usize = 8;
 const STATE_MIN: usize = 18;
 const BY_MIN: usize = 10;
+/// The longest name column of the profile list.
+const PROFILE_NAME_MAX: usize = 20;
 /// How many failed dev runs Home lists.
 const FAILED_SHOWN: usize = 3;
 
@@ -45,36 +47,36 @@ pub fn draw(frame: &mut Frame<'_>, body: Rect, model: &Model) {
 
 /// How far Home scrolls: its lines minus the rows of the body.
 pub fn max_scroll(model: &Model) -> usize {
-    let (width, height) = model.size();
-    let body = crate::view::ui::areas((width, height)).body;
-    lines(model, width)
+    let (columns, rows) = model.size();
+    let body = crate::view::ui::areas((columns, rows)).body;
+    lines(model, columns)
         .len()
         .saturating_sub(usize::from(body.height))
 }
 
-/// Every line of Home for a body `width` columns wide.
-pub fn lines(model: &Model, width: u16) -> Vec<Line<'static>> {
+/// Every line of Home for a body `limit` columns wide; a line that is longer ends with `…`.
+pub fn lines(model: &Model, limit: u16) -> Vec<Line<'static>> {
     let Some(view) = model.view() else {
         return match model.warning() {
-            Some(text) => warning_lines(text, width),
+            Some(text) => warning_lines(text, limit),
             None => vec![line_of(vec![plain(" "), piece("loading…", dim())])],
         };
     };
     let mut sections: Vec<Vec<Line<'static>>> = vec![header(view)];
     if let Some(text) = model.warning() {
-        sections.push(warning_lines(text, width));
+        sections.push(warning_lines(text, limit));
     }
-    sections.push(launches(model, view, width));
-    sections.extend(worktrees(model, view, width));
-    sections.push(profiles(view));
-    sections.push(warnings(view, width));
-    sections.push(events(view, width));
+    sections.push(launches(model, view, limit));
+    sections.extend(worktrees(model, view, limit));
+    sections.push(profiles(view, limit));
+    sections.push(warnings(view, limit));
+    sections.push(events(model, view, limit));
     let mut out = Vec::new();
     for section in sections.into_iter().filter(|s| !s.is_empty()) {
         if !out.is_empty() {
             out.push(Line::default());
         }
-        out.extend(section);
+        out.extend(section.into_iter().map(|l| clip_line(l, limit)));
     }
     out
 }
@@ -92,12 +94,12 @@ fn header(view: &ProjectView) -> Vec<Line<'static>> {
     ])]
 }
 
-fn warning_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+fn warning_lines(text: &str, limit: u16) -> Vec<Line<'static>> {
     let prefix = vec![plain(" "), piece("! ", colored(Color::Yellow))];
-    hanging(&prefix, &[piece(text, colored(Color::Yellow))], width)
+    hanging(&prefix, &[piece(text, colored(Color::Yellow))], limit)
 }
 
-fn launches(model: &Model, view: &ProjectView, width: u16) -> Vec<Line<'static>> {
+fn launches(model: &Model, view: &ProjectView, limit: u16) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for run in view
         .runs
@@ -108,7 +110,7 @@ fn launches(model: &Model, view: &ProjectView, width: u16) -> Vec<Line<'static>>
         out.push(run_line(run));
     }
     for (run, failure) in model.failed_runs().into_iter().take(FAILED_SHOWN) {
-        out.extend(failed_lines(run, failure, width));
+        out.extend(failed_lines(run, failure, limit));
     }
     if !out.is_empty() {
         out.insert(0, heading("LAUNCHES"));
@@ -151,9 +153,9 @@ fn run_line(run: &RunRow) -> Line<'static> {
     line_of(pieces)
 }
 
-fn failed_lines(run: &RunRow, failure: &DevRunFailure, width: u16) -> Vec<Line<'static>> {
+fn failed_lines(run: &RunRow, failure: &DevRunFailure, limit: u16) -> Vec<Line<'static>> {
     let prefix = run_prefix(run, "failed", Color::Red);
-    let mut out = hanging(&prefix, &[plain(failure.message.clone())], width);
+    let mut out = hanging(&prefix, &[plain(failure.message.clone())], limit);
     for command in &failure.hint_commands {
         out.push(line_of(vec![plain("     "), piece(command.clone(), dim())]));
     }
@@ -171,39 +173,35 @@ struct Columns {
 }
 
 fn name_of(row: &InstanceRow) -> String {
-    let service = &row.instance.key.service.0;
+    let service = text::clean(&row.instance.key.service.0);
     match row.instance.key.ordinal {
-        0 => service.clone(),
+        0 => service,
         n => format!("{service}#{n}"),
     }
 }
 
-fn columns(view: &ProjectView, width: u16) -> Columns {
+fn columns(view: &ProjectView, limit: u16) -> Columns {
     let rows = || view.worktrees.iter().flat_map(|w| &w.instances);
     let longest = |len: &dyn Fn(&InstanceRow) -> usize| rows().map(len).max().unwrap_or(0);
     Columns {
-        name: longest(&|r| name_of(r).chars().count()).max(NAME_MIN),
-        state: longest(&|r| {
-            state_word(r.instance.state, r.instance.exit_code)
-                .chars()
-                .count()
-        })
-        .max(STATE_MIN),
-        by: longest(&|r| format!("by {}", started_by(view, r)).chars().count()).max(BY_MIN),
-        url: longest(&|r| r.instance.url.chars().count()),
+        name: longest(&|r| width(&name_of(r))).max(NAME_MIN),
+        state: longest(&|r| width(&state_word(r.instance.state, r.instance.exit_code)))
+            .max(STATE_MIN),
+        by: longest(&|r| width(&format!("by {}", text::clean(&started_by(view, r))))).max(BY_MIN),
+        url: longest(&|r| width(&text::clean(&r.instance.url))),
         label: view
             .worktrees
             .iter()
             .flat_map(|w| &w.sessions)
-            .map(|s| s.label.chars().count())
+            .map(|s| width(&text::clean(&s.label)))
             .max()
             .unwrap_or(0),
-        wide: width >= SIDE_PANEL_MIN,
+        wide: limit >= SIDE_PANEL_MIN,
     }
 }
 
-fn worktrees(model: &Model, view: &ProjectView, width: u16) -> Vec<Vec<Line<'static>>> {
-    let cols = columns(view, width);
+fn worktrees(model: &Model, view: &ProjectView, limit: u16) -> Vec<Vec<Line<'static>>> {
+    let cols = columns(view, limit);
     view.worktrees
         .iter()
         .filter(|w| !w.instances.is_empty() || !w.sessions.is_empty())
@@ -253,33 +251,30 @@ fn instance_line(
         .and_then(|i| model.tabs().get(i))
         .is_some_and(|t| t.gone);
     let style = instance_style(row, gone);
-    let name_style = if style.add_modifier.contains(ratatui::style::Modifier::DIM) {
+    let name_style = if style.add_modifier.contains(Modifier::DIM) {
         dim()
     } else {
         Style::default()
     };
     let state = state_word(row.instance.state, row.instance.exit_code);
+    let by = format!("by {}", started_by(view, row));
     let mut pieces = vec![
         plain("   "),
         plain(tab.map_or_else(|| " ".to_owned(), |i| i.to_string())),
         piece(text::mark(row.relation), style),
         plain(" "),
-        piece(format!("{:<w$}", name_of(row), w = cols.name), name_style),
+        piece(pad(&name_of(row), cols.name), name_style),
         plain("  "),
         piece(
-            format!("{state:<w$}", w = cols.state),
+            pad(&state, cols.state),
             colored(state_color(row.instance.state, gone)),
         ),
         plain("  "),
-        plain(format!(
-            "{:<w$}",
-            format!("by {}", started_by(view, row)),
-            w = cols.by
-        )),
+        plain(pad(&text::clean(&by), cols.by)),
     ];
     if cols.wide {
         pieces.push(plain("  "));
-        pieces.push(plain(format!("{:<w$}", row.instance.url, w = cols.url)));
+        pieces.push(plain(pad(&text::clean(&row.instance.url), cols.url)));
     }
     pieces.push(plain("  "));
     pieces.extend(held_by(row));
@@ -288,33 +283,25 @@ fn instance_line(
 
 fn held_by(row: &InstanceRow) -> Vec<Piece> {
     if row.holders.is_empty() {
-        let text = row.linger_left.map_or_else(
-            || "no holders".to_owned(),
-            |left| format!("no holders · stops in {}", short(left)),
-        );
-        return vec![piece(text, dim())];
+        return vec![piece(no_holders(row), dim())];
     }
     let mut out = vec![piece("held by ", dim())];
     for (n, holder) in row.holders.iter().enumerate() {
         if n > 0 {
             out.push(plain(", "));
         }
-        if holder.line.is_caller {
-            out.push(piece("you", colored(Color::Blue)));
+        out.push(if holder.line.is_caller {
+            label_piece("you", true)
         } else {
-            out.push(plain(holder.line.label.clone()));
-        }
+            plain(holder.line.label.clone())
+        });
     }
     out
 }
 
 fn session_line(model: &Model, w: &WorktreeRow, s: &SessionRow, cols: &Columns) -> Line<'static> {
-    let label = format!("{:<width$}", s.label, width = cols.label);
-    let label = if s.is_caller {
-        piece(label, colored(Color::Blue))
-    } else {
-        plain(label)
-    };
+    let label = text::clean(&s.label);
+    let label = label_piece(&pad(&label, cols.label), s.is_caller);
     let mut parts = vec![match s.kind {
         HolderKind::Human => "human".to_owned(),
         HolderKind::Agent => "agent".to_owned(),
@@ -345,23 +332,31 @@ fn activity_word(model: &Model, s: &SessionRow) -> String {
     }
 }
 
-/// `holds nothing`, or the services that the session holds in another checkout; nothing
-/// when all it holds runs here.
+/// `holds nothing`, or the services that the session holds and that no instance of this
+/// checkout lists it for; nothing when every service it holds shows here as held by it.
 fn holds_text(w: &WorktreeRow, s: &SessionRow) -> Option<String> {
     if s.holds.is_empty() {
         return Some("holds nothing".to_owned());
     }
+    let held_here = |service: &timeshare_domain::ids::ServiceName| {
+        w.instances.iter().any(|i| {
+            i.instance.key.service == *service
+                && i.holders
+                    .iter()
+                    .any(|h| h.line.label == s.label && h.line.kind == s.kind)
+        })
+    };
     let elsewhere: Vec<&str> = s
         .holds
         .iter()
-        .filter(|h| !w.instances.iter().any(|i| i.instance.key.service == **h))
+        .filter(|h| !held_here(h))
         .map(|h| h.0.as_str())
         .collect();
     (!elsewhere.is_empty()).then(|| format!("holds {}", elsewhere.join(", ")))
 }
 
 /// The profiles, when nothing runs in this checkout.
-fn profiles(view: &ProjectView) -> Vec<Line<'static>> {
+fn profiles(view: &ProjectView, limit: u16) -> Vec<Line<'static>> {
     let runs_here = view
         .worktrees
         .iter()
@@ -369,21 +364,22 @@ fn profiles(view: &ProjectView) -> Vec<Line<'static>> {
     if runs_here || view.profiles.is_empty() {
         return Vec::new();
     }
-    let width = view
+    let name_w = view
         .profiles
         .iter()
-        .map(|p| p.name.chars().count())
+        .map(|p| width(&text::clean(&p.name)))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(PROFILE_NAME_MAX);
     let mut out = vec![heading("PROFILES")];
     for p in &view.profiles {
         let services: Vec<&str> = p.services.iter().map(|s| s.0.as_str()).collect();
-        out.push(line_of(vec![
+        let prefix = vec![
             plain("   "),
-            piece(format!("{:<width$}", p.name), bold()),
+            piece(pad(&text::clean(&p.name), name_w), bold()),
             plain("  "),
-            plain(services.join(", ")),
-        ]));
+        ];
+        out.extend(hanging(&prefix, &[plain(services.join(", "))], limit));
     }
     out.push(line_of(vec![
         plain(" "),
@@ -392,51 +388,67 @@ fn profiles(view: &ProjectView) -> Vec<Line<'static>> {
     out
 }
 
-fn warnings(view: &ProjectView, width: u16) -> Vec<Line<'static>> {
+fn warnings(view: &ProjectView, limit: u16) -> Vec<Line<'static>> {
     if view.warnings.is_empty() {
         return Vec::new();
     }
     let mut out = vec![heading("WARNINGS")];
     for text in &view.warnings {
         let prefix = vec![plain("   "), piece("! ", colored(Color::Yellow))];
-        out.extend(hanging(&prefix, &[plain(text.clone())], width));
+        out.extend(hanging(&prefix, &[plain(text.clone())], limit));
     }
     out
 }
 
-fn events(view: &ProjectView, width: u16) -> Vec<Line<'static>> {
+fn events(model: &Model, view: &ProjectView, limit: u16) -> Vec<Line<'static>> {
     if view.events.is_empty() {
         return Vec::new();
     }
     let mut out = vec![heading("RECENT EVENTS")];
     for e in &view.events {
-        let prefix = vec![plain("   "), piece(text::clock(e.at), dim()), plain("  ")];
-        let say = format!("{}  {}", event_name(view, e), event_text(e));
-        out.extend(hanging(&prefix, &[plain(say)], width));
+        let age = ago(model.now().since(e.at));
+        let prefix = vec![plain("   "), piece(age, dim()), plain("  ")];
+        let say = format!("{}  {}", event_name(model, view, e), event_text(model, e));
+        out.extend(hanging(&prefix, &[plain(say)], limit));
     }
     out
 }
 
-/// The service, with the checkout when the instance runs in another one.
-fn event_name(view: &ProjectView, e: &Event) -> String {
-    let elsewhere = view
+/// The service, with the checkout when the instance runs in another one. An instance that
+/// is not in the view any more is placed by the tab that kept its last row; with none, the
+/// checkout is not guessed.
+fn event_name(model: &Model, view: &ProjectView, e: &Event) -> String {
+    let in_view = view
         .worktrees
         .iter()
-        .find(|w| w.instances.iter().any(|i| i.instance.id == e.instance))
-        .filter(|w| !w.is_here);
-    match elsewhere {
-        Some(w) => {
-            let place = w
-                .branch
+        .find(|w| w.instances.iter().any(|i| i.instance.id == e.instance));
+    let place = match in_view {
+        Some(w) => (!w.is_here).then(|| {
+            w.branch
                 .clone()
-                .unwrap_or_else(|| w.root.display().to_string());
-            format!("{}@{place}", e.service.0)
-        }
+                .unwrap_or_else(|| w.root.display().to_string())
+        }),
+        None => model
+            .tabs()
+            .tabs()
+            .iter()
+            .position(|t| t.instance.as_ref() == Some(&e.instance))
+            .and_then(|i| model.tabs().row(i))
+            .filter(|r| r.instance.key.checkout != view.here)
+            .map(|r| {
+                r.instance
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| r.instance.key.checkout.display().to_string())
+            }),
+    };
+    match place {
+        Some(place) => format!("{}@{place}", e.service.0),
         None => e.service.0.clone(),
     }
 }
 
-fn event_text(e: &Event) -> String {
+fn event_text(model: &Model, e: &Event) -> String {
     let who = e
         .actor
         .as_ref()
@@ -455,15 +467,18 @@ fn event_text(e: &Event) -> String {
         EventKind::Crashed { code: None } => "crashed".to_owned(),
         EventKind::Stopped { reason } => format!("stopped ({})", reason_text(*reason)),
         EventKind::CapabilityGranted { cap } => format!("capability {} granted", cap.0),
-        EventKind::CapabilityTaken { cap, to } => format!("capability {} taken by {}", cap.0, to.0),
+        EventKind::CapabilityTaken { cap, to } => {
+            format!("capability {} taken by {}", cap.0, to.0)
+        }
         EventKind::CapabilitySlotFreed { cap } => format!("capability {} slot freed", cap.0),
         EventKind::HolderJoined => format!("{who} joined"),
         EventKind::HolderLeft => format!("{who} left"),
         EventKind::NoteChanged { note: Some(note) } => format!("{who} note: \"{note}\""),
         EventKind::NoteChanged { note: None } => format!("{who} cleared their note"),
-        EventKind::Lingering { until } => {
-            format!("no holders; lingering until {}", text::clock(*until))
+        EventKind::Lingering { until } if *until > model.now() => {
+            format!("no holders; stops in {}", short(until.since(model.now())))
         }
+        EventKind::Lingering { .. } => "no holders".to_owned(),
     }
 }
 

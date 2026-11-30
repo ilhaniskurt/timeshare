@@ -8,7 +8,7 @@ use timeshare_app::usecases::project_view::{
     InstanceRow, ProjectView, Relation, RunState, TimeLeft,
 };
 use timeshare_domain::capability::Grant;
-use timeshare_domain::dev_run::{DevRunEnd, DevRunLine, DevRunStep};
+use timeshare_domain::dev_run::{DevRunLine, DevRunStep};
 use timeshare_domain::ids::CapabilityName;
 use timeshare_domain::instance::InstanceState;
 use timeshare_domain::session::{HolderKind, Liveness};
@@ -41,37 +41,30 @@ fn panel_fields() -> TestResult {
     });
     let model = opened(v, (124, 32), &FakeLog::numbered(5));
     let shot = render(&model, 124, 32)?;
-    let labels = [
-        "state",
-        "you",
-        "url",
-        "branch",
-        "checkout",
-        "started by",
-        "uptime",
-        "linger",
-        "capabilities",
-        "holders",
+    let fields = [
+        ("state", "ready"),
+        ("you", "◆ you started it"),
+        ("url", "https://localhost:7078"),
+        ("branch", "main"),
+        ("checkout", "primary checkout"),
+        ("started by", "you"),
+        ("uptime", "1h 12m"),
+        ("linger", "10m after last holder"),
+        ("capabilities", "worker"),
+        ("holders", ""),
     ];
     let mut last = 0;
-    for label in labels {
+    for (label, value) in fields {
         let y = shot.row_of(label)?;
         assert!(y >= last, "{label} is in order\n{}", shot.text());
+        assert!(
+            shot.row(y).contains(label) && shot.row(y).contains(value),
+            "{label} has {value}: {}",
+            shot.row(y)
+        );
         last = y;
     }
     let panel = shot.text();
-    for value in [
-        "ready",
-        "◆",
-        "https://localhost:7078",
-        "main",
-        "primary checkout",
-        "1h 12m",
-        "10m",
-        "worker",
-    ] {
-        assert!(panel.contains(value), "{value}\n{panel}");
-    }
     assert!(!panel.contains("restarts"), "the restarts count is dropped");
     assert!(!panel.contains("exit code"), "no exit code without a crash");
     Ok(())
@@ -261,7 +254,7 @@ fn the_bottom_panel_shrinks_to_one_row_under_12_rows_and_goes_under_6() -> TestR
         "{}",
         shot.text()
     );
-    assert!(!shot.has("holders"), "{}", shot.text());
+    assert!(shot.has("holders"), "the holders follow in the same row");
     assert_eq!(
         shot.rows()
             .iter()
@@ -336,7 +329,7 @@ fn a_failure_that_arrives_with_a_view_takes_rows_from_the_open_log() -> TestResu
     let after = model.pane_size();
     assert!(after.1 < before.1, "{before:?} then {after:?}");
     let shot = render(&model, 124, 32)?;
-    assert!(shot.has("web did not become ready"), "{}", shot.text());
+    assert!(shot.has("running instances differ"), "{}", shot.text());
     Ok(())
 }
 
@@ -404,7 +397,7 @@ fn failed_view() -> ProjectView {
         [ready("web", HERE, Relation::Started)],
         vec![failed_run(&["web"])],
     );
-    v.runs[0].record.end = Some((at(1), failure("web did not become ready")));
+    v.runs[0].record.end = Some((at(1), unresolved_end("web", 2)));
     v
 }
 
@@ -412,20 +405,142 @@ fn failed_view() -> ProjectView {
 fn failed_run_shows_text_and_hints_above_the_log() -> TestResult {
     let model = opened(failed_view(), (124, 32), &FakeLog::numbered(100));
     let shot = render(&model, 124, 32)?;
-    let message = shot.row_of("web did not become ready")?;
-    let full = shot.row_of("in full")?;
-    let hint = shot.row_of("timeshare logs web")?;
+    let message = shot.row_of("running instances differ from this checkout: web")?;
+    let candidate = shot.row_of("differs in deps")?;
+    let note = shot.row_of("s-00: \"note 0\"")?;
+    let shared = shot.row_of("timeshare up web --shared")?;
+    let here = shot.row_of("timeshare up web --here")?;
     let first_log = shot.row_of("line ")?;
     assert!(
-        message <= full && full < hint && hint < first_log,
+        message < candidate
+            && candidate < note
+            && note < shared
+            && shared < here
+            && here < first_log,
         "{}",
         shot.text()
     );
-    assert_eq!(shot.style_of("web did not")?.fg, Some(Color::Red));
+    assert_eq!(
+        shot.style_of("running instances differ")?.fg,
+        Some(Color::Red)
+    );
     assert_eq!(model.pane_size().1, pane_height(&shot));
     Ok(())
 }
 
+#[test]
+fn each_line_of_a_failure_shows_once() -> TestResult {
+    for (w, h) in [(124, 32), (80, 24)] {
+        let model = opened(failed_view(), (w, h), &FakeLog::numbered(100));
+        let shot = render(&model, w, h)?;
+        for text in [
+            "running instances differ from this checkout: web",
+            "differs in deps",
+            "s-01: \"note 1\"",
+            "timeshare up web --shared",
+            "timeshare up web --here",
+        ] {
+            assert_eq!(shot.count(text), 1, "{text} at {w}x{h}\n{}", shot.text());
+        }
+        assert!(!shot.has("timeshare: "), "no prefix of the command line");
+        assert!(
+            !shot.has("try:"),
+            "the hints are listed once, without `try:`"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_readiness_failure_over_a_log_drops_the_repeated_tail() -> TestResult {
+    let mut v = failed_view();
+    v.runs[0].record.end = Some((at(1), readiness_end("web", 20)));
+    let model = opened(v, (80, 24), &FakeLog::numbered(100));
+    let shot = render(&model, 80, 24)?;
+    assert_eq!(
+        shot.count("web did not become ready: timed out"),
+        1,
+        "{}",
+        shot.text()
+    );
+    assert!(
+        shot.has("a retry on another port may be running"),
+        "{}",
+        shot.text()
+    );
+    assert!(
+        !shot.has("tail 0") && !shot.has("log:"),
+        "the log is below: {}",
+        shot.text()
+    );
+    assert_eq!(model.pane_size().1, pane_height(&shot));
+    Ok(())
+}
+
+#[test]
+fn a_long_failure_keeps_the_message_and_the_hints_when_it_is_cut() -> TestResult {
+    let mut v = failed_view();
+    v.runs[0].record.end = Some((at(1), unresolved_end("web", 20)));
+    let model = opened(v, (80, 24), &FakeLog::numbered(100));
+    let shot = render(&model, 80, 24)?;
+    assert_eq!(shot.count("running instances differ"), 1, "{}", shot.text());
+    assert_eq!(
+        shot.count("timeshare up web --shared"),
+        1,
+        "{}",
+        shot.text()
+    );
+    assert_eq!(shot.count("timeshare up web --here"), 1, "{}", shot.text());
+    assert!(shot.has("…"), "the cut is shown: {}", shot.text());
+    assert!(!shot.has("note 19"), "{}", shot.text());
+    let here = shot.row_of("timeshare up web --here")?;
+    let first_log = shot.row_of("line ")?;
+    assert!(here < first_log, "{}", shot.text());
+    let drawn = pane_height(&shot);
+    assert_eq!(model.pane_size().1, drawn);
+    assert!(drawn >= 6, "the log keeps half of its area: {drawn}");
+    Ok(())
+}
+
+#[test]
+fn a_failure_with_no_instance_gets_the_whole_area() -> TestResult {
+    let mut model = planned_then_failed(readiness_end("web", 20), (80, 24));
+    press(&mut model, KeyCode::Char('1'));
+    let shot = render(&model, 80, 24)?;
+    assert!(
+        shot.has("did not become ready: timed out"),
+        "{}",
+        shot.text()
+    );
+    assert!(
+        shot.has("log:") && shot.has("tail 0"),
+        "no log below: keep the tail\n{}",
+        shot.text()
+    );
+    assert!(
+        shot.has("tail 15"),
+        "more than half of the area: {}",
+        shot.text()
+    );
+    Ok(())
+}
+
+/// A model where tab 1 is planned by a running run, which then ends with `end`.
+fn planned_then_failed(end: timeshare_domain::dev_run::DevRunEnd, size: (u16, u16)) -> Model {
+    let running = view(
+        HERE,
+        &["web"],
+        [],
+        vec![run(HERE, &["web"], RunState::Running, vec![plan("web")])],
+    );
+    let mut model = model_of(running.clone(), size);
+    assert_eq!(model.tabs().len(), 2, "the run plans a tab");
+    let mut ended = running;
+    ended.runs[0].state = RunState::Ended;
+    ended.runs[0].record.end = Some((at(1), end));
+    model.update(Msg::View(Ok(snapshot(ended))));
+    model
+}
 fn pane_height(shot: &Shot) -> u16 {
     u16::try_from(
         shot.rows()
@@ -438,28 +553,12 @@ fn pane_height(shot: &Shot) -> u16 {
 
 #[test]
 fn a_failed_run_with_no_instance_shows_the_failure_alone() -> TestResult {
-    let mut v = failed_view();
-    v.worktrees[0].instances.clear();
-    let mut model = model_of(v, (124, 32));
+    let mut model = planned_then_failed(unresolved_end("web", 2), (124, 32));
     press(&mut model, KeyCode::Char('1'));
     let shot = render(&model, 124, 32)?;
-    assert!(shot.has("web did not become ready"), "{}", shot.text());
-    assert!(shot.has("timeshare logs web"));
-    assert!(!shot.has("holders"));
-    Ok(())
-}
-
-#[test]
-fn a_run_that_ended_ok_shows_no_failure() -> TestResult {
-    let mut v = failed_view();
-    v.runs[0].record.end = Some((at(1), DevRunEnd::Succeeded));
-    let model = opened(v, (124, 32), &FakeLog::numbered(100));
-    let shot = render(&model, 124, 32)?;
-    assert!(!shot.has("did not become ready"));
-    assert_eq!(
-        model.pane_size(),
-        super::super::pane_size((124, 32), true, None)
-    );
+    assert_eq!(shot.count("running instances differ"), 1, "{}", shot.text());
+    assert!(shot.has("timeshare up web --here"), "{}", shot.text());
+    assert!(!shot.has("holders"), "{}", shot.text());
     Ok(())
 }
 
@@ -546,26 +645,55 @@ fn the_selection_is_drawn_on_whole_rows() -> TestResult {
     press(&mut model, KeyCode::Char('v'));
     let shot = render(&model, 80, 24)?;
     let (x, y) = shot.find("alpha").ok_or("no alpha")?;
-    assert_eq!(
-        shot.style_at(x, y).bg,
-        Some(Color::DarkGray),
-        "{}",
-        shot.text()
-    );
+    assert_eq!(shot.style_at(x, y).bg, Some(Color::Blue), "{}", shot.text());
     assert_eq!(
         shot.style_at(79, y).bg,
-        Some(Color::DarkGray),
+        Some(Color::Blue),
         "the row is filled"
     );
-    assert_ne!(shot.style_of("beta")?.bg, Some(Color::DarkGray));
+    assert_ne!(shot.style_of("beta")?.bg, Some(Color::Blue));
     let effects = press(&mut model, KeyCode::Down);
     serve(&mut model, &log, effects);
     let shot = render(&model, 80, 24)?;
-    assert_eq!(shot.style_of("beta")?.bg, Some(Color::DarkGray));
-    assert_ne!(shot.style_of("gamma")?.bg, Some(Color::DarkGray));
+    assert_eq!(shot.style_of("beta")?.bg, Some(Color::Blue));
+    assert_ne!(shot.style_of("gamma")?.bg, Some(Color::Blue));
     Ok(())
 }
 
+#[test]
+fn a_dark_gray_line_stays_readable_when_it_is_selected() -> TestResult {
+    let log = lines(&["\x1b[90mquiet line", "other"]);
+    let mut model = opened(spec_view(), (80, 24), &log);
+    press(&mut model, KeyCode::Char('v'));
+    let shot = render(&model, 80, 24)?;
+    let style = shot.style_of("quiet")?;
+    assert!(style.fg.is_some() && style.bg.is_some(), "{style:?}");
+    assert_ne!(style.fg, style.bg, "{style:?}");
+    assert_ne!(style.fg, Some(Color::DarkGray), "{style:?}");
+    Ok(())
+}
+
+#[test]
+fn the_current_match_stays_marked_in_a_selected_row() -> TestResult {
+    let log = lines(&["needle here", "other"]);
+    let mut model = opened(spec_view(), (80, 24), &log);
+    press(&mut model, KeyCode::Char('/'));
+    for c in "needle".chars() {
+        press(&mut model, KeyCode::Char(c));
+    }
+    let effects = press(&mut model, KeyCode::Enter);
+    answer(&mut model, &log, effects);
+    press(&mut model, KeyCode::Char('v'));
+    let shot = render(&model, 80, 24)?;
+    assert_eq!(
+        shot.style_of("needle")?.bg,
+        Some(Color::Yellow),
+        "{}",
+        shot.text()
+    );
+    assert_eq!(shot.style_of("here")?.bg, Some(Color::Blue));
+    Ok(())
+}
 #[test]
 fn colors_of_the_log_stay() -> TestResult {
     let log = lines(&["\x1b[31mred\x1b[0m plain"]);
@@ -584,6 +712,195 @@ fn a_gone_instance_keeps_its_log_and_a_grey_state() -> TestResult {
     model.update(Msg::View(Ok(snapshot(without))));
     let shot = render(&model, 124, 32)?;
     assert!(shot.has("line 4"), "{}", shot.text());
-    assert!(shot.has("state"), "{}", shot.text());
+    let y = shot.row_of("state")?;
+    assert!(shot.row(y).contains("ready · gone"), "{}", shot.row(y));
+    let (x, _) = shot.find("ready · gone").ok_or("no state")?;
+    assert_eq!(
+        shot.style_at(x, y).fg,
+        Some(Color::DarkGray),
+        "{}",
+        shot.text()
+    );
+    Ok(())
+}
+#[test]
+fn the_bottom_panel_shows_how_long_an_instance_without_holders_lingers() -> TestResult {
+    let v = api_with(|r| {
+        r.holders.clear();
+        r.linger_left = Some(std::time::Duration::from_mins(3));
+    });
+    for (w, h) in [(80, 24), (124, 32)] {
+        let model = opened(v.clone(), (w, h), &FakeLog::numbered(5));
+        let shot = render(&model, w, h)?;
+        assert!(
+            shot.has("no holders · stops in 3m"),
+            "{w}x{h}\n{}",
+            shot.text()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_one_row_panel_ends_with_the_holders_cut_with_an_ellipsis() -> TestResult {
+    let log = FakeLog::numbered(50);
+    let model = opened(spec_view(), (80, 11), &log);
+    let shot = render(&model, 80, 11)?;
+    let row = shot.row(shot.row_of("state")?);
+    assert!(row.contains("https://localhost:7078"), "{row}");
+    assert!(row.contains("you@pts/3 live · 11h 58m left"), "{row}");
+    assert!(row.ends_with('…'), "{row}");
+    let model = opened(spec_view(), (109, 11), &log);
+    let shot = render(&model, 109, 11)?;
+    let row = shot.row(shot.row_of("state")?);
+    assert!(row.contains("hold 22m left") && !row.contains('…'), "{row}");
+    Ok(())
+}
+
+#[test]
+fn the_url_is_never_clipped_without_a_sign() -> TestResult {
+    let log = FakeLog::numbered(50);
+    let model = opened(spec_view(), (60, 20), &log);
+    let shot = render(&model, 60, 20)?;
+    let row = shot.row(shot.row_of("https://localhost:7078")?);
+    assert!(
+        row.starts_with("url"),
+        "the url has a row of its own: {row}"
+    );
+    assert!(shot.has("state") && shot.has("holders"), "{}", shot.text());
+
+    let url = format!("https://{}.example/", "x".repeat(90));
+    let v = api_with(|r| r.instance.url = url.clone());
+    let model = opened(v.clone(), (60, 20), &log);
+    let shot = render(&model, 60, 20)?;
+    assert!(
+        shot.row(shot.row_of("https://xxx")?).ends_with('…'),
+        "{}",
+        shot.text()
+    );
+    // In the side panel it wraps, and every part is there.
+    let model = opened(v, (124, 40), &log);
+    let shot = render(&model, 124, 40)?;
+    let panel: String = shot
+        .rows()
+        .iter()
+        .filter_map(|r| r.split_once('│').map(|(_, rest)| rest.trim().to_owned()))
+        .collect();
+    assert!(panel.replace(' ', "").contains(&url), "{panel}");
+    assert!(!panel.contains('…'));
+    Ok(())
+}
+
+#[test]
+fn the_side_panel_cuts_the_holders_with_a_count() -> TestResult {
+    let v = api_with(|r| {
+        r.holders = (0..12)
+            .map(|i| {
+                holder(
+                    &format!("h{i:02}"),
+                    HolderKind::Agent,
+                    Liveness::Live,
+                    false,
+                )
+            })
+            .collect();
+    });
+    let model = opened(v, (124, 22), &FakeLog::numbered(5));
+    let shot = render(&model, 124, 22)?;
+    let shown = shot
+        .rows()
+        .iter()
+        .filter(|r| r.contains("│ h0") || r.contains("│ h1"))
+        .count();
+    let row = shot.row(shot.row_of(" more")?);
+    let more: usize = row
+        .split('+')
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("no count in {row}"))?;
+    assert!(
+        shown > 0 && shown + more == 12,
+        "{shown} + {more}\n{}",
+        shot.text()
+    );
+    Ok(())
+}
+
+#[test]
+fn newlines_and_controls_in_the_texts_become_spaces() -> TestResult {
+    let v = api_with(|r| {
+        r.holders[1].line.label = "bad\nlabel".into();
+        r.holders[1].line.note = Some("two\nlines\x1b[31m".into());
+        r.instance.branch = Some("feat\nbranch".into());
+    });
+    let model = opened(v, (124, 40), &FakeLog::numbered(5));
+    let shot = render(&model, 124, 40)?;
+    for text in ["bad label", "\"two lines [31m\"", "feat branch"] {
+        assert!(shot.has(text), "{text}\n{}", shot.text());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cluster_of_several_characters_is_one_unit_at_the_edge() -> TestResult {
+    let line = "❤\u{fe0f}".repeat(20);
+    // 31 columns: 15 hearts of two cells fit in a row, nothing is cut in two.
+    let model = opened(spec_view(), (31, 24), &lines(&[&line]));
+    let shot = render(&model, 31, 24)?;
+    let total: usize = shot
+        .rows()
+        .iter()
+        .map(|r| r.matches("❤\u{fe0f}").count())
+        .sum();
+    assert_eq!(total, 20, "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn a_dark_gray_line_stays_readable_with_a_search_too() -> TestResult {
+    let log = lines(&["\x1b[90mquiet needle", "other"]);
+    let mut model = opened(spec_view(), (80, 24), &log);
+    press(&mut model, KeyCode::Char('/'));
+    for c in "needle".chars() {
+        press(&mut model, KeyCode::Char(c));
+    }
+    let effects = press(&mut model, KeyCode::Enter);
+    answer(&mut model, &log, effects);
+    press(&mut model, KeyCode::Char('v'));
+    let shot = render(&model, 80, 24)?;
+    let style = shot.style_of("quiet")?;
+    assert_eq!(
+        (style.fg, style.bg),
+        (Some(Color::White), Some(Color::Blue)),
+        "{style:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_run_of_another_checkout_is_not_the_failure_of_this_tab() -> TestResult {
+    let mut v = failed_view();
+    v.runs[0].record.checkout = std::path::PathBuf::from("/work/elsewhere");
+    let model = opened(v, (124, 32), &FakeLog::numbered(100));
+    let shot = render(&model, 124, 32)?;
+    assert!(!shot.has("timeshare up web --here"), "{}", shot.text());
+    assert_eq!(
+        model.pane_size(),
+        super::super::pane_size((124, 32), true, None)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_full_bottom_panel_leaves_half_of_a_small_body_to_the_log() -> TestResult {
+    let model = opened(spec_view(), (80, 12), &FakeLog::numbered(100));
+    let shot = render(&model, 80, 12)?;
+    let log_rows = shot
+        .rows()
+        .iter()
+        .filter(|r| r.starts_with("line "))
+        .count();
+    assert_eq!(log_rows, 4, "{}", shot.text());
     Ok(())
 }

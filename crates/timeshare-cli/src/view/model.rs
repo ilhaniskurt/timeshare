@@ -23,7 +23,7 @@ use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::project_view::{ProjectView, Relation, RunRow};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunFailure};
-use timeshare_domain::ids::InstanceId;
+use timeshare_domain::ids::{InstanceId, ServiceName};
 use timeshare_domain::session::{HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
 
@@ -235,12 +235,7 @@ impl Model {
     /// tab `index`, when that run failed.
     pub fn failure_of(&self, index: usize) -> Option<&DevRunFailure> {
         let service = self.tabs.get(index)?.service.as_ref()?;
-        let view = self.view.as_ref()?;
-        let run = view
-            .runs
-            .iter()
-            .rev()
-            .find(|r| r.record.checkout == view.here && r.record.covers(service))?;
+        let run = newest_run(self.view.as_ref()?, service)?;
         match &run.record.end {
             Some((_, DevRunEnd::Failed(failure))) => Some(failure),
             Some((_, DevRunEnd::Succeeded | DevRunEnd::Cancelled)) | None => None,
@@ -662,6 +657,14 @@ impl Model {
         self.say(format!("copied {count} {lines}"));
         vec![Effect::Copy(text)]
     }
+}
+
+/// The newest dev run of this checkout that asked for `service` or has a step for it.
+pub fn newest_run<'a>(view: &'a ProjectView, service: &ServiceName) -> Option<&'a RunRow> {
+    view.runs
+        .iter()
+        .rev()
+        .find(|r| r.record.checkout == view.here && r.record.covers(service))
 }
 
 fn due(last: Option<Timestamp>, now: Timestamp, every: Duration) -> bool {

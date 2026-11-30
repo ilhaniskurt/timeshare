@@ -1,4 +1,6 @@
 use super::*;
+use ratatui::style::Style;
+use ratatui::text::Line;
 use std::time::Duration;
 
 #[test]
@@ -29,7 +31,73 @@ fn a_time_left_reads_like_the_help_of_the_session() {
 }
 
 #[test]
-fn the_clock_is_the_time_of_day_in_utc_like_events() {
-    use timeshare_domain::time::Timestamp;
-    assert_eq!(clock(Timestamp(14 * 3_600_000 + 2 * 60_000)), "14:02 UTC");
+fn an_age_is_the_short_time_and_ago() {
+    assert_eq!(ago(Duration::from_mins(3)), "3m ago");
+    assert_eq!(ago(Duration::from_secs(42)), "42s ago");
+}
+
+fn rows_of(lines: &[Line<'_>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+#[test]
+fn a_prefix_that_leaves_no_room_is_wrapped_with_the_rest() {
+    let label = "L".repeat(60);
+    let prefix = [piece(label.clone(), Style::default()), plain("  ")];
+    let rest = [plain("live · hold 22m left")];
+    let rows = rows_of(&hanging(&prefix, &rest, 40));
+    assert!(rows.iter().all(|r| width(r) <= 40), "{rows:?}");
+    let joined: String = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+    assert!(
+        joined.contains(&label) || joined.replace(' ', "").contains(&label),
+        "{rows:?}"
+    );
+    assert!(
+        joined.replace(' ', "").contains("live·hold22mleft"),
+        "{rows:?}"
+    );
+    assert!(rows.len() <= 4, "{rows:?}");
+}
+
+#[test]
+fn a_prefix_that_leaves_room_hangs() {
+    let prefix = [piece("abc", Style::default()), plain("  ")];
+    let rest = [plain("one two three four five six")];
+    let rows = rows_of(&hanging(&prefix, &rest, 20));
+    assert_eq!(rows[0], "abc  one two three f");
+    assert!(rows[1].starts_with("     "), "{rows:?}");
+}
+
+#[test]
+fn width_counts_clusters_not_chars() {
+    assert_eq!(width("abc"), 3);
+    assert_eq!(width("漢字"), 4);
+    assert_eq!(width("❤\u{fe0f}"), 2);
+    assert_eq!(width("e\u{301}"), 1);
+}
+
+#[test]
+fn pad_fills_display_cells_not_chars() {
+    assert_eq!(pad("漢字", 6), "漢字  ");
+    assert_eq!(pad("api", 6), "api   ");
+    assert_eq!(pad("toolong", 3), "toolong");
+}
+
+#[test]
+fn clip_cuts_at_the_width_and_says_so() {
+    let line = clip(vec![plain("hello "), plain("world")], 8);
+    assert_eq!(rows_of(&[line]), ["hello w…"]);
+    let whole = clip(vec![plain("hello")], 5);
+    assert_eq!(rows_of(&[whole]), ["hello"]);
+    let wide = clip(vec![plain("漢字漢")], 4);
+    assert_eq!(rows_of(&[wide]), ["漢…"]);
+}
+
+#[test]
+fn control_characters_become_spaces() {
+    assert_eq!(clean("a\nb\tc\x1b[0m"), "a b c [0m");
+    assert_eq!(plain("x\ny").text, "x y");
 }

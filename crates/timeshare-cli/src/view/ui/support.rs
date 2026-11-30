@@ -57,6 +57,10 @@ impl Shot {
         self.rows().join("\n")
     }
 
+    pub(super) fn count(&self, needle: &str) -> usize {
+        self.find_all(needle).len()
+    }
+
     pub(super) fn has(&self, needle: &str) -> bool {
         self.find(needle).is_some()
     }
@@ -238,6 +242,67 @@ pub(super) fn event(kind: EventKind, service: &str, at_ms: u64) -> Event {
 
 pub(super) fn failed_run(requested: &[&str]) -> timeshare_app::usecases::project_view::RunRow {
     let mut r = run(HERE, requested, RunState::Ended, vec![plan(requested[0])]);
-    r.record.end = Some((at(1), failure("web did not become ready")));
+    r.record.end = Some((at(1), unresolved_end(requested[0], 1)));
     r
+}
+
+/// Texts that break layouts: wide, long, with control characters and newlines.
+fn hostile(text: &str) -> String {
+    format!("{text}\n\x1b[31m\t{}漢字❤\u{fe0f}", "w".repeat(40))
+}
+
+/// A view that is hard to draw: 20 services with wide and long names, 12 holders with notes
+/// and mismatches, a 20-line failure, long urls, texts with newlines and escapes.
+pub(super) fn hostile_view(with_gone: bool) -> ProjectView {
+    let names: Vec<String> = (0..20)
+        .map(|i| format!("漢字-{i:02}-{}", "n".repeat(30)))
+        .collect();
+    let rows: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut r = ready(name, HERE, Relation::Started);
+            r.instance.url = format!("https://{}.example/{}", "u".repeat(60), "p".repeat(60));
+            r.instance.branch = Some(hostile("branch"));
+            r.started_by = Some(hostile("starter"));
+            r.holders = (0..12)
+                .map(|k| {
+                    let mut h = holder(
+                        &hostile(&format!("h{k}")),
+                        HolderKind::Agent,
+                        Liveness::Live,
+                        k == 0,
+                    );
+                    h.line.note = Some(hostile("note"));
+                    h.line.mismatch = Some(vec![hostile("api"), hostile("config")]);
+                    h.time_left = Some(TimeLeft::Hold(minutes(22)));
+                    h
+                })
+                .collect();
+            if i % 5 == 4 {
+                r.instance.state = InstanceState::Crashed;
+                r.instance.exit_code = Some(1);
+            }
+            r
+        })
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut v = view(HERE, &refs, rows, vec![failed_run(&[names[0].as_str()])]);
+    v.name = hostile("project");
+    v.warnings = vec![hostile("warning")];
+    v.events = vec![event(EventKind::Crashed { code: Some(1) }, &names[0], 0)];
+    v.runs[0].record.end = Some((at(1), readiness_end(&names[0], 20)));
+    v.runs
+        .push(run(HERE, &refs, RunState::Running, vec![plan(&names[1])]));
+    v.worktrees[0].sessions = vec![session_row(
+        &hostile("session"),
+        HolderKind::Human,
+        Activity::Idle { since: at(0) },
+        Some(TimeLeft::Park(minutes(3))),
+        &[&names[0], &names[1]],
+    )];
+    if with_gone {
+        v.worktrees[0].instances.truncate(10);
+    }
+    v
 }
