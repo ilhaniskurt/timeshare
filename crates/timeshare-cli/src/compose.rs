@@ -294,6 +294,7 @@ mod tests {
             &["timeshare", "stop", "web"],
             &["timeshare", "sweep"],
             &["timeshare", "events"],
+            &["timeshare", "__dev-up", "demo-0123abcd", "run-1"],
         ] {
             assert_eq!(policy_of(argv)?, Some(SchemaPolicy::Refuse), "{argv:?}");
         }

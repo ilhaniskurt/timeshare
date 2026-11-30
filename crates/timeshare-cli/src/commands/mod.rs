@@ -2,6 +2,7 @@
 
 mod confirm;
 mod dev;
+mod dev_run;
 pub(crate) mod doctor;
 pub(crate) mod events;
 pub(crate) mod hold;
@@ -123,7 +124,7 @@ pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode
     let name = command.name();
     let untracked = matches!(
         command,
-        UserCommand::Supervise { .. } | UserCommand::Report { .. }
+        UserCommand::Supervise { .. } | UserCommand::DevRun { .. } | UserCommand::Report { .. }
     );
     let telemetry = if untracked {
         None
@@ -162,6 +163,7 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
             },
             Err(e) => ctx.emit_error(e.into()),
         },
+        UserCommand::DevRun { project, id } => dev_run::run(&ctx, &project, &id),
         UserCommand::Ls {
             mine,
             all_projects,

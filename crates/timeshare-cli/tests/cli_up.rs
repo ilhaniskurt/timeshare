@@ -12,12 +12,17 @@ use std::process::{Command, ExitStatus, Output};
 use std::time::Duration;
 use support::{alive, try_wait_for, wait_for};
 use tempfile::TempDir;
+use timeshare_app::ports::dev_runs::DevRunStore;
 use timeshare_app::ports::store::StateStore;
 use timeshare_app::ports::telemetry::TelemetryStore;
-use timeshare_app::testing::TestResult;
+use timeshare_app::testing::{self, TestResult};
+use timeshare_domain::dev_run::{DevRunEnd, DevRunRecord, DevRunStep};
+use timeshare_domain::ids::{ProjectId, ServiceName};
 use timeshare_domain::instance::Instance;
+use timeshare_domain::session::SessionKey;
 use timeshare_domain::telemetry::Tally;
-use timeshare_infra::{JsonStateStore, JsonTelemetryStore};
+use timeshare_domain::time::Timestamp;
+use timeshare_infra::{JsonDevRunStore, JsonStateStore, JsonTelemetryStore};
 
 const CONFIG: &str = r#"name = "demo"
 
@@ -77,6 +82,14 @@ impl World {
     /// The binary as agent `session`, with a clean environment. It runs detached (see
     /// [`DETACH`]), so that a `claude` process above the test run is not its anchor.
     fn cmd(&self, session: &str, args: &[&str], out: &Path) -> Command {
+        let mut cmd = self.launcher(args, out);
+        cmd.env("TIMESHARE_SESSION", session);
+        cmd
+    }
+
+    /// [`World::cmd`] for a caller without a session: a human, because [`DETACH`] also
+    /// takes the command out from under any `claude` ancestor.
+    fn launcher(&self, args: &[&str], out: &Path) -> Command {
         let mut cmd = support::launch(
             "python3",
             self.home.path(),
@@ -93,9 +106,46 @@ impl World {
                 format!("{}-{}", self.ports.first, self.ports.last),
             )
             .env("TIMESHARE_HOLDER_CHECK_MS", "200")
-            .env("TIMESHARE_STOP_GRACE_MS", "1000")
-            .env("TIMESHARE_SESSION", session);
+            .env("TIMESHARE_STOP_GRACE_MS", "1000");
         cmd
+    }
+
+    /// Runs the command as a human and waits for it.
+    #[track_caller]
+    fn run_human(&self, args: &[&str]) -> TestResult<Output> {
+        Ok(self
+            .try_run_human(args)
+            .ok_or_else(|| format!("{args:?} did not finish"))?)
+    }
+
+    /// `None` when the launcher failed or the command did not finish in time. It does
+    /// not panic, so that `Drop` can use it.
+    fn try_run_human(&self, args: &[&str]) -> Option<Output> {
+        let dir = TempDir::new_in(self.home.path()).ok()?;
+        let launched = self.launcher(args, dir.path()).status().ok()?;
+        finish(&dir).filter(|_| launched.success())
+    }
+
+    /// Writes the record of an unstarted dev run of the default profile in `cwd`.
+    #[track_caller]
+    fn put_dev_run(&self, id: &str, cwd: &Path) -> TestResult<DevRunRecord> {
+        let root = fs::canonicalize(cwd)?;
+        let project = ProjectId::derive("demo", &fs::canonicalize(root.join(".git"))?);
+        let record = DevRunRecord {
+            checkout: root.clone(),
+            cwd: root,
+            requested: vec![ServiceName("api".into())],
+            ..testing::dev_run(id, &project.0, Timestamp(1))
+        };
+        JsonDevRunStore::new(self.state.path().to_path_buf()).put(&record)?;
+        Ok(record)
+    }
+
+    #[track_caller]
+    fn dev_run(&self, run: &DevRunRecord) -> TestResult<DevRunRecord> {
+        Ok(JsonDevRunStore::new(self.state.path().to_path_buf())
+            .get(&run.project, &run.id)?
+            .ok_or("the dev run has no record")?)
     }
 
     #[track_caller]
@@ -204,6 +254,15 @@ impl Drop for World {
             .iter()
             .filter_map(|i| i.supervisor.as_ref().map(|s| s.pid))
             .collect();
+        let held_by_human = self.stored().iter().any(|i| {
+            i.holders
+                .iter()
+                .any(|c| matches!(c.session, SessionKey::Human { .. }))
+        });
+        if held_by_human {
+            // An agent cannot stop an instance that a human holds.
+            let _ = self.try_run_human(&["dev", "down", "--all"]);
+        }
         let _ = self.try_run("sess-ab12", &["stop", "api", "--force"]);
         let gone = wait_until(|| self.stored().is_empty());
         let servers = wait_for_servers_to_end(self);
@@ -563,5 +622,89 @@ fn shim_guard_variable_does_not_reach_the_supervisor_or_service() -> TestResult 
             .any(|var| var.starts_with(b"TIMESHARE_SHIM_ACTIVE="));
         assert!(!has, "pid {pid} inherited TIMESHARE_SHIM_ACTIVE");
     }
+    Ok(())
+}
+
+/// `dev up` is not there yet: the test writes the record that it will write.
+#[test]
+fn dev_run_starter_runs_the_profile_and_the_human_holds_the_claim() -> TestResult {
+    let world = World::new()?;
+    let run = world.put_dev_run("run-1", world.repo.path())?;
+
+    let out = world.run_human(&["__dev-up", &run.project.0, &run.id.0])?;
+
+    assert_eq!(out.status.code(), Some(0), "{}", support::show(&out));
+    let record = world.dev_run(&run)?;
+    assert!(record.starter.is_some(), "{record:?}");
+    assert!(
+        matches!(record.end, Some((_, DevRunEnd::Succeeded))),
+        "{record:?}"
+    );
+    assert!(
+        record
+            .history
+            .iter()
+            .any(|line| matches!(line.step, DevRunStep::Ready { .. })),
+        "{record:?}"
+    );
+    let api = world.api()?;
+    assert!(
+        api.holders
+            .iter()
+            .any(|claim| matches!(claim.session, SessionKey::Human { .. })),
+        "{:?}",
+        api.holders
+    );
+    assert_eq!(world.ls_state()?, "ready");
+    Ok(())
+}
+
+#[test]
+fn dev_run_starter_in_an_agent_session_fails_the_run_with_its_error() -> TestResult {
+    let world = World::new()?;
+    let run = world.put_dev_run("run-1", world.repo.path())?;
+    let dir = TempDir::new_in(world.home.path())?;
+    let launched = world
+        .cmd(
+            "sess-ab12",
+            &["__dev-up", &run.project.0, &run.id.0],
+            dir.path(),
+        )
+        .status()?;
+    assert!(launched.success());
+
+    let out = finish(&dir).ok_or("__dev-up did not finish")?;
+
+    assert_eq!(out.status.code(), Some(16), "{}", support::show(&out));
+    let record = world.dev_run(&run)?;
+    let Some((_, DevRunEnd::Failed(failure))) = record.end else {
+        return Err(format!("{record:?}").into());
+    };
+    assert_eq!(
+        (failure.code.as_str(), failure.exit_code),
+        ("agent_session", 16)
+    );
+    assert!(failure.text.starts_with("timeshare: "), "{failure:?}");
+    assert_eq!(world.instances()?.len(), 0, "no instance was started");
+    Ok(())
+}
+
+#[test]
+fn dev_run_starter_without_a_config_fails_the_run_with_exit_3() -> TestResult {
+    let world = World::new()?;
+    let run = world.put_dev_run("run-1", world.repo.path())?;
+    fs::remove_file(world.repo.path().join("timeshare.toml"))?;
+
+    let out = world.run_human(&["__dev-up", &run.project.0, &run.id.0])?;
+
+    assert_eq!(out.status.code(), Some(3), "{}", support::show(&out));
+    let Some((_, DevRunEnd::Failed(failure))) = world.dev_run(&run)?.end else {
+        return Err("the run did not fail".into());
+    };
+    assert_eq!(
+        (failure.code.as_str(), failure.exit_code),
+        ("config_error", 3)
+    );
+    assert!(failure.message.contains("timeshare.toml"), "{failure:?}");
     Ok(())
 }

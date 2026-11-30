@@ -182,6 +182,10 @@ pub(crate) enum UserCommand {
     Init,
     /// Print the JSON schema of timeshare.toml.
     Schema,
+    /// Run the starter of one dev run (started by `dev up`). Last, so that the visible
+    /// commands keep their `--help` order (see `EdgeCommand::Mcp`).
+    #[command(name = "__dev-up", hide = true)]
+    DevRun { project: String, id: String },
 }
 
 /// The harnesses `setup` knows.
@@ -208,6 +212,7 @@ impl UserCommand {
             Self::Restart { .. } => "restart",
             Self::Dev(_) => "dev",
             Self::Supervise { .. } => "__supervise",
+            Self::DevRun { .. } => "__dev-up",
             Self::Ls { .. } => "ls",
             Self::Leave { .. } => "leave",
             Self::Hold { .. } => "hold",
@@ -409,6 +414,22 @@ mod tests {
             .collect();
         assert!(names.windows(3).any(|w| w == ["doctor", "mcp", "events"]));
         assert!(!help.contains("__hook") && !help.contains("__supervise"));
+        assert!(!help.contains("__dev-up"));
+    }
+
+    #[test]
+    fn dev_run_takes_a_project_and_an_id() -> TestResult {
+        let cli = Cli::parse_from(["timeshare", "__dev-up", "demo-0123abcd", "run-1"]);
+        let Command::User(command) = cli.command else {
+            return Err("not a user command".into());
+        };
+        assert_eq!(command.name(), "__dev-up");
+        let UserCommand::DevRun { project, id } = command else {
+            return Err("not the dev run starter".into());
+        };
+        assert_eq!((project.as_str(), id.as_str()), ("demo-0123abcd", "run-1"));
+        assert!(Cli::try_parse_from(["timeshare", "__dev-up", "demo-0123abcd"]).is_err());
+        Ok(())
     }
 
     #[test]
