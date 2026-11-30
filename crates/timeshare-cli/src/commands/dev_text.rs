@@ -224,7 +224,7 @@ pub(crate) fn down_text(v: &DownView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use timeshare_app::testing::TestResult;
+    use timeshare_app::testing::{TestResult, dev_run};
     use timeshare_app::usecases::claims_view::HolderLine;
     use timeshare_app::usecases::dev::DownTarget;
     use timeshare_app::usecases::up_observer::LISTENING_WARNING;
@@ -232,6 +232,7 @@ mod tests {
     use timeshare_domain::ids::{InstanceId, ServiceName};
     use timeshare_domain::instance::ReadinessOutcome;
     use timeshare_domain::session::{HolderKind, Liveness};
+    use timeshare_domain::time::Timestamp;
 
     fn name(s: &str) -> ServiceName {
         ServiceName(s.into())
@@ -500,6 +501,42 @@ mod tests {
             service: name(service),
             instance: InstanceId(format!("demo.{service}.1.0")),
         }
+    }
+
+    #[test]
+    fn the_json_of_a_run_lists_its_services_in_start_order() -> TestResult {
+        let record = DevRunRecord {
+            profile: "front".into(),
+            history: vec![
+                planned("api", &[]),
+                planned("web", &["api"]),
+                started_api(),
+                ready("api", ReadinessOutcome::Answered, 4300),
+                committed(
+                    "web",
+                    DevRunVerb::Joined,
+                    "http://localhost:5173",
+                    Some("main"),
+                    Some("s-cb87"),
+                ),
+            ],
+            ..dev_run("run-1", "demo-0123abcd", Timestamp(1))
+        };
+
+        let json = serde_json::to_value(run_view(&record))?;
+
+        assert_eq!(json["profile"], "front");
+        let services = json["services"].as_array().ok_or("no services")?;
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0]["service"], "api");
+        assert_eq!(services[0]["instance"], "demo.api.1.0");
+        assert_eq!(services[0]["url"], "https://localhost:7078");
+        assert_eq!(services[0]["action"], "started");
+        assert!(services[0]["started_by"].is_null());
+        assert_eq!(services[1]["service"], "web");
+        assert_eq!(services[1]["action"], "joined");
+        assert_eq!(services[1]["started_by"], "s-cb87");
+        Ok(())
     }
 
     #[test]

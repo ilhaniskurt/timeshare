@@ -317,6 +317,11 @@ fn dev_up_starts_a_dependent_after_its_parent_exits() -> TestResult {
         Ok(p.instances()?.iter().any(|i| i.key.service.0 == "api"))
     })?;
     assert!(api_starting, "api never started");
+    // web waits for api: it is not there yet when the caller goes away.
+    assert!(
+        !p.instances()?.iter().any(|i| i.key.service.0 == "web"),
+        "web started before api was ready"
+    );
 
     up.kill();
 

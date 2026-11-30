@@ -134,7 +134,10 @@ fn begin_refused_in_agent_session_before_the_store() -> TestResult {
     world.sessions().set_agent_session_detected(true);
     world.dev_runs().fail_next(StoreError::Io("boom".into()));
 
-    assert_eq!(expect_err(begin(&world, None))?, AppError::AgentSession);
+    assert_eq!(
+        expect_err(begin(&world, None))?,
+        AppError::AgentSession { instead: "up" }
+    );
 
     // The failure is still queued: nothing read the store.
     assert!(world.deps().dev_runs.list_all().is_err());
@@ -146,7 +149,10 @@ fn begin_refused_in_agent_session_before_the_store() -> TestResult {
 fn begin_refused_for_an_agent_caller() -> TestResult {
     let world = world(&[svc("web")], &[]);
     // The default caller is an agent whose environment the fake does not flag.
-    assert_eq!(expect_err(begin(&world, None))?, AppError::AgentSession);
+    assert_eq!(
+        expect_err(begin(&world, None))?,
+        AppError::AgentSession { instead: "up" }
+    );
     assert_eq!(world.deps().dev_runs.list_all()?, Vec::new());
     Ok(())
 }
@@ -179,7 +185,7 @@ fn execute_refuses_an_agent_caller_without_a_write() -> TestResult {
 
     let err = refused_without_a_write(&world, &run, |_| {})?;
 
-    assert_eq!(err, AppError::AgentSession);
+    assert_eq!(err, AppError::AgentSession { instead: "up" });
     Ok(())
 }
 
@@ -191,7 +197,7 @@ fn execute_refuses_a_detected_agent_session_without_a_write() -> TestResult {
 
     let err = refused_without_a_write(&world, &run, |_| {})?;
 
-    assert_eq!(err, AppError::AgentSession);
+    assert_eq!(err, AppError::AgentSession { instead: "up" });
     Ok(())
 }
 
@@ -208,7 +214,7 @@ fn an_agent_cannot_overwrite_the_record_of_a_live_run() -> TestResult {
         r.history = vec![planned("web"), committed("web")];
     })?;
 
-    assert_eq!(err, AppError::AgentSession);
+    assert_eq!(err, AppError::AgentSession { instead: "up" });
     Ok(())
 }
 
@@ -752,7 +758,7 @@ fn failed_run(world: &World, id: &str, checkout: &str) -> TestResult<DevRunId> {
         r.starter = Some(identity(1));
         r.end = Some((
             Timestamp(5),
-            DevRunEnd::Failed(failure_of(&AppError::AgentSession)),
+            DevRunEnd::Failed(failure_of(&AppError::AgentSession { instead: "up" })),
         ));
     })
 }

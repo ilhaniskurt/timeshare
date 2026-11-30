@@ -44,7 +44,11 @@ pub enum AppError {
         log_tail: Vec<String>,
     },
     NoIdentity(String),
-    AgentSession,
+    /// A `dev` command in an agent session; `instead` is the `timeshare` command that an
+    /// agent uses in its place.
+    AgentSession {
+        instead: &'static str,
+    },
     NotFound(String),
     /// The instance slot is still stopping; the caller may retry soon.
     Busy(String),
@@ -82,7 +86,7 @@ impl AppError {
             Self::Forbidden(_) => 13,
             Self::Readiness { .. } => 14,
             Self::NoIdentity(_) => 15,
-            Self::AgentSession => 16,
+            Self::AgentSession { .. } => 16,
             Self::NotFound(_) => 17,
             Self::Busy(_) => 18,
             Self::StateSchema { .. } => 19,
@@ -106,7 +110,7 @@ impl AppError {
             Self::Forbidden(_) => "forbidden",
             Self::Readiness { .. } => "readiness_failed",
             Self::NoIdentity(_) => "no_identity",
-            Self::AgentSession => "agent_session",
+            Self::AgentSession { .. } => "agent_session",
             Self::NotFound(_) => "not_found",
             Self::Busy(_) => "busy",
             Self::StateSchema { .. } => "state_schema",
@@ -148,6 +152,9 @@ impl AppError {
 
     /// Commands that would get past this error, without duplicates, in report order.
     pub fn hint_commands(&self) -> Vec<String> {
+        if let Self::AgentSession { instead } = self {
+            return vec![format!("timeshare {instead}")];
+        }
         if let Self::TakeRefused {
             service,
             cap,
@@ -254,7 +261,10 @@ impl fmt::Display for AppError {
                 service.0,
                 outcome_text(*outcome)
             ),
-            Self::AgentSession => f.write_str("`dev` cannot run inside an agent session"),
+            Self::AgentSession { instead } => write!(
+                f,
+                "`dev` cannot run inside an agent session; use `timeshare {instead}`"
+            ),
         }
     }
 }
@@ -394,7 +404,11 @@ mod tests {
                 "readiness_failed",
             ),
             (AppError::NoIdentity("x".into()), 15, "no_identity"),
-            (AppError::AgentSession, 16, "agent_session"),
+            (
+                AppError::AgentSession { instead: "up" },
+                16,
+                "agent_session",
+            ),
             (AppError::NotFound("x".into()), 17, "not_found"),
             (AppError::Busy("x".into()), 18, "busy"),
             (
@@ -438,7 +452,14 @@ mod tests {
             err.hint_commands(),
             vec!["timeshare up web --shared", "timeshare up web --here"]
         );
-        assert_eq!(AppError::AgentSession.hint_commands(), Vec::<String>::new());
+        assert_eq!(
+            AppError::AgentSession { instead: "leave" }.hint_commands(),
+            vec!["timeshare leave"]
+        );
+        assert_eq!(
+            AppError::AgentSession { instead: "up" }.to_string(),
+            "`dev` cannot run inside an agent session; use `timeshare up`"
+        );
     }
 
     #[test]

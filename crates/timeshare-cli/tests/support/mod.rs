@@ -11,6 +11,7 @@
     reason = "shared by several test binaries; none uses every item"
 )]
 
+pub(crate) mod detached;
 pub(crate) mod install;
 
 use serde_json::{Value, json};
@@ -556,15 +557,10 @@ impl Drop for Project {
             left = self.processes();
             left.is_empty()
         });
-        // Never leak processes, whatever the assertions say.
-        for pid in &left {
-            let killed = Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status();
-            if let Err(e) = killed {
-                eprintln!("kill -9 {pid}: {e}");
-            }
+        // Never leak processes, whatever the assertions say. Each one dies only while it is
+        // still the process that was seen.
+        for seen in left.iter().filter_map(|pid| detached::Seen::of(*pid)) {
+            seen.kill_now();
         }
         if !std::thread::panicking() {
             assert!(gone, "instance files left: {:?}", self.stored());

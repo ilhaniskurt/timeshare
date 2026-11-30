@@ -43,6 +43,23 @@ fn encode<T: Serialize>(data: &T) -> Result<Value, AppError> {
         .map_err(|e| AppError::Internal(format!("cannot encode the result: {e}")))
 }
 
+/// The envelope of a failure, as the codes and texts name it.
+fn failure_envelope(
+    data: &Value,
+    code: &str,
+    exit_code: u8,
+    message: &str,
+    hints: &[String],
+) -> Value {
+    json!({
+        "ok": false,
+        "code": code,
+        "exit_code": exit_code,
+        "data": data,
+        "error": { "message": message, "hint_commands": hints },
+    })
+}
+
 fn envelope_of(data: &Value, err: Option<&AppError>) -> (Value, Done) {
     let env = match err {
         None => json!({
@@ -52,13 +69,13 @@ fn envelope_of(data: &Value, err: Option<&AppError>) -> (Value, Done) {
             "data": data,
             "error": null,
         }),
-        Some(e) => json!({
-            "ok": false,
-            "code": e.code(),
-            "exit_code": e.exit_code(),
-            "data": data,
-            "error": { "message": e.to_string(), "hint_commands": e.hint_commands() },
-        }),
+        Some(e) => failure_envelope(
+            data,
+            e.code(),
+            e.exit_code(),
+            &e.to_string(),
+            &e.hint_commands(),
+        ),
     };
     (env, Done::of(err))
 }
@@ -137,7 +154,7 @@ pub(crate) fn emit_failed_report<T: Serialize>(
 
 /// Prints the recorded failure of a dev run and returns its exit code. With `json`, the
 /// envelope has the recorded code, exit code, message and hints, and `data`. Else the
-/// recorded text goes to stderr.
+/// recorded text goes to stderr. `data` that cannot be encoded is an internal error.
 pub(crate) fn emit_recorded_failure<T: Serialize>(
     json: bool,
     data: &T,
@@ -148,14 +165,15 @@ pub(crate) fn emit_recorded_failure<T: Serialize>(
         error: Some(AppError::static_code(&failure.code)),
     };
     if json {
-        let data = encode(data).unwrap_or(Value::Null);
-        let env = json!({
-            "ok": false,
-            "code": failure.code,
-            "exit_code": failure.exit_code,
-            "data": data,
-            "error": { "message": failure.message, "hint_commands": failure.hint_commands },
-        });
+        let (env, done) = match encode(data) {
+            Ok(data) => {
+                let (code, exit) = (failure.code.as_str(), failure.exit_code);
+                let env =
+                    failure_envelope(&data, code, exit, &failure.message, &failure.hint_commands);
+                (env, done)
+            }
+            Err(e) => envelope_of(&Value::Null, Some(&e)),
+        };
         return finish(write_stdout(format!("{env}\n").as_bytes()), done);
     }
     let text = failure.text.trim_end_matches('\n');
@@ -164,7 +182,7 @@ pub(crate) fn emit_recorded_failure<T: Serialize>(
 
 /// A reader that went away (a closed pipe) changes nothing: the outcome is the
 /// command's. Any other write error is reported on stderr and fails the command.
-fn finish(written: io::Result<()>, done: Done) -> Done {
+pub(crate) fn finish(written: io::Result<()>, done: Done) -> Done {
     match written {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
             say(&format!("timeshare: cannot write the output: {e}\n"));
@@ -193,14 +211,13 @@ pub(crate) fn write_stderr(bytes: &[u8]) -> io::Result<()> {
     io::stderr().lock().write_all(bytes)
 }
 
-/// One line of progress on stdout, flushed at once. A reader that went away changes
-/// nothing: the command goes on.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "a closed stdout (a pipe) must not stop the wait for a run that goes on without it"
-)]
-pub(crate) fn print_line(text: &str) {
-    let _ = write_stdout(format!("{text}\n").as_bytes());
+/// One line of progress on stdout, flushed at once. A reader that went away (a closed
+/// pipe) is not an error: the run goes on without it. Any other write error is returned.
+pub(crate) fn print_line(text: &str) -> io::Result<()> {
+    match write_stdout(format!("{text}\n").as_bytes()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// A line for the user on stderr, so that stdout stays the command's output.

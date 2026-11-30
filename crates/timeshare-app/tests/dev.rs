@@ -39,7 +39,7 @@ fn dev_down_refused_in_agent_session_exit_16() -> TestResult {
     world.sessions().set_agent_session_detected(true);
 
     let err = expect_err(dev_down(&world.deps(), Path::new(MAIN), None, false))?;
-    assert_eq!(err, AppError::AgentSession);
+    assert_eq!(err, AppError::AgentSession { instead: "leave" });
     assert_eq!(err.exit_code(), 16);
     Ok(())
 }
@@ -50,7 +50,7 @@ fn dev_down_refused_for_an_agent_caller() -> TestResult {
     // The default caller is an agent whose environment the fake does not flag.
     assert_eq!(
         expect_err(dev_down(&world.deps(), Path::new(MAIN), None, false))?,
-        AppError::AgentSession
+        AppError::AgentSession { instead: "leave" }
     );
     Ok(())
 }
@@ -64,7 +64,7 @@ fn dev_down_refused_before_touching_store() -> TestResult {
 
     assert_eq!(
         expect_err(dev_down(&world.deps(), Path::new(MAIN), None, true))?,
-        AppError::AgentSession
+        AppError::AgentSession { instead: "leave" }
     );
 
     // The failure is still queued: nothing read the store.

@@ -5,16 +5,11 @@ use super::Ctx;
 use super::dev_text::{UpLines, down_text, down_view, run_view};
 use super::up::up_error_text;
 use crate::args::{DevAction, DevArgs};
-use crate::output::{Done, emit_recorded_failure, error_text, print_line};
+use crate::output::{Done, emit_recorded_failure, error_text, finish, print_line};
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::dev::dev_down;
 use timeshare_app::usecases::dev_run::{begin_dev_run, follow_dev_run};
-use timeshare_domain::dev_run::DevRunEnd;
-
-const UP_REFUSAL: &str =
-    "timeshare dev up is for the developer's terminal; agents use timeshare up\n";
-const DOWN_REFUSAL: &str =
-    "timeshare dev down is for the developer's terminal; agents use timeshare leave\n";
+use timeshare_domain::dev_run::{DevRunEnd, DevRunRecord};
 
 pub(super) fn run(ctx: &Ctx, args: DevArgs) -> Done {
     match args.action {
@@ -28,30 +23,49 @@ pub(super) fn run(ctx: &Ctx, args: DevArgs) -> Done {
 fn up(ctx: &Ctx, profile: Option<&str>) -> Done {
     let run = match begin_dev_run(&ctx.deps, &ctx.cwd, profile) {
         Ok(run) => run,
-        Err(e) => return fail(ctx, &e, |e| refusal_or(e, UP_REFUSAL, up_error_text)),
+        Err(e) => return fail(ctx, &e, up_error_text),
     };
     let mut lines = UpLines::new();
+    let mut written = Ok(());
+    let mut print = |texts: Vec<String>| {
+        for text in texts {
+            if written.is_ok() {
+                written = print_line(&text);
+            }
+        }
+    };
     let followed = follow_dev_run(&ctx.deps, &run, &mut |line| {
         if !ctx.json {
-            lines.push(line).iter().for_each(|text| print_line(text));
+            print(lines.push(line));
         }
     });
     if !ctx.json {
-        lines.finish().iter().for_each(|text| print_line(text));
+        print(lines.finish());
     }
-    let record = match followed {
-        Ok(record) => record,
-        Err(e) => return fail(ctx, &e, error_text),
+    let done = match followed {
+        Ok(record) => ended(ctx, &record),
+        Err(e) => fail(ctx, &e, error_text),
     };
-    match &record.end {
-        Some((_, DevRunEnd::Failed(failure))) => {
-            emit_recorded_failure(ctx.json, &run_view(&record), failure)
+    finish(written, done)
+}
+
+/// What the finished `record` says: its services, its recorded failure, or a cancel.
+fn ended(ctx: &Ctx, record: &DevRunRecord) -> Done {
+    match end_of(record) {
+        Ok(DevRunEnd::Succeeded) => ctx.emit(&Ok(run_view(record)), |_| String::new()),
+        Ok(DevRunEnd::Failed(failure)) => {
+            emit_recorded_failure(ctx.json, &run_view(record), failure)
         }
-        Some((_, DevRunEnd::Cancelled)) => fail(ctx, &AppError::Cancelled, error_text),
-        Some((_, DevRunEnd::Succeeded)) | None => {
-            ctx.emit(&Ok(run_view(&record)), |_| String::new())
-        }
+        Ok(DevRunEnd::Cancelled) => fail(ctx, &AppError::Cancelled, error_text),
+        Err(e) => fail(ctx, &e, error_text),
     }
+}
+
+/// How the run ended. A record with no end is an internal error, never a success.
+fn end_of(record: &DevRunRecord) -> Result<&DevRunEnd, AppError> {
+    record.end.as_ref().map(|(_, end)| end).ok_or_else(|| {
+        AppError::Internal(format!("dev run {} ended without a result", record.id.0))
+    })
 }
 
 fn fail(ctx: &Ctx, e: &AppError, human: fn(&AppError) -> String) -> Done {
@@ -60,16 +74,33 @@ fn fail(ctx: &Ctx, e: &AppError, human: fn(&AppError) -> String) -> Done {
 
 fn down(ctx: &Ctx, profile: Option<&str>, all: bool) -> Done {
     let result = dev_down(&ctx.deps, &ctx.cwd, profile, all).map(|r| down_view(&r));
-    ctx.emit_with(&result, down_text, |e| {
-        refusal_or(e, DOWN_REFUSAL, error_text)
-    })
+    ctx.emit(&result, down_text)
 }
 
-/// The agent refusal as `refusal`; any other error as `other` renders it.
-fn refusal_or(e: &AppError, refusal: &str, other: fn(&AppError) -> String) -> String {
-    if matches!(e, AppError::AgentSession) {
-        refusal.to_owned()
-    } else {
-        other(e)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timeshare_app::testing::{TestResult, dev_run};
+    use timeshare_domain::time::Timestamp;
+
+    #[test]
+    fn a_record_without_an_end_is_an_internal_error() -> TestResult {
+        let record = dev_run("run-1", "demo-0123abcd", Timestamp(1));
+        let err = end_of(&record)
+            .err()
+            .ok_or("a run with no end has an end")?;
+        assert_eq!(
+            err,
+            AppError::Internal("dev run run-1 ended without a result".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_with_an_end_gives_it() -> TestResult {
+        let mut record = dev_run("run-1", "demo-0123abcd", Timestamp(1));
+        record.end = Some((Timestamp(2), DevRunEnd::Cancelled));
+        assert_eq!(end_of(&record)?, &DevRunEnd::Cancelled);
+        Ok(())
     }
 }

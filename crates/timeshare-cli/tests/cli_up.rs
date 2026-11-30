@@ -6,14 +6,13 @@ use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{Command, Output};
 use std::time::Duration;
+use support::detached::{Detached, Mode, Seen};
 use support::{alive, try_wait_for, wait_for};
 use tempfile::TempDir;
 use timeshare_app::ports::dev_runs::DevRunStore;
-use timeshare_app::ports::store::StateStore;
 use timeshare_app::ports::telemetry::TelemetryStore;
 use timeshare_app::testing::{self, TestResult};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunRecord, DevRunStep};
@@ -22,7 +21,7 @@ use timeshare_domain::instance::Instance;
 use timeshare_domain::session::SessionKey;
 use timeshare_domain::telemetry::Tally;
 use timeshare_domain::time::Timestamp;
-use timeshare_infra::{JsonDevRunStore, JsonStateStore, JsonTelemetryStore};
+use timeshare_infra::{JsonDevRunStore, JsonTelemetryStore};
 
 const CONFIG: &str = r#"name = "demo"
 
@@ -37,76 +36,34 @@ const WAIT: Duration = Duration::from_secs(20);
 /// Longer than a readiness timeout (30 s) plus the wait of `up` (5 s).
 const RUN_WAIT: Duration = Duration::from_secs(60);
 
-/// `python3 -c DETACH <dir> <argv…>`: forks, and the parent exits at once. The child
-/// waits until it is re-parented, runs argv with stdout and stderr in `<dir>`, then
-/// writes the exit code to `<dir>/code`. A test run under Claude Code would otherwise
-/// give every call the same anchor (the `claude` ancestor), so that two sessions would
-/// be one.
-const DETACH: &str = r#"
-import os, subprocess, sys, time
-d, argv = sys.argv[1], sys.argv[2:]
-parent = os.getpid()
-if os.fork():
-    os._exit(0)
-while os.getppid() == parent:
-    time.sleep(0.005)
-with open(d + "/stdout", "wb") as o, open(d + "/stderr", "wb") as e:
-    rc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=o, stderr=e).returncode
-with open(d + "/code.tmp", "w") as c:
-    c.write(str(rc))
-os.rename(d + "/code.tmp", d + "/code")
-"#;
-
-/// A state dir, a git repo with the config, and a port range of its own. Dropping it
-/// force-stops `api`, waits for the instance file to go, and checks that no python
-/// server of this test is left (also when the test panicked).
+/// A state dir, a git repo with the config, and a port range of its own (see
+/// [`Detached`]; dropping it force-stops `api` and checks that no server is left).
 struct World {
-    state: TempDir,
-    repo: TempDir,
-    home: TempDir,
-    ports: support::PortRange,
+    inner: Detached,
+}
+
+impl std::ops::Deref for World {
+    type Target = Detached;
+
+    fn deref(&self) -> &Detached {
+        &self.inner
+    }
 }
 
 impl World {
     #[track_caller]
     fn new() -> TestResult<Self> {
-        let test = std::thread::current().name().unwrap_or("main").to_owned();
         Ok(Self {
-            state: TempDir::new()?,
-            repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), CONFIG)?))?,
-            home: TempDir::new()?,
-            ports: support::port_range(&test)?,
+            inner: Detached::new(CONFIG, &["http.server"])?,
         })
     }
 
     /// The binary as agent `session`, with a clean environment. It runs detached (see
-    /// [`DETACH`]), so that a `claude` process above the test run is not its anchor.
+    /// `support::detached`), so that a `claude` process above the test run is not its
+    /// anchor.
     fn cmd(&self, session: &str, args: &[&str], out: &Path) -> Command {
-        let mut cmd = self.launcher(args, out);
+        let mut cmd = self.inner.command(Mode::Plain, args, out);
         cmd.env("TIMESHARE_SESSION", session);
-        cmd
-    }
-
-    /// [`World::cmd`] for a caller without a session: a human, because [`DETACH`] also
-    /// takes the command out from under any `claude` ancestor.
-    fn launcher(&self, args: &[&str], out: &Path) -> Command {
-        let mut cmd = support::launch(
-            "python3",
-            self.home.path(),
-            self.state.path(),
-            self.repo.path(),
-            &support::host_path(),
-        );
-        cmd.args(["-I", "-c", DETACH])
-            .arg(out)
-            .arg(support::BIN)
-            .args(args)
-            .env(
-                "TIMESHARE_PORT_RANGE",
-                format!("{}-{}", self.ports.first, self.ports.last),
-            )
-            .env("TIMESHARE_HOLDER_CHECK_MS", "200")
-            .env("TIMESHARE_STOP_GRACE_MS", "1000");
         cmd
     }
 
@@ -118,12 +75,9 @@ impl World {
             .ok_or_else(|| format!("{args:?} did not finish"))?)
     }
 
-    /// `None` when the launcher failed or the command did not finish in time. It does
-    /// not panic, so that `Drop` can use it.
+    /// `None` when the launcher failed or the command did not finish in time.
     fn try_run_human(&self, args: &[&str]) -> Option<Output> {
-        let dir = TempDir::new_in(self.home.path()).ok()?;
-        let launched = self.launcher(args, dir.path()).status().ok()?;
-        finish(&dir).filter(|_| launched.success())
+        self.inner.try_run(None, args)
     }
 
     /// Writes the record of an unstarted dev run of the default profile in `cwd`.
@@ -184,18 +138,6 @@ impl World {
     }
 
     #[track_caller]
-    fn instances(&self) -> TestResult<Vec<Instance>> {
-        Ok(JsonStateStore::new(self.state.path().to_path_buf()).instances()?)
-    }
-
-    /// The instances, or none when the store cannot be read: `Drop` must not panic.
-    fn stored(&self) -> Vec<Instance> {
-        JsonStateStore::new(self.state.path().to_path_buf())
-            .instances()
-            .unwrap_or_default()
-    }
-
-    #[track_caller]
     fn api(&self) -> TestResult<Instance> {
         let mut all = self.instances()?;
         assert_eq!(all.len(), 1, "{all:?}");
@@ -212,91 +154,16 @@ impl World {
             .to_owned())
     }
 
-    /// Pids of the python servers of this test: on a port of its range, and with its
-    /// state dir in the environment.
+    /// Pids of the python servers of this test.
     fn servers(&self) -> Vec<u32> {
-        let marker = format!("TIMESHARE_STATE_DIR={}", self.state.path().display());
-        let mut found = Vec::new();
-        let Ok(proc) = fs::read_dir("/proc") else {
-            return found;
-        };
-        for entry in proc.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let argv: Vec<String> = raw
-                .split(|b| *b == 0)
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect();
-            let ours = argv.iter().any(|a| a == "http.server")
-                && argv.iter().any(|a| {
-                    a.parse::<u16>()
-                        .is_ok_and(|p| (self.ports.first..=self.ports.last).contains(&p))
-                });
-            let ours = ours
-                && fs::read(entry.path().join("environ"))
-                    .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == marker.as_bytes()));
-            if ours && alive(pid) {
-                found.push(pid);
-            }
-        }
-        found
+        self.inner.servers().iter().map(Seen::pid).collect()
     }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let supervisors: Vec<u32> = self
-            .stored()
-            .iter()
-            .filter_map(|i| i.supervisor.as_ref().map(|s| s.pid))
-            .collect();
-        let held_by_human = self.stored().iter().any(|i| {
-            i.holders
-                .iter()
-                .any(|c| matches!(c.session, SessionKey::Human { .. }))
-        });
-        if held_by_human {
-            // An agent cannot stop an instance that a human holds.
-            let _ = self.try_run_human(&["dev", "down", "--all"]);
-        }
-        let _ = self.try_run("sess-ab12", &["stop", "api", "--force"]);
-        let gone = wait_until(|| self.stored().is_empty());
-        let servers = wait_for_servers_to_end(self);
-        // Never leak processes, whatever the assertions say.
-        for pid in servers.iter().chain(&supervisors).filter(|p| alive(**p)) {
-            if let Err(e) = Command::new("kill").args(["-9", &pid.to_string()]).status() {
-                eprintln!("kill -9 {pid}: {e}");
-            }
-        }
-        if !std::thread::panicking() {
-            assert!(gone, "the instance file is still there");
-            assert!(servers.is_empty(), "python servers left: {servers:?}");
-        }
-    }
-}
-
-fn wait_for_servers_to_end(world: &World) -> Vec<u32> {
-    wait_until(|| world.servers().is_empty());
-    world.servers()
 }
 
 /// The output of a command that [`World::start`] started. `None` when it does not finish
 /// in time.
 fn finish(dir: &TempDir) -> Option<Output> {
-    let code = dir.path().join("code");
-    if !wait_for(RUN_WAIT, || code.exists()) {
-        return None;
-    }
-    let code: i32 = fs::read_to_string(code).ok()?.trim().parse().ok()?;
-    Some(Output {
-        status: ExitStatus::from_raw(code << 8),
-        stdout: fs::read(dir.path().join("stdout")).ok()?,
-        stderr: fs::read(dir.path().join("stderr")).ok()?,
-    })
+    support::detached::finish(dir.path(), RUN_WAIT)
 }
 
 fn wait_until(f: impl FnMut() -> bool) -> bool {

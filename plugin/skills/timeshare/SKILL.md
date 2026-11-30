@@ -147,7 +147,7 @@ primary checkout, not your change.
 | 13 | `forbidden` | Not a holder, human-held, needs `--force` | Do not force; rule 10 |
 | 14 | `readiness_failed` | Timed out or exited before ready | `timeshare logs <svc> -n 50` |
 | 15 | `no_identity` | No caller identity | Set `TIMESHARE_SESSION` or use `--session` |
-| 16 | `agent_session` | `dev` refused in an agent session | Use `up` |
+| 16 | `agent_session` | `dev` refused in an agent session | Use `up` for `dev up`, and `leave` for `dev down` |
 | 17 | `not_found` | Instance or service not found | Check `timeshare ls` and the config |
 | 18 | `busy` | This checkout's slot is still stopping | Run the same command again in a few seconds |
 | 19 | `state_schema` | A state file has another schema version than this binary | Tell the user; stop the instances with the binary that started them, or the user runs `timeshare update` |

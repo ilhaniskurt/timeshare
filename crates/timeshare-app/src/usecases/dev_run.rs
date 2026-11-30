@@ -81,7 +81,7 @@ pub fn profiles(loaded: &LoadedConfig) -> Vec<ProfileView> {
 /// store before the spawn. A spawn that fails ends the record as failed and returns the
 /// spawn error, even when that end cannot be written.
 pub fn begin_dev_run(deps: &Deps, cwd: &Path, profile: Option<&str>) -> Result<DevRun, AppError> {
-    let caller = human_caller(deps)?;
+    let caller = human_caller(deps, "up")?;
     let name = profile.unwrap_or(DEFAULT_PROFILE);
     let (loaded, project) = load_project(deps, cwd)?;
     let chosen = find_profile(&loaded, name)?;
@@ -262,7 +262,7 @@ pub fn execute_dev_run(
 /// writes.
 fn admit(deps: &Deps, record: &DevRunRecord) -> Result<(CallerHint, CallerIdentity), AppError> {
     if deps.sessions.agent_session_detected() {
-        return Err(AppError::AgentSession);
+        return Err(AppError::AgentSession { instead: "up" });
     }
     let hint = CallerHint {
         label: Some(record.label.clone()),
@@ -270,7 +270,7 @@ fn admit(deps: &Deps, record: &DevRunRecord) -> Result<(CallerHint, CallerIdenti
     };
     let caller = deps.sessions.resolve(&hint)?;
     if caller.kind != HolderKind::Human {
-        return Err(AppError::AgentSession);
+        return Err(AppError::AgentSession { instead: "up" });
     }
     Ok((hint, caller))
 }
