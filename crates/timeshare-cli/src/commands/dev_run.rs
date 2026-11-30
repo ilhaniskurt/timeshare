@@ -31,7 +31,7 @@ fn parse(project: &str, id: &str) -> Result<(ProjectId, DevRunId), AppError> {
     Ok((ProjectId(project.to_owned()), id))
 }
 
-/// What the record keeps of a failed run: what the viewer needs to show it as `up` would.
+/// What the record keeps of a failed run: what `dev up` needs to show it as `up` would.
 fn failure_of(e: &AppError) -> DevRunFailure {
     DevRunFailure {
         code: e.code().to_owned(),

@@ -117,6 +117,35 @@ impl AppError {
         }
     }
 
+    /// The static `code` that spells `code`, for a code that was stored as text. A code that
+    /// no variant has is `internal`.
+    pub fn static_code(code: &str) -> &'static str {
+        const CODES: [&str; 18] = [
+            "internal",
+            "cancelled",
+            "usage",
+            "config_error",
+            "mismatch",
+            "capacity_refused",
+            "take_refused",
+            "forbidden",
+            "readiness_failed",
+            "no_identity",
+            "agent_session",
+            "not_found",
+            "busy",
+            "state_schema",
+            "external_failed",
+            "unknown_install",
+            "needs_yes",
+            "source_conflict",
+        ];
+        CODES
+            .into_iter()
+            .find(|known| *known == code)
+            .unwrap_or("internal")
+    }
+
     /// Commands that would get past this error, without duplicates, in report order.
     pub fn hint_commands(&self) -> Vec<String> {
         if let Self::TakeRefused {
@@ -368,10 +397,28 @@ mod tests {
             (AppError::AgentSession, 16, "agent_session"),
             (AppError::NotFound("x".into()), 17, "not_found"),
             (AppError::Busy("x".into()), 18, "busy"),
+            (
+                AppError::StateSchema { found: 9, ours: 1 },
+                19,
+                "state_schema",
+            ),
+            (
+                AppError::External {
+                    tool: "cargo".into(),
+                    message: "x".into(),
+                },
+                20,
+                "external_failed",
+            ),
+            (AppError::UnknownInstall("x".into()), 21, "unknown_install"),
+            (AppError::NeedsYes("x".into()), 22, "needs_yes"),
+            (AppError::SourceConflict("x".into()), 23, "source_conflict"),
         ];
         for (err, exit, code) in cases {
             assert_eq!((err.exit_code(), err.code()), (exit, code), "{err:?}");
+            assert_eq!(AppError::static_code(code), err.code(), "{err:?}");
         }
+        assert_eq!(AppError::static_code("no such code"), "internal");
     }
 
     fn report(name: &str) -> MismatchReport {

@@ -133,7 +133,7 @@ Key notes:
   (`linger`, `max_instances`, `guard`, `inputs`, `preferred_port`) do not count. The group
   names `other` and `config` are reserved.
 - **Profiles.** `[profiles.<name>]` with `services` and `mode` (`here`, `auto` or
-  `shared`) is for the developer command `timeshare dev` (phase 2).
+  `shared`) is for the developer commands `timeshare dev up` and `timeshare dev down`.
 
 ## User config and telemetry
 
@@ -188,8 +188,9 @@ instance shows as "repeat ups" and is left out of the share rate.
 | `timeshare setup cc [--yes] [--force] [--remove\|--status]` | Install the Claude Code plugin (asks first) |
 | `timeshare update [--check] [--binary-only\|--plugin-only] [--yes]` | Update the binary and the plugin from the install source (asks first) |
 | `timeshare mcp` | Run the stdio MCP server (Claude Code starts it) |
-| `timeshare dev [profile]` | Start or join a profile's services and watch their logs in a terminal viewer (humans only; needs a terminal) |
-| `timeshare dev down [profile\|--all]` | Leave the services of a profile (or all of yours), and stop those that no live holder keeps |
+| `timeshare dev up [profile]` | Start or join a profile's services as a human holder: prints one line for each step as it happens and returns when all are ready (humans only; needs no terminal). Ctrl+C ends only the wait, and the start goes on |
+| `timeshare dev down [profile\|--all]` | Cancel an unfinished `dev up`, leave the services of a profile (or all of yours), and stop those that no live holder keeps. Prints one line for each service: stopped, or kept and for whom |
+| `timeshare dev` | Print the help of `dev` |
 
 Global options: `--json`, `--session <ID>`, `--as <LABEL>`.
 

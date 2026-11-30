@@ -32,10 +32,10 @@ env = { API_URL = "{services.api.url}" }
 runtime = "command"
 cmd = ["python3", "-m", "http.server", "{port}"]
 
-[profiles.default]          # `timeshare dev`
+[profiles.default]          # `timeshare dev up`
 services = ["api", "web"]
 mode = "here"               # here | auto | shared (same meaning as `up`)
 
-[profiles.front]            # `timeshare dev front`
+[profiles.front]            # `timeshare dev up front`
 services = ["web"]
 mode = "auto"

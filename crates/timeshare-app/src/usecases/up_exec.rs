@@ -11,7 +11,7 @@ use crate::usecases::claims_view::holder_lines;
 use crate::usecases::launch::{allocate_port, launch_plan};
 use crate::usecases::requests::Requests;
 use crate::usecases::up::{ServiceReport, UpAction, UpReport};
-use crate::usecases::up_observer::{CommittedStep, UpOptions};
+use crate::usecases::up_observer::{CommittedStep, LISTENING_WARNING, UpOptions};
 use crate::usecases::up_plan::{
     PlannedAction, PlannedService, PlannedTake, UpCtx, UpPlan, plan_layer, primary_slot,
 };
@@ -32,7 +32,6 @@ const POLL: Duration = Duration::from_millis(250);
 /// Extra time on top of the runtime's readiness timeout before `up` gives up.
 const GRACE: Duration = Duration::from_secs(5);
 const LOG_TAIL: usize = 20;
-const LISTENING_WARNING: &str = "listening but not answering yet";
 
 /// Everything one execution needs about the caller and the project.
 pub(super) struct Exec<'a> {

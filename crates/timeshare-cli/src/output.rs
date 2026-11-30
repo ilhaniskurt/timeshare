@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::process::ExitCode;
 use timeshare_app::error::AppError;
+use timeshare_domain::dev_run::DevRunFailure;
 
 /// What a command did: its exit code and the code of the error it printed, if any.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,6 +135,33 @@ pub(crate) fn emit_failed_report<T: Serialize>(
     finish(written, Done::failed(err))
 }
 
+/// Prints the recorded failure of a dev run and returns its exit code. With `json`, the
+/// envelope has the recorded code, exit code, message and hints, and `data`. Else the
+/// recorded text goes to stderr.
+pub(crate) fn emit_recorded_failure<T: Serialize>(
+    json: bool,
+    data: &T,
+    failure: &DevRunFailure,
+) -> Done {
+    let done = Done {
+        code: ExitCode::from(failure.exit_code),
+        error: Some(AppError::static_code(&failure.code)),
+    };
+    if json {
+        let data = encode(data).unwrap_or(Value::Null);
+        let env = json!({
+            "ok": false,
+            "code": failure.code,
+            "exit_code": failure.exit_code,
+            "data": data,
+            "error": { "message": failure.message, "hint_commands": failure.hint_commands },
+        });
+        return finish(write_stdout(format!("{env}\n").as_bytes()), done);
+    }
+    let text = failure.text.trim_end_matches('\n');
+    finish(write_stderr(format!("{text}\n").as_bytes()), done)
+}
+
 /// A reader that went away (a closed pipe) changes nothing: the outcome is the
 /// command's. Any other write error is reported on stderr and fails the command.
 fn finish(written: io::Result<()>, done: Done) -> Done {
@@ -163,6 +191,16 @@ pub(crate) fn write_stdout(bytes: &[u8]) -> io::Result<()> {
 /// Writes `bytes` on stderr.
 pub(crate) fn write_stderr(bytes: &[u8]) -> io::Result<()> {
     io::stderr().lock().write_all(bytes)
+}
+
+/// One line of progress on stdout, flushed at once. A reader that went away changes
+/// nothing: the command goes on.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed stdout (a pipe) must not stop the wait for a run that goes on without it"
+)]
+pub(crate) fn print_line(text: &str) {
+    let _ = write_stdout(format!("{text}\n").as_bytes());
 }
 
 /// A line for the user on stderr, so that stdout stays the command's output.

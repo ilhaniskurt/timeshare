@@ -13,7 +13,6 @@ mod runtime;
 mod sessions;
 mod store_events;
 mod telemetry;
-mod terminal;
 
 pub use clock_ids::{FakeClock, FakeIds};
 pub use config_git::{FakeConfig, FakeFingerprinter, FakeGit};
@@ -30,7 +29,6 @@ pub use runtime::FakeRuntime;
 pub use sessions::FakeSessions;
 pub use store_events::{MemEvents, MemStore};
 pub use telemetry::{FakeResourceProbe, MemTelemetry};
-pub use terminal::FakeTerminal;
 pub use timeshare_domain::testing::{
     TestError, TestResult, dev_run, expect_err, instance, session,
 };

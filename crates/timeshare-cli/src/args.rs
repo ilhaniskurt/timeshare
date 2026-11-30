@@ -85,8 +85,8 @@ pub(crate) enum UserCommand {
         #[command(flatten)]
         take: TakeArgs,
     },
-    /// Start your profile's services as a human holder and watch their logs (your
-    /// terminal only; agents use `up`).
+    /// Start or stop your profile's services as a human holder (your terminal only;
+    /// agents use `up` and `leave`).
     Dev(DevArgs),
     /// Run the supervisor of one instance (started by `up`).
     #[command(name = "__supervise", hide = true)]
@@ -350,18 +350,21 @@ impl UpdateArgs {
     }
 }
 
-/// `dev [profile]` and `dev down [profile | --all]`.
+/// `dev up [profile]` and `dev down [profile | --all]`.
 #[derive(Debug, Args)]
-#[command(args_conflicts_with_subcommands = true)]
+#[command(arg_required_else_help = true)]
 pub(crate) struct DevArgs {
     #[command(subcommand)]
-    pub action: Option<DevAction>,
-    /// The profile (`default` when omitted).
-    pub profile: Option<String>,
+    pub action: DevAction,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum DevAction {
+    /// Start or join the services of a profile, and wait until they are ready.
+    Up {
+        /// The profile (`default` when omitted).
+        profile: Option<String>,
+    },
     /// End your human claims; services that nobody else holds stop at once.
     Down {
         /// The profile (`default` when omitted).
@@ -486,41 +489,53 @@ mod tests {
     }
 
     #[test]
-    fn dev_takes_a_profile_or_down() {
+    fn dev_takes_up_or_down() {
         let dev = |argv: &[&str]| {
             let full: Vec<&str> = ["timeshare", "dev"].iter().chain(argv).copied().collect();
             match Cli::try_parse_from(full).map(|c| c.command) {
-                Ok(Command::User(UserCommand::Dev(args))) => Some((args.profile, args.action)),
+                Ok(Command::User(UserCommand::Dev(args))) => Some(args.action),
                 _ => None,
             }
         };
-        assert!(matches!(dev(&[]), Some((None, None))));
-        assert!(matches!(dev(&["front"]), Some((Some(p), None)) if p == "front"));
+        assert!(dev(&[]).is_none());
+        assert!(dev(&["front"]).is_none());
+        assert!(matches!(
+            dev(&["up"]),
+            Some(DevAction::Up { profile: None })
+        ));
+        assert!(matches!(
+            dev(&["up", "front"]),
+            Some(DevAction::Up { profile: Some(p) }) if p == "front"
+        ));
+        assert!(dev(&["up", "front", "back"]).is_none());
         assert!(matches!(
             dev(&["down"]),
-            Some((
-                None,
-                Some(DevAction::Down {
-                    profile: None,
-                    all: false
-                })
-            ))
+            Some(DevAction::Down {
+                profile: None,
+                all: false
+            })
         ));
         assert!(matches!(
             dev(&["down", "front"]),
-            Some((None, Some(DevAction::Down { profile: Some(p), all: false }))) if p == "front"
+            Some(DevAction::Down { profile: Some(p), all: false }) if p == "front"
         ));
         assert!(matches!(
             dev(&["down", "--all"]),
-            Some((
-                None,
-                Some(DevAction::Down {
-                    profile: None,
-                    all: true
-                })
-            ))
+            Some(DevAction::Down {
+                profile: None,
+                all: true
+            })
         ));
         assert!(dev(&["down", "front", "--all"]).is_none());
+    }
+
+    #[test]
+    fn dev_alone_asks_for_its_help() {
+        let err = Cli::try_parse_from(["timeshare", "dev"]).err();
+        assert_eq!(
+            err.map(|e| e.kind()),
+            Some(clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand)
+        );
     }
 
     #[test]

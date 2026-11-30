@@ -10,7 +10,6 @@ use timeshare_app::ports::harness::HarnessRegistry;
 use timeshare_app::ports::install::{InstallProbe, SourceUpdater};
 use timeshare_app::ports::session::env;
 pub(crate) use timeshare_app::ports::session::{CallerMode, EnvSnapshot};
-use timeshare_app::ports::terminal::Terminal;
 use timeshare_app::telemetry::Telemetry;
 use timeshare_infra::{
     CargoGitUpdater, CargoPathUpdater, CargoProbe, ClaudeCodeHarness, CratesIoUpdater, FileLogSink,
@@ -162,11 +161,6 @@ pub(crate) fn state_dir(env: &EnvSnapshot) -> PathBuf {
     platform::user_paths(env).state_home.join("timeshare")
 }
 
-/// The terminal of this process, for the `dev` viewer.
-pub(crate) fn terminal() -> Box<dyn Terminal> {
-    platform::terminal()
-}
-
 #[cfg(target_os = "linux")]
 mod platform {
     use std::path::PathBuf;
@@ -178,7 +172,6 @@ mod platform {
     use timeshare_app::ports::session::{CallerMode, EnvSnapshot, SessionResolver};
     use timeshare_app::ports::store::StateStore;
     use timeshare_app::ports::telemetry::ResourceProbe;
-    use timeshare_app::ports::terminal::Terminal;
     use timeshare_platform_linux::identity::LinuxIdentityProbe;
     use timeshare_platform_linux::install::ProcSelfExe;
     use timeshare_platform_linux::lock::FlockLock;
@@ -187,13 +180,8 @@ mod platform {
     use timeshare_platform_linux::session::LinuxSessionResolver;
     use timeshare_platform_linux::signal::LinuxSignaller;
     use timeshare_platform_linux::spawn::LinuxSpawner;
-    use timeshare_platform_linux::terminal::LinuxTerminal;
 
     pub(super) const NAME: &str = "linux";
-
-    pub(super) fn terminal() -> Box<dyn Terminal> {
-        Box::new(LinuxTerminal::new())
-    }
 
     pub(super) fn current_exe() -> Arc<dyn CurrentExe> {
         Arc::new(ProcSelfExe)

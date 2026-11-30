@@ -1,4 +1,4 @@
-//! `timeshare dev`: attach a human to a profile, follow a log, and detach with `dev down`.
+//! `timeshare dev down`, and the follower of a log.
 
 use crate::config::Profile;
 use crate::deps::Deps;
@@ -11,8 +11,6 @@ use crate::usecases::claims_view::{
 };
 use crate::usecases::dev_run::cancel_dev_runs;
 use crate::usecases::stop::request_stop;
-use crate::usecases::take::Take;
-use crate::usecases::up::{UpRequest, up};
 use std::collections::BTreeSet;
 use std::path::Path;
 use timeshare_domain::ids::{InstanceId, ServiceName};
@@ -24,48 +22,6 @@ use timeshare_domain::time::Timestamp;
 /// The profile `dev` uses when none is named.
 pub(crate) const DEFAULT_PROFILE: &str = "default";
 
-/// What `dev_attach` started or joined.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DevSession {
-    pub profile: String,
-    /// Service, instance and URL, dependencies first.
-    pub services: Vec<(ServiceName, InstanceId, String)>,
-}
-
-/// Starts or joins the services of `profile` (default `"default"`) as the human caller.
-///
-/// It runs `up` with the profile's services and mode, so resolution, readiness and every
-/// `up` error (a fingerprint mismatch, for one) come back unchanged. A config without
-/// any profile gives `"default"` all enabled services in mode `Here`. An agent session
-/// is refused with `AgentSession` before anything is read. The human session is touched,
-/// which renews the 12 hour claim expiry.
-pub fn dev_attach(deps: &Deps, cwd: &Path, profile: Option<&str>) -> Result<DevSession, AppError> {
-    let caller = human_caller(deps)?;
-    let name = profile.unwrap_or(DEFAULT_PROFILE);
-    let (loaded, _) = load_project(deps, cwd)?;
-    let chosen = find_profile(&loaded, name)?;
-    let req = UpRequest {
-        cwd: cwd.to_path_buf(),
-        services: chosen.services,
-        mode: chosen.mode,
-        shared_deps: false,
-        take: Take::default(),
-        note: None,
-        hint: CallerHint::default(),
-    };
-    let report = up(deps, &req)?;
-    let now = deps.clock.now();
-    touch_session(deps, &caller, now)?;
-    Ok(DevSession {
-        profile: name.to_owned(),
-        services: report
-            .services
-            .into_iter()
-            .map(|s| (s.service, s.instance, s.url))
-            .collect(),
-    })
-}
-
 /// Follows an instance's log from a byte offset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailLog {
@@ -74,19 +30,6 @@ pub struct TailLog {
 }
 
 impl TailLog {
-    /// The last `lines` lines, lossily decoded and newline-terminated, and a follower that
-    /// continues after them. A line still being written may arrive split between the
-    /// replay and the first poll.
-    pub fn replay(deps: &Deps, id: &InstanceId, lines: usize) -> Result<(Vec<u8>, Self), AppError> {
-        let follower = Self::from_end(deps, id)?;
-        let mut bytes = Vec::new();
-        for line in deps.logs.tail(id, lines)? {
-            bytes.extend_from_slice(line.as_bytes());
-            bytes.push(b'\n');
-        }
-        Ok((bytes, follower))
-    }
-
     /// A follower that starts at the current end of the log. Make it before reading a
     /// tail: a line written in between is then shown twice, not lost.
     pub fn from_end(deps: &Deps, id: &InstanceId) -> Result<Self, AppError> {

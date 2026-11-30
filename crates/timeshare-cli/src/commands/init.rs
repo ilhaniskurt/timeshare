@@ -51,12 +51,12 @@ env = { API_URL = "{services.api.url}" }   # templates name other services' valu
 runtime = "command"
 cmd = ["python3", "-m", "http.server", "{port}"]   # argv, no shell; {port} is the port
 
-# Profiles for `timeshare dev`.
-[profiles.default]          # `timeshare dev`
+# Profiles for `timeshare dev up`.
+[profiles.default]          # `timeshare dev up`
 services = ["api", "web"]
 mode = "here"               # here | auto | shared (same meaning as `up`)
 
-[profiles.front]            # `timeshare dev front`
+[profiles.front]            # `timeshare dev up front`
 services = ["web"]
 mode = "auto"
 "#;

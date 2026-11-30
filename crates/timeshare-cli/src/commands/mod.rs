@@ -3,6 +3,7 @@
 mod confirm;
 mod dev;
 mod dev_run;
+mod dev_text;
 pub(crate) mod doctor;
 pub(crate) mod events;
 pub(crate) mod hold;

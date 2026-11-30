@@ -380,6 +380,22 @@ impl Project {
         })
     }
 
+    /// Starts `args` as a human in the primary checkout and returns at once. Its stdout
+    /// and stderr are the files `stdout` and `stderr` of the returned dir. The child is
+    /// killed when it drops.
+    #[track_caller]
+    pub(crate) fn spawn_human(&self, args: &[&str]) -> TestResult<(KillOnDrop, TempDir)> {
+        let out = TempDir::new_in(self.home.path())?;
+        let child = self
+            .command(None, &self.root())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(File::create(out.path().join("stdout"))?)
+            .stderr(File::create(out.path().join("stderr"))?)
+            .spawn()?;
+        Ok((KillOnDrop(child), out))
+    }
+
     /// Runs `args` as `session` in `dir`.
     #[track_caller]
     pub(crate) fn run_in(

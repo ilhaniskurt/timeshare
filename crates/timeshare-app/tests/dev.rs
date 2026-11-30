@@ -1,19 +1,18 @@
 #![cfg(feature = "testing")]
-//! `dev`: attach a human to a profile, follow a log, and `dev down`.
+//! `dev down`, and the follower of a log.
 
 mod common;
 
 use common::{
-    MAIN, WT, answer, as_human, hold, human_claims, human_key, identity, name, project, running,
-    svc, wait_for_lock_waiters, with_profile, world,
+    MAIN, WT, as_human, hold, human_claims, human_key, identity, name, project, running, svc,
+    wait_for_lock_waiters, with_profile, world,
 };
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::process::SignalError;
 use timeshare_app::ports::store::{StateStore, StoreError, SupervisorRequest};
 use timeshare_app::testing::{self, TestResult, World, expect_err};
-use timeshare_app::usecases::dev::{DevSession, DownReport, TailLog, dev_attach, dev_down};
+use timeshare_app::usecases::dev::{DownReport, TailLog, dev_down};
 use timeshare_app::usecases::dev_run::begin_dev_run;
 use timeshare_domain::claim::Claim;
 use timeshare_domain::dev_run::DevRunId;
@@ -23,10 +22,6 @@ use timeshare_domain::instance::{Instance, InstanceState, StopReason};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
-
-fn attach(world: &World, profile: Option<&str>) -> Result<DevSession, AppError> {
-    dev_attach(&world.deps(), Path::new(MAIN), profile)
-}
 
 fn down(world: &World, profile: Option<&str>, all: bool) -> Result<Vec<InstanceId>, AppError> {
     let report = dev_down(&world.deps(), Path::new(MAIN), profile, all)?;
@@ -39,13 +34,20 @@ fn stopped_ids(report: &DownReport) -> Vec<InstanceId> {
 }
 
 #[test]
-fn dev_refused_in_agent_session_exit_16() -> TestResult {
+fn dev_down_refused_in_agent_session_exit_16() -> TestResult {
     let world = world(&[svc("web")], &[]);
     world.sessions().set_agent_session_detected(true);
 
-    let err = expect_err(attach(&world, None))?;
+    let err = expect_err(dev_down(&world.deps(), Path::new(MAIN), None, false))?;
     assert_eq!(err, AppError::AgentSession);
     assert_eq!(err.exit_code(), 16);
+    Ok(())
+}
+
+#[test]
+fn dev_down_refused_for_an_agent_caller() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    // The default caller is an agent whose environment the fake does not flag.
     assert_eq!(
         expect_err(dev_down(&world.deps(), Path::new(MAIN), None, false))?,
         AppError::AgentSession
@@ -54,21 +56,12 @@ fn dev_refused_in_agent_session_exit_16() -> TestResult {
 }
 
 #[test]
-fn dev_refused_for_an_agent_caller() -> TestResult {
-    let world = world(&[svc("web")], &[]);
-    // The default caller is an agent whose environment the fake does not flag.
-    assert_eq!(expect_err(attach(&world, None))?, AppError::AgentSession);
-    Ok(())
-}
-
-#[test]
-fn dev_refused_before_touching_store() -> TestResult {
+fn dev_down_refused_before_touching_store() -> TestResult {
     let world = world(&[svc("web")], &[]);
     as_human(&world);
     world.sessions().set_agent_session_detected(true);
     world.store().fail_next(StoreError::Io("boom".into()));
 
-    assert_eq!(expect_err(attach(&world, None))?, AppError::AgentSession);
     assert_eq!(
         expect_err(dev_down(&world.deps(), Path::new(MAIN), None, true))?,
         AppError::AgentSession
@@ -80,92 +73,7 @@ fn dev_refused_before_touching_store() -> TestResult {
 }
 
 #[test]
-fn dev_default_profile_here_creates_human_claim() -> TestResult {
-    let world = world(&[svc("web"), svc("api")], &[]);
-    as_human(&world);
-    let played = answer(&world);
-
-    let dev = attach(&world, None)?;
-
-    assert_eq!(dev.profile, "default");
-    let names: Vec<_> = dev.services.iter().map(|(s, ..)| s.0.as_str()).collect();
-    assert_eq!(names.len(), 2);
-    assert!(names.contains(&"web") && names.contains(&"api"));
-    for (_, id, url) in &dev.services {
-        let inst = world.stored(id)?;
-        assert_eq!(inst.key.checkout, Path::new(MAIN));
-        assert_eq!(&inst.url, url);
-        let holders: Vec<_> = inst.holders.iter().map(|c| c.session.clone()).collect();
-        assert_eq!(holders, vec![human_key()]);
-    }
-    let session = world
-        .store()
-        .session(&human_key())?
-        .ok_or("no stored session")?;
-    assert_eq!(session.kind, HolderKind::Human);
-    played.check()
-}
-
-#[test]
-fn dev_named_profile_starts_only_its_services() -> TestResult {
-    let world = world(&[svc("web"), svc("api")], &[]);
-    with_profile(&world, "front", &["web"], Mode::Here)?;
-    as_human(&world);
-    let played = answer(&world);
-
-    let dev = attach(&world, Some("front"))?;
-
-    assert_eq!(dev.profile, "front");
-    let names: Vec<_> = dev.services.iter().map(|(s, ..)| s.clone()).collect();
-    assert_eq!(names, vec![name("web")]);
-    assert_eq!(world.store().instances()?.len(), 1);
-    played.check()
-}
-
-#[test]
-fn dev_reattach_reuses_claim() -> TestResult {
-    let world = world(&[svc("web")], &[]);
-    as_human(&world);
-    let played = answer(&world);
-    let first = attach(&world, None)?;
-    let later = world.deps().clock.now().plus(Duration::from_secs(3600));
-    world.clock().set(later);
-
-    let second = attach(&world, None)?;
-
-    assert_eq!(second, first);
-    let id = &first.services[0].1;
-    assert_eq!(world.stored(id)?.holders.len(), 1);
-    assert_eq!(world.store().instances()?.len(), 1);
-    // The attach renews the 12 hour expiry.
-    let session = world
-        .store()
-        .session(&human_key())?
-        .ok_or("no stored session")?;
-    assert_eq!(session.last_command_at, later);
-    played.check()
-}
-
-#[test]
-fn missing_profile_is_not_found() -> TestResult {
-    let world = world(&[svc("web")], &[]);
-    with_profile(&world, "front", &["web"], Mode::Here)?;
-    as_human(&world);
-
-    let err = expect_err(attach(&world, Some("nope")))?;
-    assert_eq!(err, AppError::NotFound("profile 'nope'".into()));
-    assert_eq!(err.exit_code(), 17);
-    // Once any profile is declared, "default" must be one of them.
-    assert_eq!(
-        expect_err(attach(&world, None))?,
-        AppError::NotFound("profile 'default'".into())
-    );
-    assert_eq!(world.store().instances()?, Vec::<Instance>::new());
-    Ok(())
-}
-
-#[test]
-fn tail_replays_then_follows() -> TestResult {
+fn tail_follows_from_the_end() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let id = running(&world, "web", MAIN, 1000)?.id;
     for line in ["one", "two", "three"] {
@@ -173,8 +81,7 @@ fn tail_replays_then_follows() -> TestResult {
     }
     let deps = world.deps();
 
-    let (replayed, mut tail) = TailLog::replay(&deps, &id, 2)?;
-    assert_eq!(replayed, b"two\nthree\n");
+    let mut tail = TailLog::from_end(&deps, &id)?;
     assert_eq!(tail.poll(&deps)?, b"");
 
     world.logs().append(&id, "four");
@@ -185,11 +92,10 @@ fn tail_replays_then_follows() -> TestResult {
 }
 
 #[test]
-fn tail_replay_of_an_empty_log_is_empty() -> TestResult {
+fn tail_of_an_empty_log_is_empty() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let id = running(&world, "web", MAIN, 1000)?.id;
-    let (replayed, mut tail) = TailLog::replay(&world.deps(), &id, 10)?;
-    assert_eq!(replayed, Vec::<u8>::new());
+    let mut tail = TailLog::from_end(&world.deps(), &id)?;
     assert_eq!(tail.poll(&world.deps())?, Vec::<u8>::new());
     Ok(())
 }
@@ -202,7 +108,7 @@ fn tail_poll_after_rotation_restarts() -> TestResult {
         world.logs().append(&id, line);
     }
     let deps = world.deps();
-    let (_, mut tail) = TailLog::replay(&deps, &id, 3)?;
+    let mut tail = TailLog::from_end(&deps, &id)?;
 
     world.logs().rotate(&id);
     world.logs().append(&id, "new");

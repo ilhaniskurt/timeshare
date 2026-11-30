@@ -19,7 +19,7 @@ line numbers.
 | MCP server and its tools | `crates/timeshare-cli/src/mcp.rs`: `impl TimeshareMcp` (one method per tool), `*Params` structs, `INSTRUCTIONS` |
 | Hook entry (Claude Code hooks) | `crates/timeshare-cli/src/hook.rs`; logic in `timeshare-app/src/usecases/session_hooks.rs` |
 | Supervisor process (`__supervise`) | `crates/timeshare-cli/src/supervise.rs` (tokio edge), logic in `timeshare-app/src/usecases/supervise/` |
-| `dev` viewer | `crates/timeshare-cli/src/dev/` |
+| `dev up` and `dev down` | `crates/timeshare-cli/src/commands/dev.rs` (`up` follows a dev run, see the dev run row), their text and JSON in `commands/dev_text.rs` (`up_line`, `UpLines`, `run_view`, `down_view`, `down_text`); `dev down` is `usecases/dev.rs` `dev_down` |
 | `update` / release download | `crates/timeshare-cli/src/release.rs` (tokio edge), `timeshare-app/src/usecases/update.rs` |
 | Use cases | `crates/timeshare-app/src/usecases/<name>.rs` |
 | Ports (traits) and `Deps` | `crates/timeshare-app/src/ports/`, `crates/timeshare-app/src/deps.rs` (`Deps`, `Settings`) |

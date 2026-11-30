@@ -25,7 +25,7 @@ Tests first (AGENTS.md TDD order): a use-case test against fakes, then a cli tes
 4. **Schema policy.** `schema_policy` in `compose.rs` refuses state files of another schema for
    every command, also a new one. Change it only if the command must run during an upgrade (like
    `doctor` and `update`).
-5. **tokio.** Not allowed outside the four edges (MCP server, `__supervise`, `dev`, `release.rs`).
+5. **tokio.** Not allowed outside the three edges (MCP server, `__supervise`, `release.rs`).
    A command that needs async work goes through one of them or stays blocking.
 
 ## If agents should call it: the MCP tool

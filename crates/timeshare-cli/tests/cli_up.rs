@@ -625,7 +625,7 @@ fn shim_guard_variable_does_not_reach_the_supervisor_or_service() -> TestResult 
     Ok(())
 }
 
-/// `dev up` is not there yet: the test writes the record that it will write.
+/// The starter on its own: the test writes the record that `dev up` writes.
 #[test]
 fn dev_run_starter_runs_the_profile_and_the_human_holds_the_claim() -> TestResult {
     let world = World::new()?;

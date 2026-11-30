@@ -1,12 +1,11 @@
 //! `timeshare`: share dev processes between Claude Code sessions.
 //!
-//! The binary is a thin `main` over [`run`]. The library exists so that tests can drive
-//! the `dev` viewer.
+//! The binary is a thin `main` over [`run`]. The library exists so that tests can reach
+//! the release code.
 
 mod args;
 mod commands;
 mod compose;
-pub mod dev;
 mod hook;
 mod mcp;
 mod output;

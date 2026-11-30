@@ -34,7 +34,7 @@ Keep the skills true to the code:
 | `timeshare-runtimes` | Runtime adapters | domain, app |
 | `timeshare-infra` | State store, config, fingerprinters, other infrastructure adapters | domain, app |
 | `timeshare-platform-linux` | procfs, signals, setsid, flock, bind test | domain, app |
-| `timeshare-cli` | Binary `timeshare`, composition root, MCP server, `dev` viewer | all |
+| `timeshare-cli` | Binary `timeshare`, composition root, MCP server | all |
 
 Rule: dependencies point inward. runtimes, infra and platform-linux never depend on each other. Only `[dependencies]` is checked by `crates/timeshare-cli/tests/architecture.rs`; dev-dependencies may add `timeshare-app` (feature `testing`) to any crate except domain.
 
@@ -47,7 +47,7 @@ Feature `testing` of `timeshare-domain` has `TestResult`, `expect_err` and the `
 
 A new runtime = a new adapter, its `mod` and `register` lines, the regenerated schema and the docs. A new fingerprinter also needs a selection rule in `SelectingFingerprinter`. A new platform needs the `platform` module in `compose.rs` and the signal wiring.
 
-Signals are an exception: the `__supervise` loop and the `dev` viewer receive SIGTERM, SIGINT, SIGHUP (and the supervisor SIGUSR1, SIGCHLD) through `tokio::signal::unix` in `timeshare-cli`, not through a platform port. A new platform also needs that signal wiring in the cli crate.
+Signals are an exception: the `__supervise` loop receives SIGTERM, SIGINT, SIGHUP (and the supervisor SIGUSR1, SIGCHLD) through `tokio::signal::unix` in `timeshare-cli`, not through a platform port. A new platform also needs that signal wiring in the cli crate.
 
 ## Conventions
 
@@ -68,7 +68,7 @@ Signals are an exception: the `__supervise` loop and the `dev` viewer receive SI
   - Do not change a lint level in `Cargo.toml` or a limit in `clippy.toml` without approval.
 - A `Result` that is ignored on purpose goes through a named function for that kind of call. Examples: `output::say`, `Supervisor::note`, `spawn::kill_and_reap`. That function owns the one `#[expect(clippy::let_underscore_must_use, …)]`. A single site has the attribute on its statement.
 - Comments: a `///` on a public item is short. A private item gets a comment (`///` or `//`) only when it states a non-obvious invariant. No comment repeats the name or what the code does.
-- No tokio outside the four edges: the MCP server, the `__supervise` loop, the `dev` viewer, the `update` command (`release.rs`). `crates/timeshare-cli/src/signals.rs` (`StopSignals`) is shared by the `__supervise` loop and the `dev` viewer.
+- No tokio outside the three edges: the MCP server, the `__supervise` loop, the `update` command (`release.rs`). `crates/timeshare-cli/src/signals.rs` (`StopSignals`) is used by the `__supervise` loop.
 - Never signal a process whose identity (pid + start time + boot id) is not proven.
 - Never edit project files; supply values only through argv flags and env.
 

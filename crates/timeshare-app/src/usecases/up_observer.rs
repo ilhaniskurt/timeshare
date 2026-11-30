@@ -5,6 +5,9 @@ use crate::usecases::up::UpAction;
 use timeshare_domain::ids::{InstanceId, ServiceName};
 use timeshare_domain::instance::ReadinessOutcome;
 
+/// The warning of a service that listens but does not answer yet.
+pub const LISTENING_WARNING: &str = "listening but not answering yet";
+
 /// One service after its layer is committed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedStep {
