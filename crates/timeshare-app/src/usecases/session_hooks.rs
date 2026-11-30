@@ -22,7 +22,10 @@ pub fn session_start(
         return Ok(None);
     };
     let now = deps.clock.now();
-    update_session(deps, &caller, now, |s| s.mark_active(now))?;
+    update_session(deps, &caller, now, |s| {
+        s.mark_active(now);
+        s.start_in(cwd);
+    })?;
     #[expect(
         clippy::let_underscore_must_use,
         reason = "the sweep is housekeeping that the next sweep repeats; its failure must not stop the session start"

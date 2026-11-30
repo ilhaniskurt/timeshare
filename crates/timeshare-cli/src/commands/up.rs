@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
+use timeshare_app::usecases::activity::record_work_dir;
 use timeshare_app::usecases::take::Take;
 use timeshare_app::usecases::up::{ServiceReport, UpAction, UpReport, UpRequest, up};
 use timeshare_domain::instance::ReadinessOutcome;
@@ -74,9 +75,24 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
             take,
             note: args.note,
         };
-        view(&ctx.deps, &request(&ctx.call(), &args.services, options))
+        let result = view(&ctx.deps, &request(&ctx.call(), &args.services, options));
+        note_work_dir(&ctx.call(), &result);
+        result
     });
     ctx.emit_with(&result, human, up_error_text)
+}
+
+/// Stores the checkout of `call` as the working directory of the caller's session after an
+/// `up` or `restart` that reached its services: it succeeded, or the instance runs but is
+/// not ready. A failure to store it is dropped: the viewer only loses a hint.
+pub(crate) fn note_work_dir<T>(call: &Call<'_>, result: &Result<T, AppError>) {
+    if result.is_ok() || matches!(result, Err(AppError::Readiness { .. })) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the work dir only tells the viewer where the session works; losing it must not fail the command"
+        )]
+        let _ = record_work_dir(call.deps, call.hint, call.cwd);
+    }
 }
 
 /// What an `up` asks for besides its services.

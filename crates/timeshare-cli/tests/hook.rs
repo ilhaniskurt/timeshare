@@ -632,6 +632,20 @@ fn hook_error_is_logged_to_hook_errors_log() -> TestResult {
 }
 
 #[test]
+fn post_tool_use_stores_cwd() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sess = Sess::new("s-1")?;
+    assert_eq!(world.start(&sess)?.cwd, Some(world.root()?));
+
+    world.hook(&sess, "PostToolUse", world.outside.path(), &json!({}))?;
+
+    let stored = world.session(&sess)?;
+    assert_eq!(stored.cwd.as_deref(), Some(world.outside.path()));
+    assert_eq!(stored.working_dir(), Some(world.outside.path()));
+    Ok(())
+}
+
+#[test]
 fn guard_deny_does_not_record_activity() -> TestResult {
     let world = World::new(Some(CONFIG))?;
     let sess = Sess::new("s-1")?;

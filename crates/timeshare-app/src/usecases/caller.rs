@@ -48,6 +48,8 @@ pub(crate) fn update_session(
         activity: Activity::Active { since: now },
         hold_until: None,
         last_command_at: now,
+        cwd: None,
+        work_dir: None,
     });
     rename(&mut session, caller);
     f(&mut session);

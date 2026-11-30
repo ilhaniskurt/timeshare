@@ -106,6 +106,8 @@ fn placeholder(claim: &Claim) -> Session {
         activity: Activity::Idle { since: claim.since },
         hold_until: None,
         last_command_at: claim.since,
+        cwd: None,
+        work_dir: None,
     }
 }
 

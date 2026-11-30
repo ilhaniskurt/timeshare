@@ -341,16 +341,71 @@ fn kill_now(target: &str) {
     }
 }
 
-#[tokio::test]
-async fn up_with_cwd_uses_that_worktree() -> TestResult {
-    let world = World::new()?;
+/// Adds a git worktree `wt` next to the repo and returns its canonical path.
+#[track_caller]
+fn add_worktree(world: &World) -> TestResult<PathBuf> {
     let worktree = world.home.path().join("wt");
     let dir = worktree.to_str().ok_or("the worktree path is not UTF-8")?;
     support::git(
         world.repo.path(),
         &["worktree", "add", "-q", "-b", "wt", dir],
     )?;
-    let worktree = fs::canonicalize(&worktree)?;
+    Ok(fs::canonicalize(&worktree)?)
+}
+
+/// The one session that the server stored.
+#[track_caller]
+fn only_session(world: &World) -> TestResult<timeshare_domain::session::Session> {
+    let mut sessions = world.store().sessions()?;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    Ok(sessions.remove(0))
+}
+
+#[tokio::test]
+async fn explicit_cwd_of_up_is_the_work_dir() -> TestResult {
+    let world = World::new()?;
+    let worktree = add_worktree(&world)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "mode": "here", "cwd": worktree}),
+    )
+    .await?;
+
+    assert!(!is_error, "{env}");
+    assert_eq!(only_session(&world)?.work_dir, Some(worktree));
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cwd_of_ls_is_not() -> TestResult {
+    let world = World::new()?;
+    let worktree = add_worktree(&world)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+
+    let (is_error, env) = call(&client, "ls", json!({"cwd": worktree})).await?;
+
+    assert!(!is_error, "{env}");
+    assert_eq!(
+        only_session(&world)?.work_dir,
+        None,
+        "an `up` without cwd and an `ls` with one"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_with_cwd_uses_that_worktree() -> TestResult {
+    let world = World::new()?;
+    let worktree = add_worktree(&world)?;
     let client = world.client().await?;
     let _cleanup = KillStarted(&world);
 

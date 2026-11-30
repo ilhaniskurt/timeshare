@@ -159,12 +159,12 @@ fn dispatch(
     let project = cwd.filter(|c| has_config(c));
     // The hook does not resolve a project id, so these facts count globally.
     let count = |fact: Fact| deps.record_outside_project(&[fact]);
-    let active = || record_activity(&deps, &hint, ActivityKind::Active);
+    let active = || record_activity(&deps, &hint, ActivityKind::Active, cwd);
     // The revive message and the unseen events, for any caller with a session record,
     // whatever the cwd: the instances it holds may be in another project. A caller
     // without a record costs one session read.
     let news = || -> Result<Option<String>, AppError> {
-        let Some(tracked) = track_activity(&deps, &hint, ActivityKind::Active)? else {
+        let Some(tracked) = track_activity(&deps, &hint, ActivityKind::Active, cwd)? else {
             return Ok(None);
         };
         let unseen = unseen_context(&deps, &hint)?;
@@ -206,7 +206,7 @@ fn dispatch(
             Ok(active()?.map(|text| context(event, &text)))
         }
         HookEvent::Stop => {
-            record_activity(&deps, &hint, ActivityKind::Idle)?;
+            record_activity(&deps, &hint, ActivityKind::Idle, cwd)?;
             Ok(None)
         }
         HookEvent::SessionEnd => {

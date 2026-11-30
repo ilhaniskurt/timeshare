@@ -130,6 +130,8 @@ fn start_writes_instance_spawns_supervisor_and_waits_ready() -> TestResult {
     assert_eq!(inst.supervisor, Some(identity(1000)));
     assert_eq!(inst.holders.len(), 1);
     assert_eq!(inst.holders[0].session, caller_key());
+    assert_eq!(inst.starter, Some(caller_key()), "set without telemetry");
+    assert_eq!(inst.starter_label.as_deref(), Some("test"));
     assert_eq!(world.spawner().supervisors(), vec![id.clone()]);
     assert_eq!(world.event_kinds(&id), vec![EventKind::Started]);
     assert_eq!(world.lock().ports_count(), 1);

@@ -159,9 +159,12 @@ pub struct Instance {
     /// written before the hash existed; it then never counts as a mismatch.
     #[serde(default)]
     pub config_hash: Option<String>,
-    /// The session that started this instance. Set only when telemetry is on.
+    /// The session that started this instance. `None` in state written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starter: Option<SessionKey>,
+    /// The label of the starter at the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter_label: Option<String>,
     /// Milliseconds from start to the first Ready. Set only when telemetry is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cold_ms: Option<u64>,
@@ -645,6 +648,18 @@ mod tests {
         assert_eq!(read.starter, None);
         assert_eq!(read.cold_ms, None);
         assert_eq!(read.cold_cpu_ms, None);
+        Ok(())
+    }
+
+    #[test]
+    fn instance_without_starter_label_still_reads() -> TestResult {
+        let json = serde_json::to_value(Instance::sample())?;
+        assert!(
+            json.get("starter_label").is_none(),
+            "starter_label is not written when None"
+        );
+        let read: Instance = serde_json::from_value(json)?;
+        assert_eq!(read.starter_label, None);
         Ok(())
     }
 

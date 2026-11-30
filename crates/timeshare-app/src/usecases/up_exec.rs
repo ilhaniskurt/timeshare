@@ -474,7 +474,8 @@ fn start(
         linger_since: None,
         exit_code: None,
         orphan_since: None,
-        starter: deps.telemetry.as_ref().map(|_| ex.key.clone()),
+        starter: Some(ex.key.clone()),
+        starter_label: Some(ex.label.clone()),
         cold_ms: None,
         cold_cpu_ms: None,
     };

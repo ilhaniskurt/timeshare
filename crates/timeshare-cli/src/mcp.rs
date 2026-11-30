@@ -387,6 +387,7 @@ worktree)."
         &self,
         Parameters(mut p): Parameters<UpParams>,
     ) -> Result<CallToolResult, McpError> {
+        let explicit_cwd = p.at.cwd.is_some();
         self.blocking("up", p.at.cwd.take(), move |call| {
             let options = up::UpOptions {
                 mode: match p.mode {
@@ -398,7 +399,11 @@ worktree)."
                 take: Take::parse(&p.take, from_id(p.from.as_deref())?, p.force),
                 note: p.note,
             };
-            up::view(call.deps, &up::request(call, &p.services, options))
+            let result = up::view(call.deps, &up::request(call, &p.services, options));
+            if explicit_cwd {
+                up::note_work_dir(call, &result);
+            }
+            result
         })
         .await
     }
@@ -537,8 +542,13 @@ worktree)."
         &self,
         Parameters(mut p): Parameters<RestartParams>,
     ) -> Result<CallToolResult, McpError> {
+        let explicit_cwd = p.at.cwd.is_some();
         self.blocking("restart", p.at.cwd.take(), move |call| {
-            restart::view(call.deps, &p.request(call.cwd, call.hint)?)
+            let result = restart::view(call.deps, &p.request(call.cwd, call.hint)?);
+            if explicit_cwd {
+                up::note_work_dir(call, &result);
+            }
+            result
         })
         .await
     }

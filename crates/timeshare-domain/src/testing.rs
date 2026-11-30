@@ -84,6 +84,7 @@ pub fn instance(key: InstanceKey, now: Timestamp) -> Instance {
         orphan_since: None,
         config_hash: None,
         starter: None,
+        starter_label: None,
         cold_ms: None,
         cold_cpu_ms: None,
     }
@@ -106,6 +107,8 @@ pub fn session(key: SessionKey, now: Timestamp) -> Session {
         activity: Activity::Active { since: now },
         hold_until: None,
         last_command_at: now,
+        cwd: None,
+        work_dir: None,
     }
 }
 

@@ -1,7 +1,7 @@
 //! `timeshare restart <service> [--take <cap>]… [--from <instance>] [--force]`.
 
 use super::Ctx;
-use super::up::{ServiceView, service_text, up_error_text};
+use super::up::{ServiceView, note_work_dir, service_text, up_error_text};
 use crate::args::TakeArgs;
 use crate::output::Done;
 use timeshare_app::deps::Deps;
@@ -17,7 +17,9 @@ pub(crate) fn run(ctx: &Ctx, service: &str, take: &TakeArgs) -> Done {
             service: ServiceName(service.to_owned()),
             take,
         };
-        view(&ctx.deps, &req)
+        let result = view(&ctx.deps, &req);
+        note_work_dir(&ctx.call(), &result);
+        result
     });
     ctx.emit_with(&result, service_text, up_error_text)
 }
