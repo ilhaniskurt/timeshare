@@ -5,9 +5,11 @@
 //! Contract with the worker (Task 12), besides the one of [`crate::view::log_pane`]:
 //! - `Refresh` is answered by one `View`; at most one is in flight. The snapshot has the
 //!   end offset of the log of every instance of the view (`deps.logs.end_offset`).
-//! - `BeginRun`, `Restart`, `Join` and `LeaveAndQuit` are answered by one `Done` each, in
-//!   the order of the effects of the same kind. `Renew` has no answer.
-//! - `Done(Leave, Ok(text))` quits, and `farewell` has the text for the normal screen.
+//! - `BeginRun`, `Restart`, `Join` and `LeaveAndQuit` are answered by one `Done` each. It
+//!   names the action and the target of the effect (`Effect::target`), and the model removes
+//!   exactly that pending entry, so answers may come in any order. `Renew` has no answer.
+//! - `Done { action: Leave, result: Ok(text), .. }` quits, and `farewell` has the text for
+//!   the normal screen.
 
 use crate::view::actions::Action;
 use crate::view::history::Dir;
@@ -52,7 +54,12 @@ pub(crate) enum Msg {
     View(Result<Snapshot, AppError>),
     Page(InstanceId, PageResult),
     Found(SearchResult),
-    Done(Action, Result<String, AppError>),
+    /// The answer to one action: `target` is the one of `Effect::target`.
+    Done {
+        action: Action,
+        target: String,
+        result: Result<String, AppError>,
+    },
     /// SIGTERM, SIGINT or SIGHUP.
     Stop,
 }
@@ -282,7 +289,11 @@ impl Model {
             Msg::View(result) => self.on_view(result),
             Msg::Page(instance, result) => self.on_page(&instance, result),
             Msg::Found(result) => self.on_found(result),
-            Msg::Done(action, result) => self.on_done(action, result),
+            Msg::Done {
+                action,
+                target,
+                result,
+            } => self.on_done(action, &target, result),
             Msg::Stop => vec![Effect::Quit],
         }
     }

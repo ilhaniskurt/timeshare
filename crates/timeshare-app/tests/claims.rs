@@ -890,3 +890,43 @@ fn leave_project_returns_the_config_error() -> TestResult {
     assert_eq!(world.stored(&inst.id)?.holders.len(), 1);
     Ok(())
 }
+
+#[test]
+fn leave_project_id_needs_no_config_and_keeps_other_projects() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let inst = held_by_caller_and(&world, None)?;
+    let other = in_other_project(&world, &inst)?;
+    world.store().require_project_lock(world.lock());
+
+    // `/nowhere` has no config: the id alone says which project.
+    let left = leave(
+        &world.deps(),
+        "/nowhere".as_ref(),
+        &hint(),
+        Target::ProjectId(project()),
+    )?;
+
+    assert_eq!(left, vec![inst.id.clone()]);
+    assert_eq!(world.stored(&inst.id)?.holders.len(), 0);
+    assert_eq!(holder_ids(&world.stored(&other.id)?), vec![caller_key()]);
+    assert_eq!(world.lock().project_count(&project()), 1);
+    assert_eq!(world.lock().project_count(&other.key.project), 0);
+    Ok(())
+}
+
+#[test]
+fn leave_project_id_spans_unlisted_services_like_project() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+    let mut web = running(&world, "web", WT, 1000)?;
+    hold(&world, &mut web, "sess-test", HolderKind::Agent)?;
+
+    let left = leave(
+        &world.deps(),
+        MAIN.as_ref(),
+        &hint(),
+        Target::ProjectId(project()),
+    )?;
+
+    assert_eq!(left, vec![web.id.clone()]);
+    Ok(())
+}

@@ -32,13 +32,40 @@ impl Action {
     }
 }
 
+/// The target of a leave: the whole project.
+const PROJECT: &str = "project";
+
+impl Effect {
+    /// The action that answers this effect with a `Done`, and its target: the profile, the
+    /// instance, or the project. `None` for the effects that have no `Done`.
+    pub(crate) fn target(&self) -> Option<(Action, String)> {
+        match self {
+            Self::BeginRun(profile) => Some((Action::BeginRun, profile.clone())),
+            Self::Restart(id) => Some((Action::Restart, id.0.clone())),
+            Self::Join(id) => Some((Action::Join, id.0.clone())),
+            Self::LeaveAndQuit => Some((Action::Leave, PROJECT.to_owned())),
+            Self::Refresh
+            | Self::Page(_)
+            | Self::Search(_)
+            | Self::Renew
+            | Self::Copy(_)
+            | Self::Quit => None,
+        }
+    }
+}
+
 impl Model {
     pub(super) fn on_done(
         &mut self,
         action: Action,
+        target: &str,
         result: Result<String, AppError>,
     ) -> Vec<Effect> {
-        if let Some(at) = self.pending.iter().position(|(a, _)| *a == action) {
+        if let Some(at) = self
+            .pending
+            .iter()
+            .position(|(a, t)| *a == action && t == target)
+        {
             self.pending.remove(at);
         }
         match result {
@@ -72,7 +99,7 @@ impl Model {
     }
 
     pub(super) fn leave(&mut self) -> Vec<Effect> {
-        if !self.begin(Action::Leave, "project", "of the project") {
+        if !self.begin(Action::Leave, PROJECT, "of the project") {
             return Vec::new();
         }
         vec![Effect::LeaveAndQuit]

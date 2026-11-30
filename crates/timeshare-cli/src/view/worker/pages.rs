@@ -1,6 +1,6 @@
 //! The reads of the log pane: one [`LogHistory`] per open instance, the pages the model asks
-//! for and the searches. This runs on the worker's view thread, and the search on its own
-//! thread, so a long read never holds up the state.
+//! for and the searches. The pages run on the worker's page thread and the searches on the
+//! search thread, so a long read holds up neither the state nor the other.
 
 use crate::view::ansi::plain;
 use crate::view::history::{Change, LogHistory, LogPos};
@@ -41,7 +41,12 @@ impl Pages {
     /// Closes the histories that are unused for [`UNUSED_FOR`], then the oldest ones beyond
     /// [`MAX_OPEN`].
     pub(super) fn prune(&mut self) {
-        self.open.retain(|_, o| o.used.elapsed() < UNUSED_FOR);
+        self.prune_at(Instant::now());
+    }
+
+    fn prune_at(&mut self, now: Instant) {
+        self.open
+            .retain(|_, o| now.saturating_duration_since(o.used) < UNUSED_FOR);
         while self.open.len() > MAX_OPEN {
             let oldest = self
                 .open
@@ -152,4 +157,65 @@ fn find(deps: &Deps, request: &SearchRequest) -> Result<Option<LogPos>, AppError
         }
     }
     history.search(&request.needle, request.from, request.dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timeshare_app::testing::{TestResult, World};
+
+    fn instance(n: usize) -> InstanceId {
+        InstanceId(format!("demo.web.{n}.0"))
+    }
+
+    fn pages_with(world: &World, count: usize) -> TestResult<Pages> {
+        let mut pages = Pages::new(world.deps());
+        for n in 0..count {
+            pages.history(&instance(n))?;
+        }
+        Ok(pages)
+    }
+
+    #[test]
+    fn a_history_that_nobody_asked_for_in_ten_minutes_is_closed() -> TestResult {
+        let world = World::new();
+        let mut pages = pages_with(&world, 3)?;
+
+        pages.prune_at(Instant::now() + UNUSED_FOR.saturating_sub(Duration::from_secs(5)));
+        assert_eq!(pages.open.len(), 3, "not yet");
+
+        pages.prune_at(Instant::now() + UNUSED_FOR + Duration::from_secs(5));
+        assert_eq!(pages.open.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn at_most_the_limit_of_histories_stay_open_and_the_newest_stay() -> TestResult {
+        let world = World::new();
+        let mut pages = pages_with(&world, MAX_OPEN + 8)?;
+
+        pages.prune();
+
+        assert_eq!(pages.open.len(), MAX_OPEN);
+        let newest = instance(MAX_OPEN + 7);
+        assert!(pages.open.contains_key(&newest), "the newest one stays");
+        assert!(
+            !pages.open.contains_key(&instance(0)),
+            "the oldest one goes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_history_that_is_used_again_is_not_the_oldest() -> TestResult {
+        let world = World::new();
+        let mut pages = pages_with(&world, MAX_OPEN + 1)?;
+        pages.history(&instance(0))?;
+
+        pages.prune();
+
+        assert!(pages.open.contains_key(&instance(0)));
+        assert!(!pages.open.contains_key(&instance(1)));
+        Ok(())
+    }
 }

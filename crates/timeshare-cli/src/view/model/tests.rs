@@ -283,12 +283,21 @@ fn ctrl_q_and_shift_q_leave_and_quit() -> TestResult {
     Ok(())
 }
 
+fn done(action: Action, target: &str, result: Result<String, AppError>) -> Msg {
+    Msg::Done {
+        action,
+        target: target.to_owned(),
+        result,
+    }
+}
+
 #[test]
 fn a_failed_leave_shows_the_error_and_the_viewer_stays() {
     let mut h = H::opened();
     assert_eq!(h.ctrl('q'), [Effect::LeaveAndQuit]);
-    let effects = h.model.update(Msg::Done(
+    let effects = h.model.update(done(
         Action::Leave,
+        "project",
         Err(AppError::Internal("lock busy".into())),
     ));
     assert_eq!(effects, []);
@@ -296,7 +305,7 @@ fn a_failed_leave_shows_the_error_and_the_viewer_stays() {
     assert_eq!(h.ctrl('q'), [Effect::LeaveAndQuit], "a second try goes out");
     let effects = h
         .model
-        .update(Msg::Done(Action::Leave, Ok("left api".into())));
+        .update(done(Action::Leave, "project", Ok("left api".into())));
     assert_eq!(effects, [Effect::Quit]);
     assert_eq!(h.model.farewell(), Some("left api"));
 }
@@ -435,7 +444,13 @@ proptest! {
                 Op::Done(a, ok) => {
                     // A leave that worked quits; that is the answer to a key, not a claim.
                     let result = if ok && a != 3 { Ok("done".into()) } else { Err(AppError::Internal("no".into())) };
-                    h.model.update(Msg::Done(action_of(a), result))
+                    let action = action_of(a);
+                    let target = match action {
+                        Action::BeginRun => "default".to_owned(),
+                        Action::Restart | Action::Join => api_id().0,
+                        Action::Leave => "project".to_owned(),
+                    };
+                    h.model.update(done(action, &target, result))
                 }
                 Op::Page(id, kind) => {
                     let id = waiting.page.take().unwrap_or(id);
@@ -548,7 +563,7 @@ fn a_second_begin_run_while_one_is_running_is_allowed() {
     );
     assert!(h.status().contains("default"), "{}", h.status());
     h.model
-        .update(Msg::Done(Action::BeginRun, Ok("started".into())));
+        .update(done(Action::BeginRun, "default", Ok("started".into())));
     h.press(KeyCode::Char('u'));
     assert_eq!(
         h.press(KeyCode::Enter),
@@ -579,8 +594,11 @@ fn a_restart_that_runs_blocks_the_same_restart() {
     assert_eq!(h.press(KeyCode::Char('r')), [Effect::Restart(api_id())]);
     assert_eq!(h.press(KeyCode::Char('r')), []);
     assert!(h.status().contains("api"), "{}", h.status());
-    h.model
-        .update(Msg::Done(Action::Restart, Ok("restarted api".into())));
+    h.model.update(done(
+        Action::Restart,
+        &api_id().0,
+        Ok("restarted api".into()),
+    ));
     assert_eq!(h.status(), "restarted api");
     assert_eq!(h.press(KeyCode::Char('r')), [Effect::Restart(api_id())]);
 }
@@ -686,8 +704,9 @@ fn j_only_on_a_running_view_only_tab() {
         "the same join twice is ignored"
     );
     h.show(with(vec![]));
-    h.model.update(Msg::Done(
+    h.model.update(done(
         Action::Join,
+        &api_id().0,
         Err(AppError::Internal("nope".into())),
     ));
     assert!(h.status().contains("nope"), "{}", h.status());
@@ -1137,10 +1156,11 @@ fn a_resize_updates_the_size() {
 fn done_results_show_in_the_status_line() {
     let mut h = H::new();
     h.model
-        .update(Msg::Done(Action::Join, Ok("joined api".into())));
+        .update(done(Action::Join, "", Ok("joined api".into())));
     assert_eq!(h.status(), "joined api");
-    h.model.update(Msg::Done(
+    h.model.update(done(
         Action::BeginRun,
+        "",
         Err(AppError::Internal("no port".into())),
     ));
     assert!(h.status().contains("no port"), "{}", h.status());
@@ -1150,7 +1170,7 @@ fn done_results_show_in_the_status_line() {
 fn a_status_goes_away_after_a_while() {
     let mut h = H::new();
     h.model
-        .update(Msg::Done(Action::Join, Ok("joined api".into())));
+        .update(done(Action::Join, "", Ok("joined api".into())));
     h.tick(4_000);
     assert_eq!(h.status(), "joined api");
     h.tick(2_000);
@@ -1347,4 +1367,46 @@ proptest! {
         let answers = quiesce(&mut h, pending, 200);
         prop_assert!(answers < 200, "endless requests: {answers} answers");
     }
+}
+
+#[test]
+fn two_restarts_that_end_in_the_other_order_free_their_own_targets() {
+    let mut h = H::new();
+    h.show(with(vec![
+        ready("api", HERE, Relation::Joined),
+        ready("web", HERE, Relation::Joined),
+    ]));
+    let api = id_of(&ready("api", HERE, Relation::Joined));
+    let web = id_of(&ready("web", HERE, Relation::Joined));
+    h.press(KeyCode::Char('1'));
+    assert_eq!(h.press(KeyCode::Char('r')), [Effect::Restart(api.clone())]);
+    h.press(KeyCode::Char('2'));
+    assert_eq!(h.press(KeyCode::Char('r')), [Effect::Restart(web.clone())]);
+
+    // The restart of web ends first: only web is free again.
+    h.model
+        .update(done(Action::Restart, &web.0, Ok("restarted web".into())));
+
+    assert_eq!(h.press(KeyCode::Char('r')), [Effect::Restart(web)]);
+    h.press(KeyCode::Char('1'));
+    assert_eq!(h.press(KeyCode::Char('r')), [], "api is still restarting");
+    h.model
+        .update(done(Action::Restart, &api.0, Ok("restarted api".into())));
+    assert_eq!(h.press(KeyCode::Char('r')), [Effect::Restart(api)]);
+}
+
+#[test]
+fn every_effect_that_wants_an_answer_names_a_target_that_the_model_waits_for() {
+    let mut h = H::opened();
+    let effects = [h.press(KeyCode::Char('r')), h.ctrl('q')].concat();
+    assert_eq!(effects.len(), 2);
+    for effect in effects {
+        let (action, target) = effect.target().unwrap_or((Action::Join, String::new()));
+        assert!(
+            h.model.pending.contains(&(action, target.clone())),
+            "{effect:?} -> {action:?} {target:?} in {:?}",
+            h.model.pending
+        );
+    }
+    assert_eq!(Effect::Refresh.target(), None);
 }

@@ -7,6 +7,7 @@
 
 use super::detached::{Detached, Seen};
 use super::wait_for;
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::openpty;
 use nix::sys::termios::{Termios, tcgetattr};
@@ -33,10 +34,11 @@ pub(crate) const ENTER: &[u8] = b"\r";
 /// `python3 -I -c SCRIPT <dir> pty <binary> <args…>`: forks, and the parent exits at once.
 /// The child waits until it is reparented, takes the terminal on its stdin as its own,
 /// starts the binary, writes its pid to `<dir>/pid` and, when it ends, its code to
-/// `<dir>/code` (negative: the signal that ended it).
+/// `<dir>/code` (negative: the signal that ended it) and the CPU time it used, in
+/// milliseconds, to `<dir>/cpu`. In mode `pty-nohup` the binary blocks SIGHUP.
 const SCRIPT: &str = r#"
-import fcntl, os, subprocess, sys, termios, time
-d, argv = sys.argv[1], sys.argv[3:]
+import fcntl, os, resource, signal, subprocess, sys, termios, time
+d, mode, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
 parent = os.getpid()
 if os.fork():
     os._exit(0)
@@ -44,11 +46,21 @@ while os.getppid() == parent:
     time.sleep(0.005)
 os.setsid()
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-p = subprocess.Popen(argv)
+# A hang-up of the terminal must not end the wrapper before it writes the code.
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+# `pty-nohup`: the binary never gets SIGHUP; only the state of the terminal tells it.
+def child():
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    if mode == "pty-nohup":
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGHUP])
+p = subprocess.Popen(argv, preexec_fn=child)
 with open(d + "/pid.tmp", "w") as f:
     f.write(str(p.pid))
 os.rename(d + "/pid.tmp", d + "/pid")
 rc = p.wait()
+usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+with open(d + "/cpu", "w") as f:
+    f.write(str(int((usage.ru_utime + usage.ru_stime) * 1000)))
 with open(d + "/code.tmp", "w") as f:
     f.write(str(rc))
 os.rename(d + "/code.tmp", d + "/code")
@@ -73,7 +85,7 @@ fn size_of(columns: u16, rows: u16) -> TestResult<(NonZeroU16, NonZeroU16)> {
 pub(crate) struct Pty {
     master: OwnedFd,
     /// Kept open: the master reads no hang-up, and the settings of the pty stay readable.
-    _slave: OwnedFd,
+    slave: OwnedFd,
     term: Arc<Mutex<Term>>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
@@ -95,6 +107,24 @@ impl Pty {
         world: &Detached,
         args: &[&str],
         env: &[(&str, &str)],
+        size: (u16, u16),
+    ) -> TestResult<Self> {
+        Self::start_with(world, "pty", args, env, size)
+    }
+
+    /// Like [`Pty::start`], but the binary blocks SIGHUP: a hang-up of the terminal shows
+    /// only in the state of the terminal.
+    #[track_caller]
+    pub(crate) fn start_without_hangup_signal(world: &Detached, args: &[&str]) -> TestResult<Self> {
+        Self::start_with(world, "pty-nohup", args, &[], SIZE)
+    }
+
+    #[track_caller]
+    fn start_with(
+        world: &Detached,
+        mode: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
         (columns, rows): (u16, u16),
     ) -> TestResult<Self> {
         let size = libc::winsize {
@@ -104,9 +134,14 @@ impl Pty {
             ws_ypixel: 0,
         };
         let pty = openpty(Some(&size), None)?;
+        // `openpty` leaves both ends open across exec: the binary would then hold the master,
+        // and closing the master here would not hang the terminal up.
+        for fd in [&pty.master, &pty.slave] {
+            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        }
         let initial = tcgetattr(&pty.master)?;
         let dir = TempDir::new_in(world.home.path())?;
-        let mut cmd = world.command_with(SCRIPT, "pty", args, dir.path());
+        let mut cmd = world.command_with(SCRIPT, mode, args, dir.path());
         cmd.env("TERM", "xterm-256color").envs(env.iter().copied());
         cmd.stdin(Stdio::from(pty.slave.try_clone()?))
             .stdout(Stdio::from(pty.slave.try_clone()?))
@@ -131,7 +166,7 @@ impl Pty {
         };
         Ok(Self {
             master: pty.master,
-            _slave: pty.slave,
+            slave: pty.slave,
             term,
             stop,
             reader: Some(reader),
@@ -214,6 +249,28 @@ impl Pty {
     #[track_caller]
     pub(crate) fn wait_text(&self, text: &str) -> TestResult {
         self.wait_until(text, SHOW, |screen| screen.contains(text))
+    }
+
+    /// Closes both ends of the pty, as a terminal window that is closed: the reader stops
+    /// and the screen keeps what it had.
+    #[track_caller]
+    pub(crate) fn hang_up(&mut self) -> TestResult {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(reader) = self.reader.take() {
+            reader.join().map_err(|_| "the pty reader panicked")?;
+        }
+        let nothing = || -> TestResult<OwnedFd> { Ok(OwnedFd::from(fs::File::open("/dev/null")?)) };
+        self.master = nothing()?;
+        self.slave = nothing()?;
+        Ok(())
+    }
+
+    /// The CPU time the binary used, in milliseconds; after it ended.
+    #[track_caller]
+    pub(crate) fn cpu_millis(&self) -> TestResult<u64> {
+        Ok(fs::read_to_string(self.dir.path().join("cpu"))?
+            .trim()
+            .parse()?)
     }
 
     /// How long ago the binary was started.

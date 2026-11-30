@@ -28,10 +28,7 @@ pub(super) fn run(ctx: &Ctx) -> Done {
             },
         );
     }
-    Done {
-        code: crate::view::run(ctx.deps.clone(), ctx.cwd.clone()),
-        error: None,
-    }
+    crate::view::run(ctx.deps.clone(), ctx.cwd.clone())
 }
 
 /// The caller is an agent: the environment says so, or the session resolves to one (an

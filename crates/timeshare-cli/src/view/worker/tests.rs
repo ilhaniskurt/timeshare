@@ -4,15 +4,15 @@ use crate::view::fixtures::FakeLog;
 use crate::view::history::{Dir, LogPos};
 use crate::view::log_pane::{Anchor, Held, PageRequest, SearchRequest};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use timeshare_app::config::{ProjectConfig, ServiceConfig};
-use timeshare_app::ports::config::{ConfigError, LoadedConfig};
+use timeshare_app::ports::config::{ConfigError, ConfigLoader, LoadedConfig};
 use timeshare_app::ports::dev_runs::DevRunStore;
 use timeshare_app::ports::git::CheckoutInfo;
 use timeshare_app::ports::session::{CallerIdentity, IdSourceKind};
 use timeshare_app::ports::store::{StateStore, StoreError};
-use timeshare_app::testing::{self, TestResult, World, dev_run};
+use timeshare_app::testing::{self, TestResult, World, dev_run, expect_err};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::dev_run::{DevRunId, DevRunRecord};
 use timeshare_domain::ids::{InstanceKey, ServiceName, SessionId};
@@ -345,13 +345,19 @@ fn a_panic_in_an_action_thread_answers_with_done_and_an_error() -> TestResult {
     let world = world();
     let (worker, mut probe) = start(world.deps());
 
-    worker.action(Action::Join, |_| {
+    worker.action(Action::Join, "web".into(), |_| {
         std::panic::resume_unwind(Box::new("boom"))
     });
 
-    let Msg::Done(Action::Join, Err(AppError::Internal(text))) = probe.next()? else {
+    let Msg::Done {
+        action: Action::Join,
+        target,
+        result: Err(AppError::Internal(text)),
+    } = probe.next()?
+    else {
         return Err("no Done with the error of the panic".into());
     };
+    assert_eq!(target, "web");
     assert!(text.contains("boom"), "{text}");
     Ok(())
 }
@@ -394,9 +400,15 @@ fn begin_run_starts_a_dev_run_of_the_profile() -> TestResult {
 
     worker.run(Effect::BeginRun("default".into()));
 
-    let Msg::Done(Action::BeginRun, Ok(text)) = probe.next()? else {
+    let Msg::Done {
+        action: Action::BeginRun,
+        target,
+        result: Ok(text),
+    } = probe.next()?
+    else {
         return Err("the launch did not start".into());
     };
+    assert_eq!(target, "default", "the target of the effect");
     assert!(text.contains("default"), "{text}");
     let runs = world.dev_runs().list(&project())?;
     assert_eq!(runs.len(), 1);
@@ -466,9 +478,15 @@ fn leave_cancels_the_launches_first_and_then_leaves_the_project() -> TestResult 
 
     worker.run(Effect::LeaveAndQuit);
 
-    let Msg::Done(Action::Leave, Ok(text)) = probe.next()? else {
+    let Msg::Done {
+        action: Action::Leave,
+        target,
+        result: Ok(text),
+    } = probe.next()?
+    else {
         return Err("the leave did not work".into());
     };
+    assert_eq!(target, "project");
     assert_eq!(text, "left web");
     assert_eq!(
         *spy.held_at_cancel.lock().map_err(|e| e.to_string())?,
@@ -494,7 +512,12 @@ fn leave_with_no_project_loaded_changes_nothing_and_says_so() -> TestResult {
 
     worker.run(Effect::LeaveAndQuit);
 
-    let Msg::Done(Action::Leave, Err(e)) = probe.next()? else {
+    let Msg::Done {
+        action: Action::Leave,
+        result: Err(e),
+        ..
+    } = probe.next()?
+    else {
         return Err("a leave with no project must fail".into());
     };
     assert!(e.to_string().contains("not loaded"), "{e}");
@@ -502,36 +525,395 @@ fn leave_with_no_project_loaded_changes_nothing_and_says_so() -> TestResult {
     Ok(())
 }
 
+/// `Done` of a leave, or why not.
+#[track_caller]
+fn leave_done(probe: &mut Probe) -> TestResult<Result<String, AppError>> {
+    loop {
+        if let Msg::Done {
+            action: Action::Leave,
+            result,
+            ..
+        } = probe.next()?
+        {
+            return Ok(result);
+        }
+    }
+}
+
+#[track_caller]
+fn first_view(worker: &Worker, probe: &mut Probe) -> TestResult {
+    worker.run(Effect::Refresh);
+    let Msg::View(Ok(_)) = probe.next()? else {
+        return Err("no view".into());
+    };
+    Ok(())
+}
+
 #[test]
-fn leave_uses_the_project_of_the_last_good_view_when_the_config_breaks() -> TestResult {
+fn a_config_that_broke_after_the_last_view_still_leaves_and_cancels_the_same_project() -> TestResult
+{
     let world = world();
     let inst = held_web(&world)?;
     world
         .dev_runs()
         .put(&dev_run("run-1", &project().0, Timestamp(1)))?;
     let (worker, mut probe) = start(world.deps());
-    worker.run(Effect::Refresh);
-    let Msg::View(Ok(_)) = probe.next()? else {
-        return Err("no view".into());
-    };
+    first_view(&worker, &mut probe)?;
     world
         .config()
         .set_error(MAIN, ConfigError::message("broken".into()));
 
     worker.run(Effect::LeaveAndQuit);
 
-    // The launches are cancelled; the leave itself needs the config and fails, so the
-    // viewer stays and says why.
-    let Msg::Done(Action::Leave, Err(_)) = probe.next()? else {
-        return Err("a leave without a config must fail".into());
-    };
+    assert_eq!(leave_done(&mut probe)??, "left web");
     assert!(
         world
             .dev_runs()
             .cancel_requested(&project(), &DevRunId("run-1".into()))?
     );
-    assert!(world.stored(&inst.id)?.held_by(&human()));
+    assert!(!world.stored(&inst.id)?.held_by(&human()));
     Ok(())
+}
+
+#[test]
+fn a_name_that_changed_in_the_file_after_the_last_view_does_not_change_the_target() -> TestResult {
+    let world = world();
+    let inst = held_web(&world)?;
+    world
+        .dev_runs()
+        .put(&dev_run("run-1", &project().0, Timestamp(1)))?;
+    let (worker, mut probe) = start(world.deps());
+    first_view(&worker, &mut probe)?;
+    // The file now names another project: its id is another one.
+    let mut renamed = world
+        .deps()
+        .config
+        .load(MAIN.as_ref(), &world.deps().runtimes)?
+        .ok_or("no config")?;
+    renamed.config.name = "renamed".into();
+    world.config().set(MAIN, renamed);
+
+    worker.run(Effect::LeaveAndQuit);
+
+    assert_eq!(leave_done(&mut probe)??, "left web");
+    assert!(!world.stored(&inst.id)?.held_by(&human()));
+    assert!(
+        world
+            .dev_runs()
+            .cancel_requested(&project(), &DevRunId("run-1".into()))?,
+        "the launch of the old project is cancelled"
+    );
+    Ok(())
+}
+
+#[test]
+fn with_no_view_ever_loaded_the_leave_shows_the_error_of_the_config() -> TestResult {
+    let world = world();
+    let inst = held_web(&world)?;
+    world
+        .config()
+        .set_error(MAIN, ConfigError::message("bad toml at line 3".into()));
+    let (worker, mut probe) = start(world.deps());
+    worker.run(Effect::Refresh);
+    let Msg::View(Err(_)) = probe.next()? else {
+        return Err("the first view is an error".into());
+    };
+
+    worker.run(Effect::LeaveAndQuit);
+
+    let e = expect_err(leave_done(&mut probe)?)?;
+    assert!(e.to_string().contains("bad toml at line 3"), "{e}");
+    assert!(world.stored(&inst.id)?.held_by(&human()), "the claim stays");
+    Ok(())
+}
+
+/// A config loader that waits, when told, before it answers: an action that is in flight.
+struct Blocking {
+    inner: Arc<dyn ConfigLoader>,
+    blocked: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Blocking {
+    fn set(&self, blocked: bool) {
+        if let Ok(mut flag) = self.blocked.lock() {
+            *flag = blocked;
+        }
+        self.changed.notify_all();
+    }
+}
+
+impl ConfigLoader for Blocking {
+    fn load(
+        &self,
+        cwd: &std::path::Path,
+        runtimes: &timeshare_app::runtime::RuntimeRegistry,
+    ) -> Result<Option<LoadedConfig>, ConfigError> {
+        if let Ok(mut flag) = self.blocked.lock() {
+            while *flag {
+                flag = match self.changed.wait(flag) {
+                    Ok(flag) => flag,
+                    Err(e) => e.into_inner(),
+                };
+            }
+        }
+        self.inner.load(cwd, runtimes)
+    }
+}
+
+fn blocking(world: &World) -> (Deps, Arc<Blocking>) {
+    let mut deps = world.deps();
+    let block = Arc::new(Blocking {
+        inner: Arc::clone(&deps.config),
+        blocked: Mutex::new(false),
+        changed: Condvar::new(),
+    });
+    deps.config = Arc::<Blocking>::clone(&block);
+    (deps, block)
+}
+
+fn start_waiting(deps: Deps, wait: Duration) -> (Worker, Probe) {
+    let (sender, inbox) = unbounded_channel();
+    let worker = Worker::start_waiting(deps, MAIN.into(), Mailbox::new(sender), wait);
+    (worker, Probe { inbox })
+}
+
+/// A message that comes within a short time, or none.
+fn soon(probe: &mut Probe, limit: Duration) -> Option<Msg> {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if let Ok(Inbox::Msg(msg)) = probe.inbox.try_recv() {
+            return Some(*msg);
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    None
+}
+
+#[test]
+fn a_leave_waits_for_a_launch_in_flight_then_cancels_it_and_refuses_new_actions() -> TestResult {
+    let world = world();
+    held_web(&world)?;
+    let (deps, block) = blocking(&world);
+    let (worker, mut probe) = start_waiting(deps, Duration::from_millis(150));
+    first_view(&worker, &mut probe)?;
+    block.set(true);
+    worker.run(Effect::BeginRun("default".into()));
+    worker.run(Effect::LeaveAndQuit);
+
+    // The launch is stuck, the wait runs out, the leave goes on: but it does not answer
+    // until the late launch has ended.
+    assert!(soon(&mut probe, Duration::from_millis(600)).is_none());
+    worker.run(Effect::Join(InstanceId("demo.web.9.9".into())));
+    let Some(Msg::Done {
+        action: Action::Join,
+        result: Err(AppError::Busy(_)),
+        ..
+    }) = soon(&mut probe, Duration::from_secs(2))
+    else {
+        return Err("a new action during a leave is refused at once".into());
+    };
+    block.set(false);
+
+    let mut launched = false;
+    let mut left = None;
+    while left.is_none() {
+        let msg = probe.next()?;
+        if let Msg::Done {
+            action: Action::BeginRun,
+            result,
+            ..
+        } = &msg
+        {
+            launched = result.is_ok();
+        }
+        if let Msg::Done {
+            action: Action::Leave,
+            result,
+            ..
+        } = msg
+        {
+            left = Some(result);
+        }
+    }
+    assert!(launched, "the late launch wrote its run");
+    assert_eq!(left.ok_or("no leave")??, "left web");
+    let runs = world.dev_runs().list(&project())?;
+    assert_eq!(runs.len(), 1);
+    assert!(
+        world.dev_runs().cancel_requested(&project(), &runs[0].id)?,
+        "the run that came late is cancelled by the second pass"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_leave_waits_for_a_join_in_flight_and_answers_after_it() -> TestResult {
+    let world = world();
+    let inst = held_web(&world)?;
+    let (deps, block) = blocking(&world);
+    let (worker, mut probe) = start_waiting(deps, Duration::from_secs(20));
+    first_view(&worker, &mut probe)?;
+    block.set(true);
+    worker.run(Effect::Join(inst.id));
+    worker.run(Effect::LeaveAndQuit);
+
+    assert!(
+        soon(&mut probe, Duration::from_millis(400)).is_none(),
+        "the leave waits for the join"
+    );
+    block.set(false);
+
+    let mut order = Vec::new();
+    while !order.contains(&Action::Leave) {
+        if let Msg::Done { action, .. } = probe.next()? {
+            order.push(action);
+        }
+    }
+    assert_eq!(order, [Action::Join, Action::Leave]);
+    Ok(())
+}
+
+#[test]
+fn a_leave_does_not_wait_for_a_restart_in_flight() -> TestResult {
+    let world = world();
+    let inst = held_web(&world)?;
+    let (deps, block) = blocking(&world);
+    let (worker, mut probe) = start_waiting(deps, Duration::from_secs(30));
+    first_view(&worker, &mut probe)?;
+    block.set(true);
+    worker.run(Effect::Restart(inst.id));
+
+    worker.run(Effect::LeaveAndQuit);
+
+    let Some(Msg::Done {
+        action: Action::Leave,
+        result,
+        ..
+    }) = soon(&mut probe, Duration::from_secs(5))
+    else {
+        return Err("the leave waited for the restart".into());
+    };
+    assert_eq!(result?, "left web");
+    block.set(false);
+    Ok(())
+}
+
+#[test]
+fn after_a_failed_leave_new_actions_start_again() -> TestResult {
+    let world = world();
+    held_web(&world)?;
+    let (worker, mut probe) = start(world.deps());
+    first_view(&worker, &mut probe)?;
+    world
+        .dev_runs()
+        .fail_next(StoreError::Io("store gone".into()));
+
+    worker.run(Effect::LeaveAndQuit);
+    let e = expect_err(leave_done(&mut probe)?)?;
+    assert!(e.to_string().contains("store gone"), "{e}");
+    worker.run(Effect::BeginRun("default".into()));
+
+    let Msg::Done {
+        action: Action::BeginRun,
+        result,
+        ..
+    } = probe.next()?
+    else {
+        return Err("no answer of the launch".into());
+    };
+    result?;
+    Ok(())
+}
+
+#[test]
+fn a_quit_waits_a_little_for_a_launch_that_was_asked_for() -> TestResult {
+    let world = world();
+    let (deps, block) = blocking(&world);
+    let (worker, mut probe) = start(deps);
+    block.set(true);
+    worker.run(Effect::BeginRun("default".into()));
+
+    let began = Instant::now();
+    let settled = worker.settle_launches(Duration::from_millis(250));
+
+    assert!(!settled, "the launch is still in flight");
+    assert!(began.elapsed() >= Duration::from_millis(250));
+    block.set(false);
+    assert!(worker.settle_launches(Duration::from_secs(5)));
+    assert_eq!(
+        world.dev_runs().list(&project())?.len(),
+        1,
+        "the launch is written"
+    );
+    let Msg::Done { result, .. } = probe.next()? else {
+        return Err("no answer".into());
+    };
+    result?;
+    Ok(())
+}
+
+#[test]
+fn a_restart_in_flight_does_not_hold_a_quit() -> TestResult {
+    let world = world();
+    let inst = held_web(&world)?;
+    let (deps, block) = blocking(&world);
+    let (worker, _probe) = start(deps);
+    block.set(true);
+    worker.run(Effect::Restart(inst.id));
+
+    let began = Instant::now();
+    assert!(worker.settle_launches(Duration::from_secs(5)));
+
+    assert!(began.elapsed() < Duration::from_secs(1));
+    block.set(false);
+    Ok(())
+}
+
+#[test]
+fn two_actions_of_one_kind_answer_each_with_its_own_target() -> TestResult {
+    let world = world();
+    let (worker, mut probe) = start(world.deps());
+
+    worker.run(Effect::BeginRun("default".into()));
+    worker.run(Effect::BeginRun("other".into()));
+
+    let mut targets = Vec::new();
+    for _ in 0..2 {
+        let Msg::Done {
+            action: Action::BeginRun,
+            target,
+            ..
+        } = probe.next()?
+        else {
+            return Err("not a launch answer".into());
+        };
+        targets.push(target);
+    }
+    targets.sort();
+    assert_eq!(targets, ["default", "other"]);
+    Ok(())
+}
+
+#[test]
+fn a_panic_on_a_worker_thread_ends_the_viewer_with_the_message() -> TestResult {
+    let (sender, inbox) = unbounded_channel();
+    let mut probe = Probe { inbox };
+
+    spawn(&Mailbox::new(sender), "view-input", || {
+        std::panic::resume_unwind(Box::new("boom on the thread"))
+    });
+
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if let Ok(Inbox::Failed(reason)) = probe.inbox.try_recv() {
+            assert!(reason.contains("view-input thread panicked"), "{reason}");
+            assert!(reason.contains("boom on the thread"), "{reason}");
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    Err("the viewer was not told".into())
 }
 
 #[test]

@@ -6,7 +6,7 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use support::detached::{Detached, Mode};
+use support::detached::{Detached, Mode, Seen};
 use support::pty::{CTRL_C, CTRL_Q, ENTER, Pty, SHOW, rfind};
 use support::{git_repo, host_path, wait_for, write_script};
 use tempfile::TempDir;
@@ -146,8 +146,10 @@ fn first_frame_comes_before_any_store_read() -> TestResult {
     let common = fs::canonicalize(world.repo.path())?.join(".git");
     let _lock = FlockLock::new(state).project(&ProjectId::derive("demo", &common))?;
     let bin = TempDir::new()?;
-    write_script(&bin.path().join("git"), "#!/bin/sh\nsleep 5\n")?;
+    write_script(&bin.path().join("git"), "#!/bin/sh\nexec sleep 5\n")?;
     let path = format!("{}:{}", bin.path().display(), host_path().to_string_lossy());
+    // Whatever the slow git leaves behind goes with the test.
+    let _gone = KillWithPath(format!("PATH={path}"));
 
     let pty = Pty::start(&world, &["view"], &[("PATH", &path)])?;
 
@@ -157,6 +159,39 @@ fn first_frame_comes_before_any_store_read() -> TestResult {
     pty.send(b"q")?;
     assert_eq!(pty.exit_code(Duration::from_secs(3))?, 0);
     Ok(())
+}
+
+/// Kills, when it drops, every process whose environment has `marker`, each only while it is
+/// still the process that was seen, and waits until they are gone.
+struct KillWithPath(String);
+
+impl KillWithPath {
+    fn found(&self) -> Vec<Seen> {
+        let Ok(proc) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        proc.flatten()
+            .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
+            .filter(|pid| support::alive(*pid))
+            .filter(|pid| {
+                fs::read(format!("/proc/{pid}/environ"))
+                    .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == self.0.as_bytes()))
+            })
+            .filter_map(Seen::of)
+            .collect()
+    }
+}
+
+impl Drop for KillWithPath {
+    fn drop(&mut self) {
+        for seen in self.found() {
+            seen.kill_now();
+        }
+        let gone = wait_for(Duration::from_secs(5), || self.found().is_empty());
+        if !gone && !std::thread::panicking() {
+            eprintln!("processes of the test are left: {}", self.found().len());
+        }
+    }
 }
 
 #[test]
@@ -423,12 +458,14 @@ fn escape_codes_of_a_process_do_not_reach_the_terminal() -> TestResult {
 
     pty.send(b"1")?;
 
-    pty.wait_text("marker-line")?;
+    // The line of the process and the tab bar are on the screen together: nothing cleared it.
+    pty.wait_until("the line and the tab bar", SHOW, |screen| {
+        screen.contains("marker-line") && pty.row(0).contains("0 Home")
+    })?;
     assert!(
         rfind(&pty.raw(), b"\x1b]0;x").is_none(),
         "the title of the process reached the terminal"
     );
-    assert!(pty.row(0).contains("0 Home"), "{}", pty.screen());
     pty.send(b"q")?;
     assert_eq!(pty.exit_code(QUIT)?, 0);
     Ok(())
@@ -527,8 +564,13 @@ fn the_viewer_renews_the_session_of_a_human_who_holds() -> TestResult {
     };
     let before = sessions()?;
     assert_eq!(before.len(), 1, "{before:?}");
-    // The clock of the stored session counts in milliseconds.
-    std::thread::sleep(Duration::from_millis(50));
+    // The session is stamped in milliseconds: wait until the clock is past the stamp.
+    let past = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|now| now.as_millis() > u128::from(before[0].last_command_at.0))
+    };
+    assert!(wait_for(SHOW, past), "the clock does not move");
 
     let pty = open(&world)?;
 
@@ -604,5 +646,143 @@ fn a_click_on_a_tab_selects_it() -> TestResult {
     pty.wait_text("r restart")?;
     pty.send(b"q")?;
     assert_eq!(pty.exit_code(QUIT)?, 0);
+    Ok(())
+}
+
+/// The ticks of CPU time (a tenth of a second at most) that a viewer may use to end.
+const CPU_LIMIT_MS: u64 = 500;
+
+#[test]
+fn a_closed_terminal_ends_the_viewer_and_it_does_not_spin() -> TestResult {
+    let world = world(FAST)?;
+    let mut pty = open(&world)?;
+    pty.wait_text("press u")?;
+
+    pty.hang_up()?;
+
+    // The kernel sends SIGHUP to the foreground group when the master closes.
+    pty.exit_code(QUIT)?;
+    let cpu = pty.cpu_millis()?;
+    assert!(cpu < CPU_LIMIT_MS, "the viewer used {cpu} ms of CPU to end");
+    Ok(())
+}
+
+#[test]
+fn a_closed_terminal_ends_the_viewer_when_no_sighup_arrives() -> TestResult {
+    let world = world(FAST)?;
+    let mut pty = Pty::start_without_hangup_signal(&world, &["view"])?;
+    pty.wait_text("press u")?;
+
+    pty.hang_up()?;
+
+    assert_eq!(
+        pty.exit_code(QUIT)?,
+        1,
+        "a terminal that is gone is a failure"
+    );
+    let cpu = pty.cpu_millis()?;
+    assert!(cpu < CPU_LIMIT_MS, "the viewer used {cpu} ms of CPU to end");
+    Ok(())
+}
+
+/// Half an escape sequence is in the reader of the terminal: it must not hold the end.
+#[test]
+fn a_half_escape_sequence_does_not_stop_a_signal_from_ending_the_viewer() -> TestResult {
+    let world = world(FAST)?;
+    let pty = open(&world)?;
+    pty.wait_text("press u")?;
+    pty.send(b"\x1b[")?;
+    std::thread::sleep(Duration::from_millis(200));
+
+    pty.signal("TERM")?;
+
+    assert_eq!(pty.exit_code(QUIT)?, 0);
+    assert_restored(&pty)
+}
+
+#[test]
+fn a_half_escape_sequence_does_not_hold_the_end_during_a_leave_either() -> TestResult {
+    let world = world(FAST)?;
+    dev_up(&world, world.repo.path())?;
+    let common = fs::canonicalize(world.repo.path())?.join(".git");
+    // The leave waits for the project lock: it is in flight when the signal comes.
+    let lock = FlockLock::new(world.state.path().to_path_buf())
+        .project(&ProjectId::derive("demo", &common))?;
+    let pty = open(&world)?;
+    pty.wait_text("held by you")?;
+    pty.send(CTRL_Q)?;
+    pty.send(b"\x1b[")?;
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!pty.ended(), "the leave waits for the lock");
+
+    pty.signal("TERM")?;
+
+    assert_eq!(pty.exit_code(QUIT)?, 0);
+    assert_restored(&pty)?;
+    drop(lock);
+    Ok(())
+}
+
+/// crossterm reads `ESC [` as the start of a sequence. The next byte is its last byte, so
+/// one key after it is lost; the keys after that work again.
+#[test]
+fn a_half_escape_sequence_costs_one_key_and_the_next_ones_work() -> TestResult {
+    let world = world(FAST)?;
+    let pty = open(&world)?;
+    pty.wait_text("press u")?;
+
+    pty.send(b"\x1b[")?;
+    pty.send(b"x")?;
+    pty.send(b"?")?;
+
+    pty.wait_text("Keys")?;
+    pty.send(b"\x1b")?;
+    pty.wait_until("the help gone", SHOW, |screen| !screen.contains("Keys"))?;
+    pty.send(b"q")?;
+    assert_eq!(pty.exit_code(QUIT)?, 0);
+    Ok(())
+}
+
+/// `u` and Enter, and a `q` at once: the launch that was asked for is not lost.
+#[test]
+fn q_right_after_a_launch_was_asked_for_keeps_the_launch() -> TestResult {
+    let world = world(FAST)?;
+    let pty = open(&world)?;
+    pty.wait_text("press u")?;
+    pty.send(b"u")?;
+    pty.wait_text("Launch a profile")?;
+
+    pty.send(b"\rq")?;
+
+    assert_eq!(pty.exit_code(QUIT)?, 0);
+    let ready = wait_for(Duration::from_secs(40), || {
+        world
+            .stored()
+            .iter()
+            .any(|i| i.key.service.0 == "web" && i.state == InstanceState::Ready)
+    });
+    assert!(
+        ready,
+        "web did not start after Enter and q: {:?}",
+        world.stored()
+    );
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_panic_on_the_input_thread_ends_the_viewer_restored_with_the_message() -> TestResult {
+    let world = world(FAST)?;
+    let pty = Pty::start(&world, &["view"], &[("TIMESHARE_TEST_VIEW_PANIC", "input")])?;
+
+    assert_eq!(pty.exit_code(QUIT)?, 1);
+
+    assert_restored(&pty)?;
+    let normal = after_leave(&pty)?;
+    assert!(normal.contains("view-input thread panicked"), "{normal:?}");
+    assert!(
+        normal.contains("TIMESHARE_TEST_VIEW_PANIC is input"),
+        "{normal:?}"
+    );
     Ok(())
 }

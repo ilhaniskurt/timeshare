@@ -7,16 +7,18 @@ use crate::signals::StopSignals;
 use crate::view::model::{Effect, HitMap, Model, Msg};
 use crate::view::screen::Screen;
 use crate::view::ui;
-use crate::view::worker::{Inbox, Mailbox, Worker};
+use crate::view::worker::{Inbox, Mailbox, Worker, spawn};
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{self, Event, KeyEventKind};
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use timeshare_app::deps::Deps;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -24,8 +26,11 @@ use tokio::time::{MissedTickBehavior, interval};
 
 /// The time between two ticks of the model.
 const TICK: Duration = Duration::from_millis(100);
-/// How long the input thread waits for a key before it looks at its stop flag.
-const INPUT_POLL: Duration = Duration::from_millis(50);
+/// How long the input thread waits for a key before it looks at its stop flag, in
+/// milliseconds.
+const INPUT_POLL_MS: u8 = 50;
+/// How long a quit waits for a launch that was asked for and is not written yet.
+const SETTLE: Duration = Duration::from_secs(2);
 /// The most messages that one pass takes before it draws.
 const BATCH: usize = 256;
 
@@ -35,17 +40,13 @@ type Term<W> = Terminal<CrosstermBackend<W>>;
 pub(crate) type Ended = Result<Option<String>, String>;
 
 /// Runs the viewer until the model quits or a stop signal comes. The terminal is back to
-/// normal when this returns.
+/// normal when this returns. Nothing waits for the input thread.
 pub(crate) fn run(deps: Deps, cwd: PathBuf) -> Ended {
-    let screen = Screen::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the event loop: {e}"))?;
-    let ended = runtime.block_on(event_loop(deps, cwd));
-    drop(runtime);
-    drop(screen);
-    ended
+    runtime.block_on(event_loop(deps, cwd))
 }
 
 /// Draws the model and hands the tab bar of the frame back to it.
@@ -59,7 +60,9 @@ fn draw<W: io::Write>(terminal: &mut Term<W>, model: &mut Model) -> Result<(), S
 }
 
 async fn event_loop(deps: Deps, cwd: PathBuf) -> Ended {
+    // The signals first: from here on none of them kills the process with the screen up.
     let mut stop = StopSignals::new().map_err(|e| format!("cannot watch the signals: {e}"))?;
+    let screen = Screen::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let (columns, rows) =
         crossterm::terminal::size().map_err(|e| format!("cannot read the size: {e}"))?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
@@ -67,12 +70,13 @@ async fn event_loop(deps: Deps, cwd: PathBuf) -> Ended {
     let clock = Arc::clone(&deps.clock);
     let mut model = Model::new((columns, rows), clock.now());
     draw(&mut terminal, &mut model)?;
-    crash_for_the_test();
+    crash_for_the_test("1");
 
     let (sender, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     let mailbox = Mailbox::new(sender);
     let worker = Worker::start(deps, cwd, mailbox.clone());
-    let input = Input::start(&mailbox);
+    let reading = Arc::new(AtomicBool::new(true));
+    start_input(&mailbox, &reading);
     let mut ticks = interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut seen = Seen::default();
@@ -96,7 +100,14 @@ async fn event_loop(deps: Deps, cwd: PathBuf) -> Ended {
             Err(reason) => break Err(reason),
         }
     };
-    input.stop();
+    // The terminal first, whatever else is still going. The input thread is not joined: it
+    // can be inside crossterm, which reads until it has a whole event.
+    reading.store(false, Ordering::SeqCst);
+    // Not dropped: `Terminal::drop` shows the cursor and `eprintln!`s a failure, which
+    // panics when the terminal is the thing that went away. `Screen` shows the cursor.
+    std::mem::forget(terminal);
+    drop(screen);
+    worker.settle_launches(SETTLE);
     ended
 }
 
@@ -186,73 +197,68 @@ fn msg_of(event: &Event) -> Option<Msg> {
     }
 }
 
-/// The thread that reads the terminal.
-struct Input {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+/// Starts the thread that reads the terminal; it ends when `reading` is false, or when the
+/// terminal hangs up, which it reports. It is never joined.
+fn start_input(mailbox: &Mailbox, reading: &Arc<AtomicBool>) {
+    let (out, flag) = (mailbox.clone(), Arc::clone(reading));
+    spawn(mailbox, "view-input", move || read_events(&out, &flag));
 }
 
-impl Input {
-    fn start(mailbox: &Mailbox) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let spawned = thread::Builder::new().name("view-input".into()).spawn({
-            let mailbox = mailbox.clone();
-            move || read_events(&mailbox, &flag)
-        });
-        let thread = match spawned {
-            Ok(thread) => Some(thread),
-            Err(e) => {
-                mailbox.failed(format!("cannot start the input thread: {e}"));
-                None
-            }
-        };
-        Self { stop, thread }
-    }
-
-    /// Ends the thread; it looks at its flag every [`INPUT_POLL`].
-    fn stop(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            // The panic hook has told the user already.
-        }
-    }
-}
-
-fn read_events(mailbox: &Mailbox, stop: &AtomicBool) {
-    while !stop.load(Ordering::SeqCst) {
-        let event = match event::poll(INPUT_POLL) {
-            Ok(false) => continue,
-            Ok(true) => event::read(),
-            Err(e) => Err(e),
-        };
-        match event {
-            Ok(event) => {
-                if let Some(msg) = msg_of(&event) {
-                    mailbox.msg(msg);
+/// Reads the terminal. crossterm waits inside `read` for the rest of an event, so it is
+/// asked only when it has one: `poll` with no wait. Between the events this thread waits on
+/// the terminal itself, which also shows a hang-up (a closed window), which crossterm would
+/// answer by reading again and again.
+fn read_events(mailbox: &Mailbox, reading: &AtomicBool) {
+    crash_for_the_test("input");
+    while reading.load(Ordering::SeqCst) {
+        match event::poll(Duration::ZERO) {
+            Ok(true) => match event::read() {
+                Ok(event) => {
+                    if let Some(msg) = msg_of(&event) {
+                        mailbox.msg(msg);
+                    }
+                }
+                Err(e) => return mailbox.failed(format!("cannot read the keyboard: {e}")),
+            },
+            Ok(false) => {
+                if let Some(why) = wait_for_the_terminal() {
+                    return mailbox.failed(why);
                 }
             }
-            Err(e) => {
-                mailbox.failed(format!("cannot read the keyboard: {e}"));
-                return;
-            }
+            Err(e) => return mailbox.failed(format!("cannot read the keyboard: {e}")),
         }
     }
 }
 
-/// With `TIMESHARE_TEST_VIEW_PANIC=1` in a debug build, panics after the first frame, so
-/// that a test sees the terminal restored before the message.
+/// Waits up to [`INPUT_POLL_MS`] for bytes on the terminal. `Some(why)` when it hung up or
+/// cannot be watched.
+fn wait_for_the_terminal() -> Option<String> {
+    let stdin = io::stdin();
+    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+    let gone = PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL;
+    match poll(&mut fds, PollTimeout::from(INPUT_POLL_MS)) {
+        Ok(_) => {
+            let seen = fds[0].revents().unwrap_or(PollFlags::POLLNVAL);
+            seen.intersects(gone)
+                .then(|| "the terminal was closed".to_owned())
+        }
+        Err(Errno::EINTR) => None,
+        Err(e) => Some(format!("cannot watch the terminal: {e}")),
+    }
+}
+
+/// With `TIMESHARE_TEST_VIEW_PANIC` set to `place` in a debug build, panics there: `1` on the
+/// main thread after the first frame, `input` on the input thread. A test sees the terminal
+/// restored before the message.
 #[expect(
     clippy::panic,
-    reason = "the pty test of the panic hook needs a panic on the main thread of the viewer"
+    reason = "the pty tests of the panic hook need a panic on a thread of the viewer"
 )]
-fn crash_for_the_test() {
+fn crash_for_the_test(place: &str) {
     if cfg!(debug_assertions)
-        && std::env::var_os("TIMESHARE_TEST_VIEW_PANIC").is_some_and(|v| v == "1")
+        && std::env::var_os("TIMESHARE_TEST_VIEW_PANIC").is_some_and(|v| v == place)
     {
-        panic!("TIMESHARE_TEST_VIEW_PANIC is set");
+        panic!("TIMESHARE_TEST_VIEW_PANIC is {place}");
     }
 }
 

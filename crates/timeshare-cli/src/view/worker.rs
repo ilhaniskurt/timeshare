@@ -11,6 +11,9 @@
 //! waits for a thread at the end of the viewer: a restart in flight completes on its own,
 //! through its supervisor.
 
+/// How long a leave waits for the launches and joins in flight.
+const LEAVE_WAIT: Duration = Duration::from_secs(10);
+
 mod pages;
 #[cfg(test)]
 mod tests;
@@ -25,8 +28,9 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
@@ -76,16 +80,19 @@ impl Mailbox {
     }
 }
 
-/// What the last good view knew: the project and the service of each instance.
+/// What the last good view knew: the project and the service of each instance, and why the
+/// last read of the state failed, if it did.
 #[derive(Default)]
 struct Known {
     project: Option<ProjectId>,
     services: BTreeMap<InstanceId, String>,
+    failure: Option<AppError>,
 }
 
 impl Known {
     fn update(&mut self, view: &ProjectView) {
         self.project = Some(view.project.clone());
+        self.failure = None;
         for row in view.worktrees.iter().flat_map(|w| &w.instances) {
             self.services
                 .insert(row.instance.id.clone(), row.instance.key.service.0.clone());
@@ -101,6 +108,83 @@ impl Known {
     }
 }
 
+/// The actions in flight. A leave closes the gate: no new action starts until it fails.
+#[derive(Default)]
+struct Flight {
+    closing: bool,
+    /// Launches and joins: they can make a claim, so a leave waits for them.
+    claiming: usize,
+    /// Launches: a quit waits a moment for them, so that a launch that was asked for is
+    /// not lost.
+    launching: usize,
+}
+
+#[derive(Default)]
+struct Gate {
+    flight: Mutex<Flight>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, Flight> {
+        self.flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Counts `action` as started. False when a leave has closed the gate.
+    fn enter(&self, action: Action) -> bool {
+        let mut flight = self.lock();
+        if flight.closing && action != Action::Leave {
+            return false;
+        }
+        match action {
+            Action::BeginRun => {
+                flight.claiming += 1;
+                flight.launching += 1;
+            }
+            Action::Join => flight.claiming += 1,
+            Action::Restart | Action::Leave => {}
+        }
+        true
+    }
+
+    fn exit(&self, action: Action) {
+        let mut flight = self.lock();
+        match action {
+            Action::BeginRun => {
+                flight.claiming = flight.claiming.saturating_sub(1);
+                flight.launching = flight.launching.saturating_sub(1);
+            }
+            Action::Join => flight.claiming = flight.claiming.saturating_sub(1),
+            Action::Restart | Action::Leave => {}
+        }
+        self.changed.notify_all();
+    }
+
+    /// Closes the gate; false when it was closed already.
+    fn close(&self) -> bool {
+        !std::mem::replace(&mut self.lock().closing, true)
+    }
+
+    fn open(&self) {
+        self.lock().closing = false;
+    }
+
+    /// Waits until `busy` is false of the flight, for `limit` or without end. False when
+    /// the time ran out first.
+    fn wait(&self, limit: Option<Duration>, busy: impl Fn(&Flight) -> bool) -> bool {
+        let flight = self.lock();
+        match limit {
+            Some(limit) => self
+                .changed
+                .wait_timeout_while(flight, limit, |f| busy(f))
+                .is_ok_and(|(_, timeout)| !timeout.timed_out()),
+            None => self.changed.wait_while(flight, |f| busy(f)).is_ok(),
+        }
+    }
+}
+
 /// What every thread of the worker has.
 #[derive(Clone)]
 struct Shared {
@@ -108,6 +192,9 @@ struct Shared {
     cwd: PathBuf,
     out: Mailbox,
     known: Arc<Mutex<Known>>,
+    gate: Arc<Gate>,
+    /// How long a leave waits for the launches and joins in flight.
+    leave_wait: Duration,
 }
 
 impl Shared {
@@ -129,11 +216,17 @@ impl Worker {
     /// Starts the state, page and search threads. A thread that cannot start ends the viewer
     /// through the mailbox.
     pub(crate) fn start(deps: Deps, cwd: PathBuf, out: Mailbox) -> Self {
+        Self::start_waiting(deps, cwd, out, LEAVE_WAIT)
+    }
+
+    fn start_waiting(deps: Deps, cwd: PathBuf, out: Mailbox, leave_wait: Duration) -> Self {
         let shared = Shared {
             deps,
             cwd,
             out,
             known: Arc::new(Mutex::new(Known::default())),
+            gate: Arc::new(Gate::default()),
+            leave_wait,
         };
         let (refreshes, refresh_rx) = channel();
         let (pages, page_rx) = channel();
@@ -161,25 +254,30 @@ impl Worker {
     /// Does what `effect` asks, and answers with a `Msg` where the model expects one. The
     /// effects of the edge itself (`Copy`, `Quit`) are not the worker's.
     pub(crate) fn run(&self, effect: Effect) {
+        if let Some((action, target)) = effect.target() {
+            self.action(action, target, move |s| do_action(s, effect));
+            return;
+        }
         match effect {
             Effect::Refresh => self.ended_if(self.refreshes.send(()).is_err(), "state"),
             Effect::Page(request) => self.ended_if(self.pages.send(request).is_err(), "page"),
             Effect::Search(request) => {
                 self.ended_if(self.searches.send(request).is_err(), "search");
             }
-            Effect::BeginRun(profile) => self.action(Action::BeginRun, move |s| {
-                begin_dev_run(&s.deps, &s.cwd, Some(&profile))
-                    .map(|_| format!("launching profile {profile}"))
-            }),
-            Effect::Restart(id) => self.action(Action::Restart, move |s| restart_instance(s, &id)),
-            Effect::Join(id) => self.action(Action::Join, move |s| {
-                join_instance(&s.deps, &s.cwd, &id)?;
-                Ok(format!("joined {}", s.known().name_of(&id)))
-            }),
-            Effect::LeaveAndQuit => self.action(Action::Leave, leave_project),
             Effect::Renew => self.renew(),
-            Effect::Copy(_) | Effect::Quit => {}
+            Effect::BeginRun(_)
+            | Effect::Restart(_)
+            | Effect::Join(_)
+            | Effect::LeaveAndQuit
+            | Effect::Copy(_)
+            | Effect::Quit => {}
         }
+    }
+
+    /// Waits up to `limit` for the launches in flight to be written, so that a quit does not
+    /// lose a launch that was asked for. False when the time ran out.
+    pub(crate) fn settle_launches(&self, limit: Duration) -> bool {
+        self.shared.gate.wait(Some(limit), |f| f.launching > 0)
     }
 
     /// A thread that is gone cannot be replaced: the viewer ends with the reason.
@@ -191,45 +289,101 @@ impl Worker {
         }
     }
 
-    /// Runs `work` on a thread of its own and answers with its `Done`.
+    /// Runs `work` on a thread of its own and answers with its `Done`. While a leave runs,
+    /// no other action starts: it is answered with `Busy` at once.
     fn action(
         &self,
         action: Action,
+        target: String,
         work: impl FnOnce(&Shared) -> Result<String, AppError> + Send + 'static,
     ) {
         let shared = self.shared.clone();
+        let done = move |shared: &Shared, target: String, result| {
+            shared.out.msg(Msg::Done {
+                action,
+                target,
+                result,
+            });
+        };
+        if !shared.gate.enter(action) {
+            let busy = AppError::Busy("the viewer is leaving the project".into());
+            done(&shared, target, Err(busy));
+            return;
+        }
+        let thread_shared = shared.clone();
+        let thread_target = target.clone();
         let started = thread::Builder::new()
             .name("view-action".into())
             .spawn(move || {
-                let result = guarded(|| work(&shared));
-                shared.out.msg(Msg::Done(action, result));
+                let result = guarded(|| work(&thread_shared));
+                thread_shared.gate.exit(action);
+                done(&thread_shared, thread_target, result);
             });
         if let Err(e) = started {
+            shared.gate.exit(action);
             let err = AppError::Internal(format!("cannot start a thread: {e}"));
-            self.shared.out.msg(Msg::Done(action, Err(err)));
+            done(&shared, target, Err(err));
         }
     }
 
-    /// Renews the session of the human. It has no answer; a failure shows at the next
+    /// Renews the session of the human. It has no answer: a failure shows at the next
     /// refresh, as the claims that the session lost.
     fn renew(&self) {
         let shared = self.shared.clone();
         let project = shared.known().project.clone();
         let Some(project) = project else { return };
         spawn(&self.shared.out, "view-renew", move || {
-            renew_if_held(&shared.deps, &project).ok();
+            renew_dropped(renew_if_held(&shared.deps, &project));
         });
     }
 }
 
-fn spawn(out: &Mailbox, name: &str, work: impl FnOnce() + Send + 'static) {
-    let started = thread::Builder::new().name(name.into()).spawn(work);
+/// The result of a renew is for no one: the next refresh shows what a lost session cost.
+#[expect(
+    clippy::needless_pass_by_value,
+    clippy::let_underscore_must_use,
+    reason = "a renew has no answer; the next refresh shows the claims that the session lost"
+)]
+fn renew_dropped(result: Result<bool, AppError>) {
+    let _ = result;
+}
+
+fn do_action(s: &Shared, effect: Effect) -> Result<String, AppError> {
+    match effect {
+        Effect::BeginRun(profile) => begin_dev_run(&s.deps, &s.cwd, Some(&profile))
+            .map(|_| format!("launching profile {profile}")),
+        Effect::Restart(id) => restart_instance(s, &id),
+        Effect::Join(id) => {
+            join_instance(&s.deps, &s.cwd, &id)?;
+            Ok(format!("joined {}", s.known().name_of(&id)))
+        }
+        Effect::LeaveAndQuit => leave_and_quit(s),
+        Effect::Refresh
+        | Effect::Page(_)
+        | Effect::Search(_)
+        | Effect::Renew
+        | Effect::Copy(_)
+        | Effect::Quit => Err(AppError::Internal("not an action".into())),
+    }
+}
+
+/// Starts a thread. A panic on it ends the viewer with the message, restored, never a hang.
+pub(crate) fn spawn(out: &Mailbox, name: &str, work: impl FnOnce() + Send + 'static) {
+    let (failed, owned) = (out.clone(), name.to_owned());
+    let started = thread::Builder::new().name(name.into()).spawn(move || {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(work)) {
+            failed.failed(format!(
+                "the {owned} thread panicked: {}",
+                panic_text(payload.as_ref())
+            ));
+        }
+    });
     if let Err(e) = started {
         out.failed(format!("cannot start the {name} thread: {e}"));
     }
 }
 
-/// The text of a panic: what the hook saw of it, else its payload.
+/// The text of a panic on this thread: what the hook saw of it, else its payload.
 fn panic_text(payload: &(dyn Any + Send)) -> String {
     take_other_panic().unwrap_or_else(|| {
         payload
@@ -268,24 +422,66 @@ fn restart_instance(s: &Shared, id: &InstanceId) -> Result<String, AppError> {
     Ok(format!("restarted {} on {}", service.0, report.url))
 }
 
-/// Cancels the launches of the project, then leaves everything the caller holds in it. The
-/// project is the one of the last good view, so a config that no longer parses still lets
-/// the launches be cancelled. The text lists what was left, one line each.
-fn leave_project(s: &Shared) -> Result<String, AppError> {
-    let project = s.known().project.clone().ok_or_else(|| {
-        AppError::Internal("the project is not loaded yet; try again in a moment".into())
-    })?;
-    cancel_dev_runs(&s.deps, &project, None)?;
-    let left = leave(&s.deps, &s.cwd, &CallerHint::default(), Target::Project)?;
-    if left.is_empty() {
-        return Ok("nothing to leave".into());
+/// Cancels the launches of the project, then leaves everything the caller holds in it, and
+/// answers with one line for each instance left.
+///
+/// The project is the one of the last good view, for both steps: a `timeshare.toml` that
+/// broke or changed its `name` since then does not change the target. With no view ever
+/// loaded the answer is why (the config error). A launch or a join that is in flight can
+/// still make a claim, so no new action starts, and the leave waits up to `leave_wait` for
+/// them. When that runs out it cancels and leaves anyway, and again when the late ones end.
+/// A restart in flight is not waited for: it keeps its holders.
+fn leave_and_quit(s: &Shared) -> Result<String, AppError> {
+    let project = {
+        let known = s.known();
+        known.project.clone().ok_or_else(|| {
+            known.failure.clone().unwrap_or_else(|| {
+                AppError::Internal("the project is not loaded yet; try again in a moment".into())
+            })
+        })?
+    };
+    if !s.gate.close() {
+        return Err(AppError::Busy("a leave is already running".into()));
+    }
+    let left = leave_waiting(s, &project);
+    if left.is_err() {
+        s.gate.open();
     }
     let known = s.known();
-    let lines: Vec<String> = left
-        .iter()
-        .map(|id| format!("left {}", known.name_of(id)))
-        .collect();
-    Ok(lines.join("\n"))
+    left.map(|ids| {
+        if ids.is_empty() {
+            return "nothing to leave".to_owned();
+        }
+        let lines: Vec<String> = ids
+            .iter()
+            .map(|id| format!("left {}", known.name_of(id)))
+            .collect();
+        lines.join("\n")
+    })
+}
+
+fn leave_waiting(s: &Shared, project: &ProjectId) -> Result<Vec<InstanceId>, AppError> {
+    let in_time = s.gate.wait(Some(s.leave_wait), |f| f.claiming > 0);
+    let first = cancel_and_leave(s, project);
+    if in_time {
+        return first;
+    }
+    s.gate.wait(None, |f| f.claiming > 0);
+    let mut left = first.unwrap_or_default();
+    left.extend(cancel_and_leave(s, project)?);
+    left.sort();
+    left.dedup();
+    Ok(left)
+}
+
+fn cancel_and_leave(s: &Shared, project: &ProjectId) -> Result<Vec<InstanceId>, AppError> {
+    cancel_dev_runs(&s.deps, project, None)?;
+    leave(
+        &s.deps,
+        &s.cwd,
+        &CallerHint::default(),
+        Target::ProjectId(project.clone()),
+    )
 }
 
 /// One read of the state, with the end of every log.
@@ -305,6 +501,9 @@ fn state_loop(s: &Shared, refreshes: &Receiver<()>) {
     let mut cache = WorktreeCache::default();
     while refreshes.recv().is_ok() {
         let state = guarded(|| read_state(s, &mut cache));
+        if let Err(e) = &state {
+            s.known().failure = Some(e.clone());
+        }
         s.out.msg(Msg::View(state));
     }
 }
