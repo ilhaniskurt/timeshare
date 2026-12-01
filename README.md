@@ -189,7 +189,7 @@ instance shows as "repeat ups" and is left out of the share rate.
 | `timeshare setup cc [--yes] [--force] [--remove\|--status]` | Install the Claude Code plugin (asks first) |
 | `timeshare update [--check] [--binary-only\|--plugin-only] [--yes]` | Update the binary and the plugin from the install source (asks first) |
 | `timeshare mcp` | Run the stdio MCP server (Claude Code starts it) |
-| `timeshare dev up [profile]` | Start or join a profile's services as a human holder: prints one line for each step as it happens (live rows when stdout and stderr are terminals) and returns when all are ready (humans only; needs no terminal). Ctrl+C ends only the wait, and the start goes on |
+| `timeshare dev up [profile]` | Start or join a profile's services as a human holder: prints one line for each step as it happens; with a terminal on stderr it draws live rows there instead, and with a terminal on stdout too it ends with a summary (a stdout that is not a terminal still gets the lines) and returns when all are ready (humans only; needs no terminal). Ctrl+C ends only the wait, and the start goes on |
 | `timeshare dev down [profile\|--all]` | Cancel an unfinished `dev up`, leave the services of a profile (or all of yours), and stop those that no live holder keeps. Prints `cancelled N launches` when it cancelled one, then one line for each service: stopped, or kept and for whom, then one line for each dependency outside the profile that you still hold. `--json` adds `cancelled` (run ids) and `still_held` (service names) |
 | `timeshare dev` | Print the help of `dev` |
 | `timeshare view` | Watch this project's processes, sessions and logs in a fullscreen viewer (humans only; needs a terminal) |

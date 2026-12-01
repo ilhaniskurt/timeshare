@@ -255,7 +255,7 @@ fn dev_up_keeps_the_branch_of_a_started_service_in_its_summary() -> TestResult {
         .current_dir(world.repo.path())
         .output()?;
     let branch = text(&branch.stdout).trim().to_owned();
-    assert!(!branch.is_empty());
+    assert_ne!(branch, "");
     let pty = Pty::start(&world, &["dev", "up"], &[])?;
     assert_eq!(pty.exit_code(LIMIT)?, 0, "{}", pty.screen());
     let screen = pty.screen();

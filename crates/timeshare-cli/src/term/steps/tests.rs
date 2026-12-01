@@ -334,7 +334,7 @@ fn a_probe_that_failed_is_not_a_finished_step() {
     assert!(steps.begin_probe());
     steps.apply(&building(3, 10, "a"), now);
     steps.end_probe(now + Duration::from_secs(5), false);
-    assert!(steps.done_lines().is_empty());
+    assert_eq!(steps.done_lines().len(), 0);
 }
 
 #[test]

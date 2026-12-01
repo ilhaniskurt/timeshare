@@ -326,10 +326,8 @@ fn close(row: &mut Row, now: Instant) {
         Step::Pending => None,
         Step::Done { .. } => return,
     };
-    if let (Some(idle), false) = (row.idle, row.worked) {
-        if took.is_some() {
-            row.name = idle.to_owned();
-        }
+    if let (Some(idle), false, true) = (row.idle, row.worked, took.is_some()) {
+        row.name = idle.to_owned();
     }
     row.step = Step::Done { took };
 }
@@ -555,7 +553,7 @@ fn active_tail(mut line: Line, used: usize, cols: &Cols, tail: &Tail<'_>) -> Lin
         taken += GAP.len() + cells;
     }
     if cols.amount_w > 0 {
-        let text = amount.map(amount_text).unwrap_or_default();
+        let text = amount.map_or_default(amount_text);
         let pad = cols.amount_w.saturating_sub(text.chars().count());
         line = line
             .text(Tone::Plain, GAP)
