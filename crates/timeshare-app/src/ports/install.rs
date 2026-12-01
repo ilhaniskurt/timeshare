@@ -136,8 +136,11 @@ impl InstallProgress {
 
 /// Receives the progress of install work. Calls come from any thread, so an observer is
 /// cheap and never blocks.
+///
+/// Work reports to `progress` whether or not anybody watches; `Unobserved` drops it.
 pub trait InstallObserver: Send + Sync {
-    /// False when nobody looks: the work then skips what only feeds `progress`.
+    /// False when nobody looks: the work then skips what exists for the report alone (a
+    /// watcher thread, an extra environment, the streaming of a tool's output).
     fn watching(&self) -> bool;
     fn progress(&self, p: InstallProgress);
 }

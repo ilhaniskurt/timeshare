@@ -130,11 +130,11 @@ impl Default for FakeUpdater {
 }
 
 impl FakeUpdater {
-    /// What `new_state_schema` reports to an observer that watches.
+    /// What `new_state_schema` reports.
     pub fn set_schema_progress(&self, reports: Vec<InstallProgress>) {
         *lock_of(&self.schema_progress) = reports;
     }
-    /// What `update` reports to an observer that watches.
+    /// What `update` reports.
     pub fn set_update_progress(&self, reports: Vec<InstallProgress>) {
         *lock_of(&self.update_progress) = reports;
     }
@@ -186,12 +186,11 @@ impl SourceUpdater for FakeUpdater {
     }
 }
 
-/// Sends `reports` to `observer`, like an adapter that only reports to a watcher.
+/// Sends `reports` to `observer`. Like the real adapters, a fake reports whether or not
+/// anybody watches: `watching` only gates work that exists for the report alone.
 fn emit(observer: &dyn InstallObserver, reports: &Mutex<Vec<InstallProgress>>) {
-    if observer.watching() {
-        for p in lock_of(reports).iter() {
-            observer.progress(p.clone());
-        }
+    for p in lock_of(reports).iter() {
+        observer.progress(p.clone());
     }
 }
 
@@ -240,15 +239,13 @@ impl FakeHarness {
         call: HarnessCall,
         observer: &dyn InstallObserver,
     ) -> Result<(), InstallError> {
-        if observer.watching() {
-            let line = match &call {
-                HarnessCall::Install(m) => format!("{} install {}", self.name, describe(m)),
-                HarnessCall::Finish => format!("{} finish", self.name),
-                HarnessCall::Update(m, _) => format!("{} update {}", self.name, describe(m)),
-                HarnessCall::Remove => format!("{} remove", self.name),
-            };
-            observer.progress(InstallProgress::new(InstallPhase::Plugin).detail(line));
-        }
+        let line = match &call {
+            HarnessCall::Install(m) => format!("{} install {}", self.name, describe(m)),
+            HarnessCall::Finish => format!("{} finish", self.name),
+            HarnessCall::Update(m, _) => format!("{} update {}", self.name, describe(m)),
+            HarnessCall::Remove => format!("{} remove", self.name),
+        };
+        observer.progress(InstallProgress::new(InstallPhase::Plugin).detail(line));
         lock_of(&self.calls).push(call);
         let failure = lock_of(&self.failure).clone();
         failure.map_or(Ok(()), Err)

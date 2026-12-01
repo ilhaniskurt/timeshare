@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use timeshare_app::ports::install::{Amount, InstallObserver, InstallPhase, InstallProgress};
@@ -18,6 +18,9 @@ const TICK: Duration = Duration::from_millis(150);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(4);
 /// A deep tree under us is not an installer: stop looking.
 const MAX_PIDS: usize = 512;
+/// Ticks with the installer alive and no download seen before the watch says `Installing`: a
+/// download that is over between two ticks is never seen, and the installer works on.
+const IDLE_TICKS: u32 = 4;
 
 /// Ends a watch: [`Stop::stop`] wakes the sleeping watcher at once.
 #[derive(Default)]
@@ -52,7 +55,7 @@ impl Stop {
 }
 
 /// Stops its [`Stop`] when dropped, also when the work between panics.
-pub(super) struct StopOnDrop<'a>(pub(super) &'a Stop);
+pub struct StopOnDrop<'a>(pub &'a Stop);
 
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
@@ -81,11 +84,16 @@ fn takes_value(tool: Downloader, arg: &[u8]) -> bool {
     let curl: &[&[u8]] = &[
         b"-x",
         b"--proxy",
+        b"--preproxy",
+        b"--proxy-header",
+        b"--proxy-user",
+        b"--doh-url",
         b"-d",
         b"--data",
         b"-A",
         b"--user-agent",
         b"-X",
+        b"-U",
     ];
     let wget: &[&[u8]] = &[b"-U", b"--user-agent", b"--password"];
     common.contains(&arg)
@@ -193,9 +201,9 @@ fn argv_of(pid: u32) -> Option<Vec<Vec<u8>>> {
     Some(argv)
 }
 
-/// A download in flight under this process: the URL and the file it writes.
-fn running_download(allowed: &impl Fn(&str) -> bool) -> Option<(String, PathBuf)> {
-    descendants().into_iter().find_map(|pid| {
+/// A download in flight among `pids`: the URL and the file it writes.
+fn running_download(pids: &[u32], allowed: &impl Fn(&str) -> bool) -> Option<(String, PathBuf)> {
+    pids.iter().find_map(|&pid| {
         let (url, file) = download_of(&argv_of(pid)?)?;
         if !allowed(&url) {
             return None;
@@ -211,18 +219,32 @@ fn running_download(allowed: &impl Fn(&str) -> bool) -> Option<(String, PathBuf)
     })
 }
 
-/// https always; http only below the base URL of the release host in a test.
+/// https always; http only below the base URL of the release host in a test. A URL with
+/// credentials in it is never asked for.
 fn allowed(url: &str, http_base: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .contains('@')
+    {
+        return false;
+    }
     let base = http_base.trim_end_matches('/');
     url.starts_with("https://")
         || (base.starts_with("http://")
             && url.strip_prefix(base).is_some_and(|r| r.starts_with('/')))
 }
 
-/// The `Content-Length` of a HEAD of `url`, with no credentials, following redirects.
+/// The `Content-Length` of a HEAD of `url`, with no credentials, following redirects. An https
+/// URL stays on https through every redirect.
 fn head_length(url: &str) -> Option<u64> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(HEAD_TIMEOUT))
+        .https_only(url.starts_with("https://"))
         .build()
         .new_agent();
     let response = agent.head(url).call().ok()?;
@@ -248,33 +270,46 @@ impl Totals {
         }
         known.insert(url.to_owned(), None);
         let (map, url) = (Arc::clone(&self.0), url.to_owned());
-        std::thread::spawn(move || {
-            let total = head_length(&url);
-            locked(&map).insert(url, total);
-        });
+        // No thread, no total: the report then has no amount to show against.
+        std::thread::Builder::new()
+            .spawn(move || {
+                let total = head_length(&url);
+                locked(&map).insert(url, total);
+            })
+            .ok();
         None
     }
 }
 
+/// The `Downloading` report of a download that has `file` so far. A total that is zero or
+/// below the bytes already there cannot be right (a compressed transfer, a wrong header).
+fn downloading(url: &str, file: &Path, totals: &Totals) -> InstallProgress {
+    let bytes = std::fs::metadata(file).map_or(0, |m| m.len());
+    let total = totals.of(url).filter(|t| *t > 0 && *t >= bytes);
+    InstallProgress::new(InstallPhase::Downloading)
+        .amount(Amount::bytes(bytes, total))
+        .detail(name_of(url))
+}
+
 /// Reports `Downloading` with the bytes of the file while a download child runs, and
-/// `Installing` once one has ended, until `stop`. Reports only changes.
+/// `Installing` once one has ended or the installer has run a while with none seen, until
+/// `stop`. Reports only changes.
 pub fn watch_downloads(observer: &dyn InstallObserver, stop: &Stop, http_base: &str) {
     let totals = Totals::default();
     let ok = |url: &str| allowed(url, http_base);
     let mut downloaded = false;
+    let mut idle = 0_u32;
     let mut last = None;
     loop {
-        let report = match running_download(&ok) {
-            Some((url, file)) => {
-                downloaded = true;
-                let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
-                Some(
-                    InstallProgress::new(InstallPhase::Downloading)
-                        .amount(Amount::bytes(bytes, totals.of(&url)))
-                        .detail(name_of(&url)),
-                )
-            }
-            None => downloaded.then(|| InstallProgress::new(InstallPhase::Installing)),
+        let pids = descendants();
+        let report = if let Some((url, file)) = running_download(&pids, &ok) {
+            downloaded = true;
+            idle = 0;
+            Some(downloading(&url, &file, &totals))
+        } else {
+            idle = if pids.is_empty() { 0 } else { idle + 1 };
+            (downloaded || idle >= IDLE_TICKS)
+                .then(|| InstallProgress::new(InstallPhase::Installing))
         };
         if report.is_some() && report != last {
             if let Some(p) = &report {
@@ -390,6 +425,54 @@ mod tests {
         assert!(allowed("http://127.0.0.1:8/x", "http://127.0.0.1:8"));
         assert!(!allowed("http://127.0.0.1:80/x", "http://127.0.0.1:8"));
         assert!(!allowed("http://other/x", "http://127.0.0.1:8"));
+    }
+
+    #[test]
+    fn a_url_with_credentials_is_never_asked_for() {
+        assert!(!allowed("https://user:pw@h/x", "https://h"));
+        assert!(!allowed("https://tok@h/x", "https://h"));
+        assert!(allowed("https://h/x@y?a=b@c", "https://h"));
+        assert!(!allowed("http://u@127.0.0.1:8/x", "http://127.0.0.1:8"));
+    }
+
+    #[test]
+    fn options_that_take_a_value_never_leak_it_as_the_url() {
+        let a = [
+            "curl",
+            "--preproxy",
+            "https://p/x",
+            "--doh-url",
+            "https://d/x",
+            "https://h/f",
+            "-o",
+            "o",
+        ];
+        assert_eq!(found(&a), Some(pair("https://h/f", "o")));
+    }
+
+    #[test]
+    fn the_stop_guard_ends_the_watch_when_the_work_ends_early_or_panics() {
+        let waits = |stop: &Stop| while !stop.sleep(Duration::from_secs(30)) {};
+        let start = std::time::Instant::now();
+        let stop = Stop::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| waits(&stop));
+            let _guard = StopOnDrop(&stop);
+        });
+        let again = Stop::new();
+        let unwound = std::panic::catch_unwind(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| waits(&again));
+                let _guard = StopOnDrop(&again);
+                std::panic::resume_unwind(Box::new("the work failed"));
+            });
+        });
+        assert!(unwound.is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

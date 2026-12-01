@@ -61,15 +61,19 @@ fn run_quiet(
     if out.status.success() {
         return Ok(out.stdout);
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let lines: Vec<&str> = stderr.lines().collect();
-    let tail = &lines[lines.len().saturating_sub(STDERR_LINES)..];
+    let mut tail = Tail::new(&|_| false);
+    tail.feed(&out.stderr);
+    Err(failure(spec, &out.status.to_string(), &tail.finish()))
+}
+
+/// The error of a failed run: the tail, or the label and the status when stderr said nothing.
+fn failure(spec: &Tool<'_>, status: &str, tail: &[String]) -> InstallError {
     let message = if tail.is_empty() {
-        format!("{} exited with {}", spec.label, out.status)
+        format!("{} exited with {status}", spec.label)
     } else {
         tail.join("\n")
     };
-    Err(InstallError::tool(spec.name, message))
+    InstallError::tool(spec.name, message)
 }
 
 /// Like `run_quiet`, but stderr goes through [`Tail`] while the tool runs. Both pipes are read
@@ -110,12 +114,7 @@ fn run_streamed(
     if status.success() {
         return Ok(out);
     }
-    let message = if tail.is_empty() {
-        format!("{} exited with {status}", spec.label)
-    } else {
-        tail.join("\n")
-    };
-    Err(InstallError::tool(spec.name, message))
+    Err(failure(spec, &status.to_string(), &tail))
 }
 
 fn read_tail(stderr: Option<impl Read>, on_line: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
@@ -134,15 +133,20 @@ fn read_tail(stderr: Option<impl Read>, on_line: &dyn Fn(&str) -> bool) -> io::R
     Ok(tail.finish())
 }
 
-/// Splits stderr into pieces and keeps the last lines that are not progress bars.
+/// Splits stderr into lines and keeps the last ones that are not progress.
 ///
-/// A piece ends at `\n` or `\r`. A blank piece is kept only when it is a blank line of its own:
-/// the blank piece that `\r\n` or `\r\r` leaves is dropped. The bytes of a piece are converted
-/// once it is complete, so a multi-byte character split between two reads survives.
+/// A piece ends at `\n` or `\r`. A piece that ends in `\r` and is not followed by `\n` was
+/// drawn over by what came next: it is a redraw, which `on_line` sees and the error text never
+/// has. A piece that ends in `\n` or `\r\n` is a line: it goes to `on_line` and is kept unless
+/// `on_line` says it only draws a progress bar. A blank line is kept as it is. The bytes of a
+/// piece are converted once it is complete, so a multi-byte character split between two reads
+/// survives. Both the quiet and the streamed run use this, so the same stderr gives the same
+/// text.
 struct Tail<'a> {
     on_line: &'a dyn Fn(&str) -> bool,
     piece: Vec<u8>,
-    after_cr: bool,
+    /// A piece that ended in `\r`: a line when `\n` follows, a redraw otherwise.
+    after_cr: Option<String>,
     kept: VecDeque<String>,
 }
 
@@ -151,49 +155,73 @@ impl<'a> Tail<'a> {
         Self {
             on_line,
             piece: Vec::new(),
-            after_cr: false,
+            after_cr: None,
             kept: VecDeque::new(),
         }
     }
 
     fn feed(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            if b == b'\n' || b == b'\r' {
-                self.end_piece(b == b'\r');
-            } else {
-                self.piece.push(b);
+            if !self.resolve_cr(b) {
+                self.byte(b);
             }
         }
     }
 
-    fn end_piece(&mut self, by_cr: bool) {
+    /// Settles a piece that ended in `\r` by the byte after it. True when `b` was the `\n` of
+    /// a `\r\n` and is used up.
+    fn resolve_cr(&mut self, b: u8) -> bool {
+        let Some(piece) = self.after_cr.take() else {
+            return false;
+        };
+        if b == b'\n' {
+            self.line(piece);
+            return true;
+        }
+        self.redraw(&piece);
+        false
+    }
+
+    fn byte(&mut self, b: u8) {
+        match b {
+            b'\n' => {
+                let text = self.take_piece();
+                self.line(text);
+            }
+            b'\r' => self.after_cr = Some(self.take_piece()),
+            _ => self.piece.push(b),
+        }
+    }
+
+    fn take_piece(&mut self) -> String {
         let text = String::from_utf8_lossy(&self.piece).into_owned();
         self.piece.clear();
-        let blank = text.trim().is_empty();
-        if blank {
-            if !by_cr && !self.after_cr {
-                self.keep(text);
-            }
-        } else if !(self.on_line)(text.trim()) {
-            self.keep(if by_cr {
-                text.trim_end().to_owned()
-            } else {
-                text
-            });
-        }
-        self.after_cr = by_cr;
+        text
     }
 
-    fn keep(&mut self, line: String) {
-        if self.kept.len() == STDERR_LINES {
-            self.kept.pop_front();
+    fn redraw(&self, text: &str) {
+        if !text.trim().is_empty() {
+            (self.on_line)(text.trim());
         }
-        self.kept.push_back(line);
+    }
+
+    fn line(&mut self, text: String) {
+        let progress = !text.trim().is_empty() && (self.on_line)(text.trim());
+        if !progress {
+            if self.kept.len() == STDERR_LINES {
+                self.kept.pop_front();
+            }
+            self.kept.push_back(text);
+        }
     }
 
     fn finish(mut self) -> Vec<String> {
+        if let Some(piece) = self.after_cr.take() {
+            self.redraw(&piece);
+        }
         if !self.piece.is_empty() {
-            self.end_piece(false);
+            let text = self.take_piece();
+            self.line(text);
         }
         self.kept.into()
     }
@@ -228,7 +256,32 @@ mod tests {
 
     #[test]
     fn blank_lines_stay_and_crlf_adds_none() {
-        assert_eq!(tail_of(&[b"a\n\nb\r\nc\r\r\nd"]), ["a", "", "b", "c", "d"]);
+        assert_eq!(
+            tail_of(&[b"a\n\nb\r\n\r\nc  \r\nd"]),
+            ["a", "", "b", "", "c  ", "d"]
+        );
+    }
+
+    #[test]
+    fn a_piece_ended_by_a_bare_cr_is_a_redraw_and_never_kept() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let note = |l: &str| {
+            seen.borrow_mut().push(l.to_owned());
+            false
+        };
+        let mut tail = Tail::new(&note);
+        tail.feed(b"real\n Downloading 3 crates   \r Fetch 1 complete\rerror: x\n tail \r");
+        assert_eq!(tail.finish(), ["real", "error: x"]);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                "real",
+                "Downloading 3 crates",
+                "Fetch 1 complete",
+                "error: x",
+                "tail"
+            ]
+        );
     }
 
     #[test]

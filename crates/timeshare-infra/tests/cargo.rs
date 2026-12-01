@@ -508,10 +508,14 @@ fn a_watched_cargo_gets_the_progress_environment_and_an_unwatched_one_does_not()
 }
 
 #[test]
-fn git_update_reports_fetch_download_and_install() -> TestResult {
+fn git_update_reports_fetch_build_and_install_in_cargos_real_order() -> TestResult {
+    // The first `Installing <name>` comes before cargo has resolved anything; only the
+    // `Installing <path>` after the build puts the binary in place.
     let fake = Fake::new(
-        "printf '    Updating git repository `https://github.com/o/r`\\n   Fetch [==>      ] 45.20%%, 1.5MB/s\\r   Fetch [=====>   ] 80.00%%, 1.5MB/s\\r' >&2\n\
-         printf '  Downloading crates ...\\n   Downloaded x v2\\n  Installing /h/.cargo/bin/timeshare\\n' >&2",
+        "printf '    Updating git repository `https://github.com/o/r`\\n  Installing timeshare-cli v0.4.0 (https://github.com/o/r#abc)\\n' >&2\n\
+         printf '   Fetch [==>      ] 45.20%%, 1.5MB/s\\r   Fetch [=====>   ] 80.00%%, 1.5MB/s\\r' >&2\n\
+         printf '  Downloading crates ...\\n   Downloaded x v2\\n   Compiling x v2\\n    Building [==>   ] 1/2: x   \\r' >&2\n\
+         printf '  Installing /h/.cargo/bin/timeshare\\n   Installed package `timeshare-cli v0.4.0` (executable `timeshare`)\\n' >&2",
     )?;
     let seen = RecordingObserver::new();
     fake.git_updater().update(&git_step(), &seen)?;
@@ -527,13 +531,74 @@ fn git_update_reports_fetch_download_and_install() -> TestResult {
         "{all:?}"
     );
     let phases: Vec<InstallPhase> = all.iter().map(phase).collect();
-    let downloading = phases.iter().position(|p| *p == InstallPhase::Downloading);
-    let installing = phases.iter().position(|p| *p == InstallPhase::Installing);
+    let installing: Vec<usize> = (0..phases.len())
+        .filter(|i| phases[*i] == InstallPhase::Installing)
+        .collect();
+    let building = phases.iter().rposition(|p| *p == InstallPhase::Building);
+    assert_eq!(installing.len(), 1, "{all:?}");
+    assert!(building < installing.first().copied(), "{all:?}");
     assert!(
-        downloading < installing && installing.is_some(),
-        "{phases:?}"
+        all.iter()
+            .any(|p| p.detail.as_deref() == Some("/h/.cargo/bin/timeshare")),
+        "{all:?}"
     );
     assert_eq!(phases.last(), Some(&InstallPhase::Checking));
+    Ok(())
+}
+
+#[test]
+fn redraws_that_are_not_bars_stay_out_of_the_error_text_of_a_404() -> TestResult {
+    // Cargo redraws these with a bare `\r` and no `[`. They must not push the real lines out
+    // of the 20-line tail, and the error that follows a `\r` on the same line must survive.
+    let fake = Fake::new(
+        "printf 'error: failed to get `x` as a dependency\\n\\nCaused by:\\n  download of x failed\\n' >&2\n\
+         i=1\n\
+         while [ $i -le 25 ]; do\n\
+           printf ' Downloading 3 crates, remaining bytes: 1.2MiB   \\r  Fetch 12 complete; 1 pending\\r Downloading 0 crates\\r' >&2\n\
+           i=$((i+1))\n\
+         done\n\
+         printf '   Checkout [==>  ] 3/9   \\rerror: failed to download from `https://h/x/404`\\n' >&2\n\
+         exit 101",
+    )?;
+    let seen = RecordingObserver::new();
+    let Err(InstallError::Tool { message, .. }) = fake.git_updater().update(&git_step(), &seen)
+    else {
+        return Err("expected a tool error".into());
+    };
+    assert_eq!(
+        message,
+        "error: failed to get `x` as a dependency\n\nCaused by:\n  download of x failed\nerror: failed to download from `https://h/x/404`"
+    );
+    // Every redraw still reaches the observer.
+    let all = seen.seen();
+    assert!(
+        all.contains(
+            &InstallProgress::new(InstallPhase::Downloading)
+                .detail("3 crates, remaining bytes: 1.2MiB")
+        ),
+        "{all:?}"
+    );
+    assert!(
+        all.contains(&InstallProgress::new(InstallPhase::Fetching).amount(Amount::items(12, 13))),
+        "{all:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_watched_and_a_quiet_failure_give_the_same_text() -> TestResult {
+    // CRLF line ends, blank lines and trailing blanks go through one tail for both.
+    let body = "printf 'one  \\r\\n\\r\\ntwo \\n\\nthree\\r\\n' >&2\nexit 101";
+    let fake = Fake::new(body)?;
+    let text = |observer: &dyn timeshare_app::ports::install::InstallObserver| match fake
+        .git_updater()
+        .update(&git_step(), observer)
+    {
+        Err(InstallError::Tool { message, .. }) => Ok(message),
+        other => Err(format!("expected a tool error, got {other:?}")),
+    };
+    assert_eq!(text(&Unobserved)?, text(&RecordingObserver::new())?);
+    assert_eq!(text(&Unobserved)?, "one  \n\ntwo \n\nthree");
     Ok(())
 }
 

@@ -132,7 +132,7 @@ fn run(
 pub(crate) fn cargo_progress(line: &str) -> Option<InstallProgress> {
     let line = line.trim();
     if let Some((word, rest)) = bar_of(line) {
-        let phase = phase_of(word)?;
+        let phase = phase_of(word, "")?;
         let (amount, names) = bar_amount(rest);
         let mut p = InstallProgress::new(phase);
         p.amount = amount;
@@ -140,25 +140,43 @@ pub(crate) fn cargo_progress(line: &str) -> Option<InstallProgress> {
         return Some(p);
     }
     let (word, rest) = line.split_once(' ')?;
-    let phase = phase_of(word)?;
     let rest = rest.trim();
+    let phase = phase_of(word, rest)?;
     let p = InstallProgress::new(phase);
+    if let Some(amount) = fetch_counts(word, rest) {
+        return Some(p.amount(amount));
+    }
     Some(if rest.is_empty() { p } else { p.detail(rest) })
 }
 
 /// True for a line that only redraws a progress bar, such as `Building [==>  ] 5/12: a, b`.
 pub(crate) fn is_bar(line: &str) -> bool {
-    bar_of(line.trim()).is_some_and(|(word, _)| phase_of(word).is_some())
+    bar_of(line.trim()).is_some_and(|(word, _)| phase_of(word, "").is_some())
 }
 
-fn phase_of(word: &str) -> Option<InstallPhase> {
+/// The phase of a cargo line that starts with `word`. Cargo says `Installing <name>` first,
+/// before it has resolved anything: only `Installing <absolute path>` (and `Replacing`) puts
+/// the binary in place.
+fn phase_of(word: &str, rest: &str) -> Option<InstallPhase> {
     match word {
         "Building" | "Compiling" => Some(InstallPhase::Building),
-        "Fetch" | "Updating" => Some(InstallPhase::Fetching),
+        "Fetch" | "Updating" | "Checkout" => Some(InstallPhase::Fetching),
         "Downloading" | "Downloaded" => Some(InstallPhase::Downloading),
-        "Installing" | "Replacing" => Some(InstallPhase::Installing),
+        "Installing" | "Replacing" if rest.starts_with('/') => Some(InstallPhase::Installing),
         _ => None,
     }
+}
+
+/// `Fetch 12 complete; 1 pending` as 12 of 13.
+fn fetch_counts(word: &str, rest: &str) -> Option<Amount> {
+    if word != "Fetch" {
+        return None;
+    }
+    let mut tokens = rest.split_whitespace();
+    let done: u64 = tokens.next()?.parse().ok()?;
+    let (complete, pending) = (tokens.next()?, tokens.next()?);
+    let pending: u64 = pending.parse().ok()?;
+    (complete == "complete;").then(|| Amount::items(done, done.saturating_add(pending)))
 }
 
 /// Splits `Word [bar] rest` into the word and the text after the bar.
@@ -543,6 +561,43 @@ mod progress_lines {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn installing_a_name_is_not_progress_but_installing_a_path_is() {
+        assert_eq!(
+            cargo_progress("  Installing hexyl v0.17.0 (https://h/r#abc)"),
+            None
+        );
+        assert_eq!(cargo_progress("   Replacing hexyl v0.17.0"), None);
+        assert_eq!(
+            cargo_progress("  Installing /h/.cargo/bin/hexyl"),
+            Some(InstallProgress::new(InstallPhase::Installing).detail("/h/.cargo/bin/hexyl"))
+        );
+        assert_eq!(
+            cargo_progress("   Installed package `hexyl v0.17.0` (executable `hexyl`)"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_redraws_without_a_bar_are_progress() {
+        assert_eq!(
+            cargo_progress(" Downloading 3 crates, remaining bytes: 1.2MiB   "),
+            Some(
+                InstallProgress::new(InstallPhase::Downloading)
+                    .detail("3 crates, remaining bytes: 1.2MiB")
+            )
+        );
+        assert_eq!(
+            cargo_progress("  Fetch 12 complete; 1 pending"),
+            Some(InstallProgress::new(InstallPhase::Fetching).amount(Amount::items(12, 13)))
+        );
+        assert_eq!(
+            cargo_progress("Checkout [==>   ] 3/9"),
+            Some(InstallProgress::new(InstallPhase::Fetching).amount(Amount::items(3, 9)))
+        );
+        assert!(is_bar("Checkout [==>   ] 3/9"));
     }
 
     #[test]

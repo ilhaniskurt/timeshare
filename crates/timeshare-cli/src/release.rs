@@ -15,7 +15,7 @@ use timeshare_domain::install::{BinaryStep, InstallSource};
 
 mod watch;
 #[doc(hidden)]
-pub use watch::{Stop, download_of, watch_downloads};
+pub use watch::{Stop, StopOnDrop, download_of, watch_downloads};
 
 const APP: &str = "timeshare";
 const TOKEN_VAR: &str = "AXOUPDATER_GITHUB_TOKEN";
@@ -191,16 +191,26 @@ impl SourceUpdater for ReleaseUpdater {
         observer.progress(InstallProgress::new(InstallPhase::Checking));
         let stop = Stop::new();
         // The installer runs inside `run()`, which blocks this thread: the watcher is another.
+        // It is only an aid: no thread, or a watcher that panics, leaves the update as it is.
         let ran = std::thread::scope(|scope| {
-            let _stop = watch::StopOnDrop(&stop);
-            if observer.watching() {
-                scope.spawn(|| watch_downloads(observer, &stop, &self.meta_base));
-            }
-            block_on(async {
+            let guard = StopOnDrop(&stop);
+            let watcher = if observer.watching() {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || watch_downloads(observer, &stop, &self.meta_base))
+                    .ok()
+            } else {
+                None
+            };
+            let ran = block_on(async {
                 let mut updater = updater(self.client()?)?;
                 let result = updater.run().await.map_err(|e| text(&e))?;
                 Ok::<_, String>(result.map(|r| r.new_version.to_string()))
-            })
+            });
+            drop(guard);
+            if let Some(watcher) = watcher {
+                watcher.join().ok();
+            }
+            ran
         })
         .ok_or_else(|| tool_error("cannot start the async runtime".into()))?;
         match ran {

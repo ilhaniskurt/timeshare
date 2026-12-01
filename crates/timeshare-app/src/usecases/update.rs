@@ -774,22 +774,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_without_a_watcher_gets_no_reports_from_the_fakes() -> TestResult {
-        let core = World::new();
-        let world = local_world();
-        world.harness().set_status(Ok(installed(dir("/src/ts"))));
-        world
-            .updater()
-            .set_update_progress(vec![InstallProgress::new(InstallPhase::Building)]);
-        let deps = world.deps();
-        let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
-        let seen = RecordingObserver::unwatched();
-        update_apply(&core.deps(), &deps, &check, false, &seen)?;
-        assert_eq!(seen.seen(), vec![]);
-        Ok(())
-    }
-
-    #[test]
     fn probe_schema_lets_the_updater_report_the_probe_build() -> TestResult {
         let core = World::new();
         let world = local_world();

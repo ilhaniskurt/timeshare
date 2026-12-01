@@ -452,20 +452,21 @@ fn each_mutating_command_is_reported_with_its_command_line() -> TestResult {
 }
 
 #[test]
-fn status_reports_nothing() -> TestResult {
+fn remove_reports_the_uninstall_and_the_marketplace_removal_but_not_the_status_reads() -> TestResult
+{
+    // `remove` reads `plugin list --json` first: that read is not reported.
     let fake = Fake::new(DIR_MARKETPLACE, PLUGINS)?;
     let seen = RecordingObserver::new();
-    fake.harness().status()?;
     fake.harness().remove(&seen)?;
+    let all = seen.seen();
+    let details: Vec<Option<&str>> = all.iter().map(|p| p.detail.as_deref()).collect();
     assert_eq!(
-        seen.seen()
-            .iter()
-            .filter_map(|p| p.detail.as_deref())
-            .collect::<Vec<_>>(),
+        details,
         [
-            "claude plugin uninstall timeshare@timeshare",
-            "claude plugin marketplace remove timeshare"
+            Some("claude plugin uninstall timeshare@timeshare"),
+            Some("claude plugin marketplace remove timeshare")
         ]
     );
+    assert!(all.iter().all(|p| p.phase == InstallPhase::Plugin));
     Ok(())
 }

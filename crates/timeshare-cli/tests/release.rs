@@ -20,7 +20,7 @@ use timeshare_app::ports::install::{
     Amount, InstallError, InstallPhase, InstallProbe, SourceUpdater, Unit, Unobserved, UserPaths,
 };
 use timeshare_app::testing::{RecordingObserver, TestResult};
-use timeshare_cli::release::{DistReceiptProbe, ReleaseUpdater, Stop, watch_downloads};
+use timeshare_cli::release::{DistReceiptProbe, ReleaseUpdater, Stop, StopOnDrop, watch_downloads};
 use timeshare_domain::install::{BinaryStep, InstallSource};
 
 const CHILD: &str = "TIMESHARE_RELEASE_TEST_CHILD";
@@ -398,8 +398,10 @@ fn a_download_child_is_reported_with_bytes_and_the_total_of_a_head() -> TestResu
     let script = slow_curl(dir.path())?;
     let observer = RecordingObserver::new();
     let stop = Stop::new();
-    let ended = std::thread::scope(|scope| -> TestResult<Duration> {
+    let stopped_at = std::thread::scope(|scope| -> TestResult<Instant> {
         scope.spawn(|| watch_downloads(&observer, &stop, &base));
+        // A failed assert below must still end the watch, or the scope never returns.
+        let _end = StopOnDrop(&stop);
         let mut child = started(
             &script,
             &format!("{base}/x.tar.xz?t=1"),
@@ -417,8 +419,10 @@ fn a_download_child_is_reported_with_bytes_and_the_total_of_a_head() -> TestResu
         );
         let at = Instant::now();
         stop.stop();
-        Ok(at.elapsed())
+        Ok(at)
     })?;
+    // The scope ends when the watcher has returned: the stop wakes it, it does not sleep on.
+    let ended = stopped_at.elapsed();
     assert!(
         ended < Duration::from_secs(1),
         "the watch stopped late: {ended:?}"
@@ -474,17 +478,40 @@ fn a_download_from_an_unlisted_http_host_is_not_looked_at() -> TestResult {
     let observer = RecordingObserver::new();
     let stop = Stop::new();
     std::thread::scope(|scope| -> TestResult {
-        // The base of the release host is another one: this URL is not trusted for a HEAD.
         scope.spawn(|| watch_downloads(&observer, &stop, "http://127.0.0.1:1"));
+        let _end = StopOnDrop(&stop);
+        // The base of the release host is another one: this URL is not trusted for a HEAD.
         let mut child = started(&script, &format!("{host}/x"), &dir.path().join("out"))?;
         child.0.wait()?;
-        stop.stop();
         Ok(())
     })?;
-    assert_eq!(observer.seen(), vec![]);
+    let seen = observer.seen();
+    assert!(
+        seen.iter().all(|p| p.phase != InstallPhase::Downloading),
+        "{seen:?}"
+    );
     assert_eq!(
         heads.lock().unwrap_or_else(PoisonError::into_inner).len(),
         0
     );
+    Ok(())
+}
+
+#[test]
+fn an_installer_that_runs_without_a_download_seen_is_reported_as_installing() -> TestResult {
+    // A download that is over between two ticks is never seen; the installer still runs.
+    let observer = RecordingObserver::new();
+    let stop = Stop::new();
+    let sleeper = support::KillOnDrop::sleeper()?;
+    let reported = std::thread::scope(|scope| {
+        scope.spawn(|| watch_downloads(&observer, &stop, "http://127.0.0.1:1"));
+        let _end = StopOnDrop(&stop);
+        support::wait_for(support::WAIT, || {
+            observer.phases().contains(&InstallPhase::Installing)
+        })
+    });
+    drop(sleeper);
+    assert!(reported, "{:?}", observer.seen());
+    assert_eq!(observer.phases(), [InstallPhase::Installing]);
     Ok(())
 }
