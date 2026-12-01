@@ -3,6 +3,7 @@
 //! `pane_size` are the one place that says how big each part is, for the model as well as
 //! for the drawing.
 
+pub(crate) mod grid;
 pub(crate) mod home;
 pub(crate) mod log;
 pub(crate) mod overlay;

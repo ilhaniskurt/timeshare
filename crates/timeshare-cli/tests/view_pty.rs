@@ -72,6 +72,15 @@ ready = { http = "/" }
 linger = "1s"
 "#;
 
+/// Waits for a row of an instance that you started and hold: `you` in two columns.
+fn wait_held_by_you(pty: &Pty) -> TestResult {
+    pty.wait_until("an instance held by you", SHOW, |screen| {
+        screen.lines().any(|row| {
+            row.contains('◆') && row.contains("ready") && row.matches("you").count() >= 2
+        })
+    })
+}
+
 fn human() -> SessionKey {
     SessionKey::Human {
         uid: nix::unistd::getuid().as_raw(),
@@ -378,7 +387,7 @@ fn leave_this_project_only(key: &[u8]) -> TestResult {
     assert_eq!(held(&before, "demo").len(), 2, "{before:?}");
     assert_eq!(held(&before, "other"), ["worker"], "{before:?}");
     let pty = open(&world)?;
-    pty.wait_text("held by you")?;
+    wait_held_by_you(&pty)?;
 
     pty.send(key)?;
 
@@ -709,7 +718,7 @@ fn a_half_escape_sequence_does_not_hold_the_end_during_a_leave_either() -> TestR
     let lock = FlockLock::new(world.state.path().to_path_buf())
         .project(&ProjectId::derive("demo", &common))?;
     let pty = open(&world)?;
-    pty.wait_text("held by you")?;
+    wait_held_by_you(&pty)?;
     pty.send(CTRL_Q)?;
     // The leave is in flight when its thread waits for the lock; only then the half sequence.
     pty.wait_until("the leave waiting for the lock", SHOW, |_| {

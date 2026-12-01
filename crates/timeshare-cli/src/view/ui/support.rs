@@ -13,11 +13,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 use timeshare_app::testing::{TestResult, session};
 use timeshare_app::usecases::project_view::{
-    ProjectView, Relation, RunState, SessionRow, TimeLeft, WorktreeRow,
+    InstanceRow, ProjectView, Relation, RunState, SessionRow, TimeLeft, WorktreeRow,
 };
 use timeshare_domain::event::{Event, EventKind};
 use timeshare_domain::ids::{ProjectId, ServiceName};
-use timeshare_domain::instance::InstanceState;
+use timeshare_domain::instance::{InstanceState, StopReason};
 use timeshare_domain::session::{Activity, HolderKind, Liveness, SessionKey};
 use timeshare_domain::time::Timestamp;
 
@@ -304,5 +304,115 @@ pub(super) fn hostile_view(with_gone: bool) -> ProjectView {
     if with_gone {
         v.worktrees[0].instances.truncate(10);
     }
+    v
+}
+
+const FEAT: &str = "/work/app/.worktrees/feat-worker";
+
+/// The instances of the busy view: `api` and `web` here, `api` and a crashed `worker` in the
+/// worktree.
+fn busy_rows() -> [InstanceRow; 4] {
+    let mut api = ready("api", HERE, Relation::Started);
+    api.instance.url = "https://localhost:7078".into();
+    api.started_by = Some("you@pts/3".into());
+    let mut me = holder("you@pts/3", HolderKind::Human, Liveness::Live, true);
+    me.time_left = Some(TimeLeft::HumanExpiry(minutes(718)));
+    let mut cb = holder("s-cb87", HolderKind::Agent, Liveness::Live, false);
+    cb.time_left = Some(TimeLeft::Hold(minutes(22)));
+    api.holders = vec![me.clone(), cb.clone()];
+    let mut web = ready("web", HERE, Relation::Joined);
+    web.instance.url = "http://localhost:5173".into();
+    web.started_by = Some("s-cb87".into());
+    web.holders = vec![cb, me];
+    let mut far_api = ready("api", FEAT, Relation::ViewOnly);
+    far_api.instance.url = "https://localhost:7079".into();
+    far_api.started_by = Some("s-44ae".into());
+    far_api.holders = vec![holder("s-44ae", HolderKind::Agent, Liveness::Live, false)];
+    let mut worker = row("worker", FEAT, Relation::ViewOnly, InstanceState::Crashed);
+    worker.instance.exit_code = Some(137);
+    worker.instance.url = "http://localhost:7180".into();
+    worker.started_by = Some("s-44ae".into());
+    [api, web, far_api, worker]
+}
+
+/// Ten events; those of `worker` belong to the instance in the worktree.
+fn busy_events(worker: &InstanceRow) -> Vec<Event> {
+    let kinds = [
+        (EventKind::Started, "api"),
+        (EventKind::Crashed { code: Some(137) }, "worker"),
+        (EventKind::HolderJoined, "web"),
+        (EventKind::HolderLeft, "web"),
+        (EventKind::Started, "worker"),
+        (EventKind::Restarted { note: None }, "api"),
+        (
+            EventKind::NoteChanged {
+                note: Some("real end-to-end check on dev".into()),
+            },
+            "web",
+        ),
+        (
+            EventKind::Stopped {
+                reason: StopReason::Swept,
+            },
+            "api",
+        ),
+        (EventKind::Started, "web"),
+        (EventKind::Crashed { code: None }, "worker"),
+    ];
+    kinds
+        .iter()
+        .zip(1_u64..)
+        .map(|((kind, service), n)| {
+            let mut e = event(kind.clone(), service, 60_000 * n);
+            if *service == "worker" {
+                e.instance = id_of(worker);
+            }
+            e
+        })
+        .collect()
+}
+
+/// A busy view: this checkout with `api` (started, held) and `web` (joined), the worktree
+/// `feat-worker` with a view-only `api` and a crashed `worker`, three sessions, ten events and
+/// a dev run that runs.
+pub(super) fn busy_view() -> ProjectView {
+    let rows = busy_rows();
+    let events = busy_events(&rows[3]);
+    let mut v = view(
+        HERE,
+        &["api", "web", "worker"],
+        rows,
+        vec![run(
+            HERE,
+            &["api", "web", "worker"],
+            RunState::Running,
+            vec![plan("worker")],
+        )],
+    );
+    let active = Activity::Active { since: at(0) };
+    v.worktrees[0].sessions = vec![
+        session_row(
+            "you@pts/3",
+            HolderKind::Human,
+            active,
+            Some(TimeLeft::HumanExpiry(minutes(718))),
+            &["api", "web"],
+        ),
+        session_row(
+            "s-cb87",
+            HolderKind::Agent,
+            active,
+            Some(TimeLeft::Hold(minutes(22))),
+            &["api", "web"],
+        ),
+    ];
+    v.worktrees[1].sessions = vec![session_row(
+        "s-44ae",
+        HolderKind::Agent,
+        Activity::Idle { since: at(0) },
+        Some(TimeLeft::Park(minutes(18))),
+        &["api"],
+    )];
+    v.events = events;
     v
 }

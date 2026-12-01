@@ -14,11 +14,25 @@ use timeshare_domain::resolution::Mode as ResolveMode;
 use timeshare_domain::session::{Activity, HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
 
+/// A row of a box without its right border.
+fn inner(row: &str) -> &str {
+    row.trim_end_matches('│').trim_end()
+}
+
+/// The first row below the tab bar that holds `needle`.
+fn body_row(shot: &Shot, needle: &str) -> TestResult<u16> {
+    shot.find_all(needle)
+        .into_iter()
+        .map(|(_, y)| y)
+        .find(|y| *y >= 2)
+        .ok_or_else(|| format!("`{needle}` is not drawn in the body:\n{}", shot.text()).into())
+}
+
 /// The rows of `shot` that hold each of `texts`, in order of `texts`.
 fn in_order(shot: &Shot, texts: &[&str]) -> TestResult {
     let mut last = 0;
     for text in texts {
-        let y = shot.row_of(text)?;
+        let y = body_row(shot, text)?;
         assert!(y >= last, "`{text}` is out of order:\n{}", shot.text());
         last = y;
     }
@@ -34,52 +48,45 @@ fn home_groups_by_worktree_wide() -> TestResult {
         &[
             "app",
             "main",
-            "1◆ api",
-            "2◇ web",
-            "human ·",
-            "agent · active · hold",
+            "1 ◆ api",
+            "2 ◇ web",
+            "human",
+            "agent",
             "fix-auth",
-            "holds nothing",
+            "nothing",
         ],
     )?;
-    let main = shot.row(shot.row_of("main")?);
+    let main = shot.row(body_row(&shot, "main ·")?);
     assert!(main.contains("primary checkout · you are here"), "{main}");
-    let api = shot.row(shot.row_of("1◆ api")?);
-    for text in [
-        "ready",
-        "by you",
-        "https://localhost:7078",
-        "held by you, s-cb87",
-    ] {
+    let api = shot.row(body_row(&shot, "1 ◆ api")?);
+    for text in ["ready", "https://localhost:7078", "you  ", "you, s-cb87"] {
         assert!(api.contains(text), "{text} in {api}");
     }
-    let web = shot.row(shot.row_of("2◇ web")?);
-    for text in [
-        "ready",
-        "by s-cb87",
-        "http://localhost:5173",
-        "held by s-cb87, you",
-    ] {
+    assert!(!api.contains("held by") && !api.contains(" by "), "{api}");
+    let web = shot.row(body_row(&shot, "2 ◇ web")?);
+    for text in ["ready", "s-cb87  ", "http://localhost:5173", "s-cb87, you"] {
         assert!(web.contains(text), "{text} in {web}");
     }
+    let human = shot.row(body_row(&shot, "human")?);
     assert!(
-        shot.row(shot.row_of("human ·")?).contains("11h 58m left"),
-        "{}",
-        shot.text()
+        human.contains("here") && human.contains("11h 58m") && !human.contains("left"),
+        "{human}"
     );
+    let agent = shot.row(body_row(&shot, "agent")?);
     assert!(
-        shot.row(shot.row_of("agent · active")?)
-            .contains("hold 22m left")
+        agent.contains("active") && agent.contains("hold 22m") && !agent.contains("left"),
+        "{agent}"
     );
-    let fix = shot.row(shot.row_of("fix-auth")?);
+    let fix = shot.row(body_row(&shot, "fix-auth")?);
     assert!(
         fix.contains(".worktrees/fix-auth") && !fix.contains("/work/app/.worktrees"),
         "{fix}"
     );
     assert!(!fix.contains("you are here"));
+    let last = shot.row(body_row(&shot, "nothing")?);
     assert!(
-        shot.row(shot.row_of("holds nothing")?).contains("s-44ae")
-            && shot.has("agent · active · holds nothing")
+        last.contains("s-44ae") && last.contains("agent") && last.contains("active"),
+        "{last}"
     );
     Ok(())
 }
@@ -93,21 +100,23 @@ fn home_groups_by_worktree_narrow() -> TestResult {
         &[
             "app",
             "main",
-            "1◆ api",
-            "2◇ web",
-            "human ·",
+            "1 ◆ api",
+            "2 ◇ web",
+            "human",
             "fix-auth",
-            "holds nothing",
+            "nothing",
         ],
     )?;
-    let api = shot.row(shot.row_of("1◆ api")?);
+    let api = shot.row(body_row(&shot, "1 ◆ api")?);
+    assert!(api.contains("you") && api.contains("you, s-cb87"), "{api}");
     assert!(
-        api.contains("by you") && api.contains("held by you, s-cb87"),
-        "{api}"
+        !shot.has("https://") && !shot.has("url"),
+        "no url below 110 columns\n{}",
+        shot.text()
     );
     assert!(
-        !shot.has("https://"),
-        "no url below 110 columns\n{}",
+        shot.has("agent · active"),
+        "the activity joins the kind\n{}",
         shot.text()
     );
     for row in shot.rows() {
@@ -161,14 +170,13 @@ fn a_session_that_holds_services_of_another_checkout_says_so() -> TestResult {
     v.worktrees[1].sessions[0].holds = vec![svc("api"), svc("web")];
     let model = model_of(v, (124, 32));
     let shot = render(&model, 124, 32)?;
-    let row = shot.row(shot.row_of("s-44ae")?);
-    assert!(row.contains("holds api, web"), "{row}");
-    assert!(!row.contains("holds nothing"));
+    let row = shot.row(body_row(&shot, "s-44ae")?);
+    assert!(row.contains("api, web"), "{row}");
+    assert!(!row.contains("nothing"));
     // The sessions of the primary checkout hold their own: nothing is listed.
+    let own = shot.row(body_row(&shot, "hold 22m")?);
     assert!(
-        !shot
-            .row(shot.row_of("agent · active · hold ")?)
-            .contains("holds"),
+        inner(&own).ends_with("hold 22m") && !own.contains("nothing"),
         "{}",
         shot.text()
     );
@@ -183,7 +191,7 @@ fn idle_and_parked_sessions_say_how_long() -> TestResult {
     model.update(Msg::Tick(at(12 * 60_000)));
     let shot = render(&model, 124, 32)?;
     assert!(
-        shot.row(shot.row_of("agent · idle")?).contains("idle 12m"),
+        shot.row(body_row(&shot, "idle 12m")?).contains("s-cb87"),
         "{}",
         shot.text()
     );
@@ -192,7 +200,7 @@ fn idle_and_parked_sessions_say_how_long() -> TestResult {
     model.update(Msg::View(Ok(snapshot(v))));
     let shot = render(&model, 124, 32)?;
     assert!(
-        shot.row(shot.row_of("agent · parked")?).contains("s-cb87"),
+        shot.row(body_row(&shot, "parked")?).contains("s-cb87"),
         "{}",
         shot.text()
     );
@@ -220,8 +228,8 @@ fn empty_home_lists_profiles_and_u() -> TestResult {
     v.profiles = profiles();
     let model = model_of(v, (100, 24));
     let shot = render(&model, 100, 24)?;
-    in_order(&shot, &["PROFILES", "default", "web-only", "press u"])?;
-    assert!(shot.row(shot.row_of("default")?).contains("api, web"));
+    in_order(&shot, &["profiles", "default", "web-only", "press u"])?;
+    assert!(shot.row(body_row(&shot, "default")?).contains("api, web"));
     assert!(!shot.has("loading"));
     Ok(())
 }
@@ -232,7 +240,7 @@ fn home_with_something_running_does_not_list_the_profiles() -> TestResult {
     v.profiles = profiles();
     let model = model_of(v, (100, 40));
     let shot = render(&model, 100, 40)?;
-    assert!(!shot.has("PROFILES"), "{}", shot.text());
+    assert!(!shot.has("profiles"), "{}", shot.text());
     Ok(())
 }
 
@@ -269,7 +277,7 @@ fn launches_that_run_or_failed_come_after_the_header_and_before_the_worktrees() 
     in_order(
         &shot,
         &[
-            "LAUNCHES",
+            "launches",
             "running",
             "failed",
             "running instances differ",
@@ -294,7 +302,7 @@ fn a_running_launch_says_where_each_service_is() -> TestResult {
     )];
     let model = model_of(v, (124, 40));
     let shot = render(&model, 124, 40)?;
-    let row = shot.row(shot.row_of("running")?);
+    let row = shot.row(body_row(&shot, "running")?);
     for words in ["api ready", "web planned", "db starting", "cache queued"] {
         assert!(row.contains(words), "{words} in {row}");
     }
@@ -322,7 +330,7 @@ fn a_succeeded_or_cancelled_run_is_not_listed() -> TestResult {
     done.record.end = Some((at(1), DevRunEnd::Succeeded));
     v.runs = vec![done];
     let model = model_of(v, (124, 40));
-    assert!(!render(&model, 124, 40)?.has("LAUNCHES"));
+    assert!(!render(&model, 124, 40)?.has("launches"));
     Ok(())
 }
 
@@ -337,14 +345,14 @@ fn warnings_and_events_come_last() -> TestResult {
     in_order(
         &shot,
         &[
-            "holds nothing",
-            "WARNINGS",
+            "nothing",
+            "warnings",
             "port 7078",
-            "RECENT EVENTS",
+            "recent events",
             "crashed, exit 1",
         ],
     )?;
-    let row = shot.row(shot.row_of("crashed, exit 1")?);
+    let row = shot.row(body_row(&shot, "crashed, exit 1")?);
     assert!(row.contains("3m ago") && row.contains("web"), "{row}");
     assert!(!shot.has("UTC"), "{}", shot.text());
     Ok(())
@@ -363,10 +371,14 @@ fn a_lingering_event_says_when_the_instance_stops() -> TestResult {
     let mut model = model_of(v, (124, 40));
     model.update(Msg::Tick(Timestamp(7 * 60_000)));
     let shot = render(&model, 124, 40)?;
-    let future = shot.row(shot.row_of("no holders; stops in")?);
+    let future = shot.row(body_row(&shot, "no holders; stops in")?);
     assert!(future.contains("no holders; stops in 3m"), "{future}");
-    let past = shot.row(shot.row_of("api  no holders")?);
-    assert!(!past.contains("stops in"), "{past}");
+    let rows = shot.rows();
+    let past = rows
+        .iter()
+        .find(|r| r.contains("no holders") && !r.contains("stops in"))
+        .ok_or("no row of a lingering event that is over")?;
+    assert!(past.contains("api"), "{past}");
     Ok(())
 }
 #[test]
@@ -471,7 +483,7 @@ fn a_worktree_header_has_the_branch_or_detached_and_the_path() -> TestResult {
     v.worktrees[1].is_here = true;
     let model = model_of(v, (124, 32));
     let shot = render(&model, 124, 32)?;
-    let row = shot.row(shot.row_of("detached")?);
+    let row = shot.row(body_row(&shot, "detached")?);
     assert!(row.contains("/elsewhere/checkout · you are here"), "{row}");
     assert!(
         shot.style_of("detached")?
@@ -515,7 +527,8 @@ fn an_event_of_another_checkout_names_it_and_the_kinds_have_words() -> TestResul
     for (_, words) in kinds {
         assert!(shot.has(words), "{words}\n{}", shot.text());
     }
-    assert!(shot.has("web@feat-map  started"), "{}", shot.text());
+    let row = shot.row(body_row(&shot, "web@feat-map")?);
+    assert!(row.contains("started"), "{}", shot.text());
     Ok(())
 }
 
@@ -543,7 +556,9 @@ fn the_state_column_keeps_its_width_when_a_state_changes() -> TestResult {
         timeshare_domain::instance::InstanceState::Starting;
     let starting_model = model_of(v, (124, 32));
     let starting = render(&starting_model, 124, 32)?;
-    assert_eq!(ready.find("by you"), starting.find("by you"));
+    let url = ready.find("https://localhost:7078");
+    assert!(url.is_some(), "{}", ready.text());
+    assert_eq!(url, starting.find("https://localhost:7078"));
     Ok(())
 }
 
@@ -573,8 +588,7 @@ fn a_session_hides_a_service_only_when_an_instance_of_this_checkout_lists_it() -
     let model = model_of(v.clone(), (124, 32));
     let shot = render(&model, 124, 32)?;
     assert!(
-        shot.row(shot.row_of("agent · active")?)
-            .contains("holds api"),
+        shot.row(body_row(&shot, "active")?).contains("api"),
         "{}",
         shot.text()
     );
@@ -585,7 +599,7 @@ fn a_session_hides_a_service_only_when_an_instance_of_this_checkout_lists_it() -
     let model = model_of(v, (124, 32));
     let shot = render(&model, 124, 32)?;
     assert!(
-        !shot.row(shot.row_of("agent · active")?).contains("holds"),
+        !shot.row(body_row(&shot, "active")?).contains("api"),
         "{}",
         shot.text()
     );
@@ -604,19 +618,13 @@ fn an_event_of_a_gone_instance_keeps_its_checkout_only_when_a_tab_knows_it() -> 
     without.events = vec![e];
     model.update(Msg::View(Ok(snapshot(without.clone()))));
     let shot = render(&model, 124, 32)?;
-    assert!(
-        shot.has("web@feat-map  started"),
-        "a tab knows it\n{}",
-        shot.text()
-    );
+    let row = shot.row(body_row(&shot, "web@feat-map")?);
+    assert!(row.contains("started"), "a tab knows it\n{}", shot.text());
     // No tab knows an instance that was never seen: no guess.
     let fresh = model_of(without, (124, 32));
     let shot = render(&fresh, 124, 32)?;
-    assert!(
-        shot.has("web  started") && !shot.has("web@"),
-        "{}",
-        shot.text()
-    );
+    let row = shot.row(body_row(&shot, "started")?);
+    assert!(row.contains("web") && !shot.has("web@"), "{}", shot.text());
     Ok(())
 }
 
@@ -659,17 +667,17 @@ fn clipped_lines_end_with_an_ellipsis() -> TestResult {
     v.runs = vec![run(HERE, &refs, RunState::Running, vec![plan("api")])];
     let model = model_of(v, (80, 40));
     let shot = render(&model, 80, 40)?;
-    for needle in ["held by holder-00", "service00 queued"] {
-        let row = shot.row(shot.row_of(needle)?);
-        assert!(row.ends_with('…'), "{row}");
-    }
+    let row = shot.row(body_row(&shot, "holder-00")?);
+    assert!(inner(&row).ends_with('…'), "{row}");
+    // The steps of a run wrap, and the last one is there.
+    assert!(shot.has("service11 queued"), "{}", shot.text());
     let mut hint = spec_view();
     hint.runs = vec![failed_run(&["web"])];
     hint.runs[0].record.end = Some((at(1), unresolved_end(&"w".repeat(120), 0)));
     let model = model_of(hint, (60, 40));
     let shot = render(&model, 60, 40)?;
-    let row = shot.row(shot.row_of("timeshare up wwww")?);
-    assert!(row.ends_with('…'), "{row}");
+    let row = shot.row(body_row(&shot, "timeshare up wwww")?);
+    assert!(inner(&row).ends_with('…'), "{row}");
     Ok(())
 }
 
@@ -713,19 +721,406 @@ fn a_launch_of_another_checkout_names_its_branch_or_its_directory() -> TestResul
     let model = model_of(v, (124, 40));
     let shot = render(&model, 124, 40)?;
     let line = |profile: &str| -> TestResult<String> {
-        let at = shot.row_of(profile)?;
+        let at = body_row(&shot, profile)?;
         Ok(shot.row(at))
     };
+    let front = line("front")?;
     assert!(
-        line("front")?.contains("front@fix-auth  failed"),
+        front.contains("front@fix-auth") && front.contains("failed"),
         "{}",
         shot.text()
     );
+    let solo = line("solo")?;
     assert!(
-        line("solo")?.contains("solo@other  running"),
+        solo.contains("solo@other") && solo.contains("running"),
         "{}",
         shot.text()
     );
     assert!(!line("mine")?.contains('@'), "{}", shot.text());
     Ok(())
+}
+
+/// The columns of the first cell of every `needle` below the tab bar.
+fn xs(shot: &Shot, needle: &str) -> Vec<u16> {
+    shot.find_all(needle)
+        .into_iter()
+        .filter(|(_, y)| *y >= 2)
+        .map(|(x, _)| x)
+        .collect()
+}
+
+/// The one column where every `needle` starts.
+fn column(shot: &Shot, needles: &[&str]) -> TestResult<u16> {
+    let mut found: Vec<u16> = Vec::new();
+    for needle in needles {
+        let here = xs(shot, needle);
+        assert!(
+            !here.is_empty(),
+            "`{needle}` is not drawn:\n{}",
+            shot.text()
+        );
+        found.extend(here);
+    }
+    let first = *found.first().ok_or("nothing found")?;
+    assert!(
+        found.iter().all(|x| *x == first),
+        "{needles:?} start at {found:?}:\n{}",
+        shot.text()
+    );
+    Ok(first)
+}
+
+#[test]
+fn every_box_has_the_same_columns_at_every_width() -> TestResult {
+    for width in [190_u16, 124, 110, 100, 80, 79, 49] {
+        let mut model = model_of(busy_view(), (width, 80));
+        model.update(Msg::Tick(Timestamp(1_000_000 + 12 * 60_000)));
+        let shot = render(&model, width, 80)?;
+        // A: the service, the session, the profile of a run, the age of an event.
+        let a = column(&shot, &["service ", "you@pts/3", "default ", "27m ago"])?;
+        let b = column(&shot, &["state", "kind", "running"])?;
+        assert!(b > a, "{width}");
+        // The services of the events are in B too.
+        let events = shot
+            .find_all("worker@feat-worker")
+            .into_iter()
+            .filter(|(_, y)| *y >= 3)
+            .map(|(x, _)| x)
+            .collect::<Vec<_>>();
+        assert!(
+            events.iter().all(|x| *x == b),
+            "{events:?} {b}\n{}",
+            shot.text()
+        );
+        // C, from 110 columns: url, activity, the steps of a run and the text of an event.
+        let spans = column(&shot, &["api queued", "crashed,"])?;
+        if width >= 110 {
+            let c = column(&shot, &["url", "activity"])?;
+            assert_eq!(c, spans, "{width}");
+            assert!(shot.has("https://localhost:7078"));
+        } else {
+            assert!(!shot.has("url") && !shot.has("activity"), "{width}");
+            assert!(shot.has("agent · "), "{width}");
+        }
+        // D, from 80 columns, is where the spanning text starts when C is gone.
+        if width >= 80 {
+            let d = column(&shot, &["started by  ", "time left"])?;
+            if width < 110 {
+                assert_eq!(d, spans, "{width}");
+            }
+            assert!(d > b, "{width}");
+        } else {
+            assert!(
+                !shot.has("started by  ") && !shot.has("time left"),
+                "{width}"
+            );
+        }
+        // E: held by, holds.
+        let e = column(&shot, &["held by", "holds"])?;
+        if width < 80 {
+            assert_eq!(e, spans, "{width}");
+        }
+        assert!(e >= b, "{width}");
+        for row in shot.rows() {
+            assert!(row.chars().count() <= usize::from(width), "{width}: {row}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_long_name_label_and_url_are_cut_in_their_cells_and_the_columns_stay() -> TestResult {
+    for width in [190_u16, 124, 100, 79, 49] {
+        let mut v = busy_view();
+        let long = "x".repeat(60);
+        v.worktrees[0].instances[0].instance.key.service = svc(&long);
+        v.worktrees[0].instances[0].instance.url = format!("https://{long}.example/{long}");
+        v.worktrees[0].sessions[0].label = long.clone();
+        v.worktrees[1].instances[0].started_by = Some(long);
+        let model = model_of(v, (width, 80));
+        let shot = render(&model, width, 80)?;
+        column(&shot, &["service ", "default "])?;
+        column(&shot, &["state", "kind"])?;
+        column(&shot, &["held by", "holds"])?;
+        if width >= 110 {
+            column(&shot, &["url", "activity"])?;
+        }
+        if width >= 80 {
+            column(&shot, &["started by  ", "time left"])?;
+        }
+        let cut: Vec<String> = shot
+            .rows()
+            .into_iter()
+            .skip(2)
+            .filter(|r| r.contains("xxxx"))
+            .collect();
+        assert!(!cut.is_empty(), "{}", shot.text());
+        for row in cut {
+            assert!(row.contains("…"), "{row}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ready_is_followed_by_exactly_the_gap_when_all_states_are_short() -> TestResult {
+    let model = model_of(spec_view(), (124, 32));
+    let shot = render(&model, 124, 32)?;
+    let (x, y) = shot
+        .find_all("ready")
+        .into_iter()
+        .find(|(_, y)| *y >= 2)
+        .ok_or("no ready")?;
+    let row: Vec<char> = shot.row(y).chars().collect();
+    let after = usize::from(x) + "ready".len();
+    let blanks = row[after..].iter().take_while(|c| **c == ' ').count();
+    // The column is eight cells wide at least, and the gap is three.
+    assert_eq!(blanks, (8 - "ready".len()) + 3, "{}", shot.row(y));
+    Ok(())
+}
+
+#[test]
+fn a_long_state_widens_the_state_column_of_every_box() -> TestResult {
+    let model = model_of(busy_view(), (124, 60));
+    let shot = render(&model, 124, 60)?;
+    let (x, _) = shot.find("https://localhost:7078").ok_or("no url")?;
+    let plain_model = model_of(spec_view(), (124, 60));
+    let plain_shot = render(&plain_model, 124, 60)?;
+    let (plain_x, _) = plain_shot.find("https://localhost:7078").ok_or("no url")?;
+    assert!(x > plain_x, "{x} {plain_x}");
+    // And it is the same x in the box that has no long state.
+    let urls = xs(&shot, "https://");
+    assert!(urls.iter().all(|u| *u == x), "{urls:?}");
+    Ok(())
+}
+
+#[test]
+fn the_sections_are_rounded_dim_boxes_with_the_title_in_the_border() -> TestResult {
+    let mut model = model_of(busy_view(), (124, 60));
+    model.update(Msg::Tick(Timestamp(1_000_000 + 12 * 60_000)));
+    let shot = render(&model, 124, 60)?;
+    let corners = shot.find_all("╭");
+    assert_eq!(
+        corners.len(),
+        4,
+        "launches, two worktrees, events\n{}",
+        shot.text()
+    );
+    for (x, y) in &corners {
+        assert_eq!(*x, 1);
+        assert!(shot.style_at(*x, *y).add_modifier.contains(Modifier::DIM));
+        assert!(
+            shot.row(y - 1).trim().is_empty(),
+            "one blank row between boxes"
+        );
+    }
+    assert_eq!(shot.find_all("╮").len(), 4);
+    assert!(shot.find_all("╮").iter().all(|(x, _)| *x == 122));
+    assert_eq!(shot.find_all("╰").len(), 4);
+    assert_eq!(shot.find_all("╯").len(), 4);
+    for title in ["launches", "recent events"] {
+        let (x, y) = shot.find(&format!("╭ {title}")).ok_or(title)?;
+        assert_eq!(
+            shot.row(y)
+                .chars()
+                .nth(usize::from(x) + 2 + title.len() + 1),
+            Some('─')
+        );
+    }
+    let (x, y) = shot.find("main").ok_or("no main")?;
+    assert!(shot.style_at(x, y).add_modifier.contains(Modifier::BOLD));
+    let (x, y) = shot.find("primary checkout").ok_or("no checkout")?;
+    assert!(shot.style_at(x, y).add_modifier.contains(Modifier::DIM));
+    let (x, y) = shot.find("│ ").ok_or("no side border")?;
+    assert!(shot.style_at(x, y).add_modifier.contains(Modifier::DIM));
+    Ok(())
+}
+
+#[test]
+fn below_50_columns_the_sections_have_title_lines_and_no_boxes() -> TestResult {
+    let model = model_of(busy_view(), (49, 80));
+    let shot = render(&model, 49, 80)?;
+    assert!(
+        !shot.has("╭") && !shot.has("│") && !shot.has("╰"),
+        "{}",
+        shot.text()
+    );
+    in_order(&shot, &["launches", "main", "feat-worker", "recent events"])?;
+    let (x, _) = shot.find("main ·").ok_or("no title")?;
+    assert_eq!(x, 1);
+    let model = model_of(busy_view(), (50, 80));
+    assert!(render(&model, 50, 80)?.has("╭"));
+    Ok(())
+}
+
+#[test]
+fn a_title_that_is_too_long_is_cut_in_the_border() -> TestResult {
+    let mut v = busy_view();
+    v.worktrees[0].branch = Some("b".repeat(200));
+    let model = model_of(v, (124, 60));
+    let shot = render(&model, 124, 60)?;
+    let row = shot.row(body_row(&shot, "bbbb")?);
+    assert!(row.contains('…') && row.ends_with('╮'), "{row}");
+    assert_eq!(row.chars().count(), 123, "{row}");
+    Ok(())
+}
+
+#[test]
+fn a_table_with_no_rows_has_no_header_and_two_tables_have_a_blank_row_between() -> TestResult {
+    // fix-auth of the spec view has sessions but no instances.
+    let model = model_of(spec_view(), (124, 40));
+    let shot = render(&model, 124, 40)?;
+    assert_eq!(shot.count("service"), 1, "{}", shot.text());
+    assert_eq!(shot.count("session"), 2, "{}", shot.text());
+    let service = body_row(&shot, "service")?;
+    let session = body_row(&shot, "session")?;
+    let between = shot.row(session - 1);
+    assert!(
+        between.trim().trim_matches('│').trim().is_empty(),
+        "a blank row between the tables: {between}"
+    );
+    assert!(service < session);
+    // A worktree with instances only has no session header.
+    let mut v = spec_view();
+    v.worktrees.iter_mut().for_each(|w| w.sessions.clear());
+    let model = model_of(v, (124, 40));
+    let shot = render(&model, 124, 40)?;
+    assert!(
+        shot.has("service") && !shot.has("session"),
+        "{}",
+        shot.text()
+    );
+    Ok(())
+}
+
+#[test]
+fn no_name_or_state_of_home_is_dim_and_held_names_are_bold() -> TestResult {
+    let model = model_of(busy_view(), (124, 60));
+    let shot = render(&model, 124, 60)?;
+    for needle in [
+        "api ",
+        "web ",
+        "ready",
+        "crashed (exit 137)",
+        "s-cb87",
+        "you@pts/3",
+    ] {
+        let hits: Vec<(u16, u16)> = shot
+            .find_all(needle)
+            .into_iter()
+            .filter(|(_, y)| *y >= 2)
+            .collect();
+        assert!(!hits.is_empty(), "{needle}");
+        for (x, y) in hits {
+            let style = shot.style_at(x, y);
+            assert!(
+                !style.add_modifier.contains(Modifier::DIM),
+                "`{needle}` at {x},{y} is dim\n{}",
+                shot.text()
+            );
+        }
+    }
+    let held = body_row(&shot, "◆ api")?;
+    let (x, _) = shot
+        .find_all("◆ api")
+        .into_iter()
+        .find(|(_, y)| *y == held)
+        .ok_or("no held")?;
+    assert!(
+        shot.style_at(x + 2, held)
+            .add_modifier
+            .contains(Modifier::BOLD)
+    );
+    let far = body_row(&shot, "○ api")?;
+    let (x, _) = shot
+        .find_all("○ api")
+        .into_iter()
+        .find(|(_, y)| *y == far)
+        .ok_or("no far")?;
+    assert!(
+        !shot
+            .style_at(x + 2, far)
+            .add_modifier
+            .contains(Modifier::BOLD),
+        "a view-only name is normal"
+    );
+    // The mark has the color of the state without dim.
+    assert_eq!(shot.style_at(x, far).fg, Some(Color::Green));
+    assert!(!shot.style_at(x, far).add_modifier.contains(Modifier::DIM));
+    let (x, y) = shot.find("○ worker").ok_or("no worker")?;
+    assert_eq!(shot.style_at(x, y).fg, Some(Color::Red));
+    assert!(!shot.style_at(x + 2, y).add_modifier.contains(Modifier::DIM));
+    Ok(())
+}
+
+#[test]
+fn the_headers_are_dim_and_no_holders_and_nothing_are_dim() -> TestResult {
+    let mut v = busy_view();
+    v.worktrees[1].sessions[0].holds.clear();
+    let model = model_of(v, (124, 60));
+    let shot = render(&model, 124, 60)?;
+    for needle in [
+        "service",
+        "state",
+        "url",
+        "started by",
+        "held by",
+        "session",
+        "kind",
+        "activity",
+        "time left",
+        "holds",
+        "no holders",
+        "nothing",
+    ] {
+        let (x, y) = shot
+            .find_all(needle)
+            .into_iter()
+            .find(|(_, y)| *y >= 2)
+            .ok_or(needle)?;
+        assert!(
+            shot.style_at(x, y).add_modifier.contains(Modifier::DIM),
+            "{needle}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_session_row_has_activity_time_left_and_holds_in_columns() -> TestResult {
+    let mut model = model_of(busy_view(), (124, 60));
+    model.update(Msg::Tick(Timestamp(1_000_000 + 12 * 60_000)));
+    let shot = render(&model, 124, 60)?;
+    let idle = shot.row(body_row(&shot, "idle 12m")?);
+    assert!(
+        idle.contains("parks 18m") && idle.contains("agent"),
+        "{idle}"
+    );
+    let human = shot.row(body_row(&shot, "human")?);
+    assert!(
+        human.contains("11h 58m") && human.contains("human"),
+        "{human}"
+    );
+    Ok(())
+}
+
+/// Every line of Home at `width` fits, and a row of a box closes at the column of the box.
+fn assert_lines_fit(model: &Model, width: u16) {
+    for line in &crate::view::ui::home::lines(model, width) {
+        assert!(line.width() <= usize::from(width), "{width}: {line}");
+        let text = line.to_string();
+        if width >= 50 && text.starts_with(" │") {
+            assert!(text.ends_with(" │"), "{width}: {text}");
+            assert_eq!(line.width(), usize::from(width) - 1, "{width}: {text}");
+        }
+    }
+}
+
+#[test]
+fn home_lines_fit_every_width_and_the_boxes_close_at_the_same_column() {
+    for width in 0..=130_u16 {
+        for view in [busy_view(), hostile_view(false), spec_view()] {
+            assert_lines_fit(&model_of(view, (width, 40)), width);
+        }
+    }
 }

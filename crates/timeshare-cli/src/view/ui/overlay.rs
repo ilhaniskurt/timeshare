@@ -179,7 +179,7 @@ fn confirm_box(frame: &mut Frame<'_>, body: Rect, confirm: &Confirm) {
     boxed(frame, body, &spec);
 }
 
-fn mode_word(mode: Mode) -> &'static str {
+pub(crate) fn mode_word(mode: Mode) -> &'static str {
     match mode {
         Mode::Auto => "auto",
         Mode::Shared => "shared",

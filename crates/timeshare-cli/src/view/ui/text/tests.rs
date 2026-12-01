@@ -67,8 +67,21 @@ fn a_prefix_that_leaves_room_hangs() {
     let prefix = [piece("abc", Style::default()), plain("  ")];
     let rest = [plain("one two three four five six")];
     let rows = rows_of(&hanging(&prefix, &rest, 20));
-    assert_eq!(rows[0], "abc  one two three f");
-    assert!(rows[1].starts_with("     "), "{rows:?}");
+    assert_eq!(rows[0], "abc  one two three");
+    assert_eq!(rows[1], "     four five six");
+}
+
+#[test]
+fn a_hanging_text_breaks_at_blanks_and_cuts_only_a_word_that_is_too_long() {
+    let prefix = [plain("ab ")];
+    let rest = [plain("xx yyyyyyyyyyyyyyy z")];
+    let rows = rows_of(&hanging(&prefix, &rest, 16));
+    assert_eq!(rows, ["ab xx", "   yyyyyyyyyyyyy", "   yy z"]);
+    // The rows after the first never start with a blank.
+    for row in &rows[1..] {
+        let rest: String = row.chars().skip(3).collect();
+        assert!(!rest.starts_with(' '), "{row:?}");
+    }
 }
 
 #[test]

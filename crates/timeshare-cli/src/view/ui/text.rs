@@ -40,6 +40,16 @@ pub(crate) fn time_left(t: TimeLeft) -> String {
     }
 }
 
+/// The time left of a session in a table that says `time left` in its header: `11h 58m`,
+/// `hold 22m`, `parks 18m`.
+pub(crate) fn time_cell(t: TimeLeft) -> String {
+    match t {
+        TimeLeft::HumanExpiry(d) => short(d),
+        TimeLeft::Hold(d) => format!("hold {}", short(d)),
+        TimeLeft::Park(d) => format!("parks {}", short(d)),
+    }
+}
+
 /// How long ago: `3m ago`.
 pub(crate) fn ago(d: Duration) -> String {
     format!("{} ago", short(d))
@@ -284,7 +294,7 @@ pub(crate) fn hanging(prefix: &[Piece], rest: &[Piece], limit: u16) -> Vec<Line<
             .collect();
     }
     let inner = u16::try_from(limit_cells - indent).unwrap_or(0);
-    wrap(rest, inner)
+    wrap_words(rest, inner)
         .into_iter()
         .enumerate()
         .map(|(n, row)| {
@@ -293,22 +303,82 @@ pub(crate) fn hanging(prefix: &[Piece], rest: &[Piece], limit: u16) -> Vec<Line<
             } else {
                 vec![plain(" ".repeat(indent))]
             };
-            let row = if n == 0 { row } else { trim_start(row) };
             line_of([head, row].concat())
         })
         .collect()
 }
 
-/// `row` without the blanks at its start: a row that continues a text starts at its indent.
-fn trim_start(mut row: Vec<Piece>) -> Vec<Piece> {
-    while let Some(first) = row.first_mut() {
-        first.text = first.text.trim_start().to_owned();
-        if !first.text.is_empty() {
+/// `rest` in rows of `limit` columns, broken at blanks; a word that is longer than a row is
+/// cut inside. A row that continues the text has no blank at its start.
+fn wrap_words(rest: &[Piece], limit: u16) -> Vec<Vec<Piece>> {
+    let width = usize::from(limit).max(1);
+    let clusters: Vec<(String, Style, usize)> = rest
+        .iter()
+        .flat_map(|p| {
+            Span::raw(p.text.as_str())
+                .styled_graphemes(Style::default())
+                .map(|g| {
+                    (
+                        g.symbol.to_owned(),
+                        p.style,
+                        usize::from(g.symbol.cell_width()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|(_, _, w)| *w > 0)
+        .collect();
+    let mut rows: Vec<Vec<Piece>> = vec![Vec::new()];
+    let mut column = 0;
+    let mut at = 0;
+    while at < clusters.len() {
+        let blank = clusters[at].0 == " ";
+        let run = clusters[at..]
+            .iter()
+            .take_while(|c| (c.0 == " ") == blank)
+            .count();
+        let word = &clusters[at..at + run];
+        at += run;
+        let word_width: usize = word.iter().map(|c| c.2).sum();
+        if column > 0 && column + word_width > width {
+            if let Some(row) = rows.last_mut() {
+                end_trim(row);
+            }
+            rows.push(Vec::new());
+            column = 0;
+        }
+        if blank && rows.len() > 1 && column == 0 {
+            continue;
+        }
+        for (symbol, style, w) in word {
+            if column > 0 && column + w > width {
+                rows.push(Vec::new());
+                column = 0;
+            }
+            if let Some(row) = rows.last_mut() {
+                match row.last_mut() {
+                    Some(last) if last.style == *style => last.text.push_str(symbol),
+                    _ => row.push(Piece {
+                        text: symbol.clone(),
+                        style: *style,
+                    }),
+                }
+            }
+            column += w;
+        }
+    }
+    rows
+}
+
+/// `row` without the blanks at its end.
+fn end_trim(row: &mut Vec<Piece>) {
+    while let Some(last) = row.last_mut() {
+        last.text.truncate(last.text.trim_end().len());
+        if !last.text.is_empty() {
             break;
         }
-        row.remove(0);
+        row.pop();
     }
-    row
 }
 
 /// A text cut into rows of `limit` columns, one `Line` each. Newlines are spaces.
