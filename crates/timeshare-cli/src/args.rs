@@ -144,7 +144,8 @@ pub(crate) enum UserCommand {
         #[arg(long)]
         raw: bool,
     },
-    /// Leave a service and stop it when no live holder is left.
+    /// Leave a service and stop it when no live holder is left; or stop the lingering
+    /// (`--linger`) or all (`--every`) instances of this project.
     Stop {
         #[arg(required_unless_present_any = ["linger", "every"])]
         service: Option<String>,

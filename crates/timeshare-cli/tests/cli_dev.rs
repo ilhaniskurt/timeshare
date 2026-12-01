@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
 use support::detached::{Detached, Mode, Started};
+use support::pty::Pty;
 use support::{try_wait_for, wait_for};
 use timeshare_app::testing::TestResult;
 use timeshare_domain::instance::{Instance, InstanceState};
@@ -63,6 +64,22 @@ runtime = "command"
 cmd = ["python3", "-I", "-m", "http.server", "{port}", "--bind", "127.0.0.1"]
 ready = { http = "/" }
 linger = "1m"
+"#;
+
+/// Two services; `dev up` starts both.
+const TWO: &str = r#"name = "demo"
+
+[services.api]
+runtime = "command"
+cmd = ["python3", "-I", "-m", "http.server", "{port}", "--bind", "127.0.0.1"]
+ready = { http = "/" }
+linger = "1s"
+
+[services.web]
+runtime = "command"
+cmd = ["python3", "-I", "-m", "http.server", "{port}", "--bind", "127.0.0.1"]
+ready = { http = "/" }
+linger = "1s"
 "#;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -600,6 +617,64 @@ fn stop_every_yes_stops_held_instances() -> TestResult {
     assert_code(&out, 0);
     assert_eq!(text(&out.stdout), "api  stopped\n");
     assert!(all_gone(&world)?, "{:?}", world.instances()?);
+    Ok(())
+}
+
+/// `stop --every` on a terminal, after `dev up`: it asks, shows what it would stop, and
+/// gets `answer`. Returns the pty once the command has ended with exit 0.
+fn stop_every_answered(world: &Detached, answer: &[u8]) -> TestResult<Pty> {
+    assert_code(&world.run(None, &["dev", "up"])?, 0);
+    let pty = Pty::start(world, &["stop", "--every"], &[])?;
+    pty.wait_text("Continue? [y/N]")?;
+    let screen = pty.screen();
+    assert!(screen.contains("stop api (demo"), "{screen}");
+    assert!(screen.contains("  held by you"), "{screen}");
+    pty.send(answer)?;
+    assert_eq!(pty.exit_code(WAIT)?, 0, "{}", pty.screen());
+    Ok(pty)
+}
+
+#[test]
+fn stop_every_answered_no_on_a_terminal_stops_nothing() -> TestResult {
+    let world = world(FAST)?;
+
+    let pty = stop_every_answered(&world, b"n\r")?;
+
+    pty.wait_text("nothing stopped")?;
+    let api = world.instances()?;
+    assert_eq!(api.len(), 1, "{api:?}");
+    assert!(!api[0].state.is_leaving(), "{api:?}");
+    Ok(())
+}
+
+#[test]
+fn stop_every_answered_yes_on_a_terminal_stops_it() -> TestResult {
+    let world = world(FAST)?;
+
+    let pty = stop_every_answered(&world, b"y\r")?;
+
+    pty.wait_text("api  stopped")?;
+    assert!(all_gone(&world)?, "{:?}", world.instances()?);
+    Ok(())
+}
+
+#[test]
+fn stop_every_owned_stops_only_what_the_human_started() -> TestResult {
+    let world = world(TWO)?;
+    let agent = world.run(Some("sess-ab12"), &["up", "api"])?;
+    assert_code(&agent, 0);
+    assert_code(&world.run(None, &["dev", "up"])?, 0);
+    assert_eq!(world.instances()?.len(), 2, "{:?}", world.instances()?);
+
+    let out = world.run(None, &["stop", "--every", "--owned", "-y"])?;
+
+    assert_code(&out, 0);
+    assert_eq!(text(&out.stdout), "web  stopped\n");
+    let left = || -> TestResult<bool> {
+        let instances = world.instances()?;
+        Ok(instances.len() == 1 && instances[0].key.service.0 == "api")
+    };
+    assert!(try_wait_for(WAIT, left)?, "{:?}", world.instances()?);
     Ok(())
 }
 
