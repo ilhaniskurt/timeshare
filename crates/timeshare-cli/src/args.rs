@@ -1,5 +1,7 @@
 //! The command line.
 
+use clap::builder::Styles;
+use clap::builder::styling::{AnsiColor, Effects};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::time::Duration;
 use timeshare_app::error::AppError;
@@ -13,9 +15,17 @@ use timeshare_domain::telemetry::Since;
 /// The log lines `logs` prints when the caller gives no number.
 pub(crate) const DEFAULT_LOG_LINES: usize = 100;
 
+/// The colors of `--help` on a terminal: green bold headings, cyan commands and flags. Clap
+/// writes no color to a pipe, a file or a terminal under `NO_COLOR`.
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Cyan.on_default())
+    .placeholder(AnsiColor::Cyan.on_default().effects(Effects::DIMMED));
+
 /// Share dev processes between Claude Code sessions.
 #[derive(Debug, Parser)]
-#[command(name = "timeshare", version)]
+#[command(name = "timeshare", version, styles = STYLES)]
 pub(crate) struct Cli {
     #[command(flatten)]
     pub global: Global,
