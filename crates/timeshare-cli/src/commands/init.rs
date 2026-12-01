@@ -1,6 +1,6 @@
 //! `timeshare init`: writes a commented `timeshare.toml` template in the current directory.
 
-use super::Ctx;
+use super::{Ctx, rich};
 use crate::output::Done;
 use serde::Serialize;
 use std::fs::OpenOptions;
@@ -87,5 +87,9 @@ pub(super) fn run(ctx: &Ctx) -> Done {
             path.display()
         ))),
     };
-    ctx.emit(&result, |v| format!("wrote {}", v.path))
+    ctx.emit_rich(
+        &result,
+        |v| format!("wrote {}", v.path),
+        |v, look| rich::simple::init(&v.path).render(look),
+    )
 }

@@ -1,10 +1,12 @@
 //! `timeshare setup <harness>`: connect timeshare to a harness, show its state or undo it.
 
-use super::Ctx;
 use super::confirm::confirm;
+use super::{Ctx, rich};
 use crate::args::{SetupArgs, SetupMode};
 use crate::compose::{EnvSnapshot, install_deps};
 use crate::output::Done;
+use crate::term::live::wait;
+use crate::term::look::Look;
 use serde::Serialize;
 use timeshare_app::deps::InstallDeps;
 use timeshare_app::error::AppError;
@@ -13,23 +15,23 @@ use timeshare_app::usecases::setup::{
 };
 use timeshare_domain::install::HarnessStatus;
 
-const RESTART: &str = "restart Claude Code to load the plugin";
+pub(super) const RESTART: &str = "restart Claude Code to load the plugin";
 
 /// What `setup` did, as JSON.
 #[derive(Serialize)]
 pub(crate) struct SetupView {
-    harness: &'static str,
-    result: SetupResult,
-    marketplace: Option<String>,
-    plugin_version: Option<String>,
+    pub(super) harness: &'static str,
+    pub(super) result: SetupResult,
+    pub(super) marketplace: Option<String>,
+    pub(super) plugin_version: Option<String>,
     /// True when the user has to restart the harness to load the change.
-    restart: bool,
+    pub(super) restart: bool,
 }
 
 /// How a `setup` ended. `SetUp` and `Partial` come only from `--status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum SetupResult {
+pub(super) enum SetupResult {
     SetUp,
     Partial,
     Installed,
@@ -44,11 +46,13 @@ pub(super) fn run(ctx: &Ctx, args: &SetupArgs) -> Done {
     let install = install_deps(&EnvSnapshot::capture());
     let harness = args.harness.name();
     let result = match args.mode() {
-        SetupMode::Status => status(&install, harness),
-        SetupMode::Remove => remove(&install, harness, args.yes),
-        SetupMode::Install { force } => install_plugin(&install, harness, args.yes, force),
+        SetupMode::Status => wait(&ctx.screen.err, "Checking", || status(&install, harness)),
+        SetupMode::Remove => remove(&install, harness, args.yes, &ctx.screen.err),
+        SetupMode::Install { force } => {
+            install_plugin(&install, harness, (args.yes, force), &ctx.screen.err)
+        }
     };
-    ctx.emit(&result, human)
+    ctx.emit_rich(&result, human, |v, look| rich::setup::block(v).render(look))
 }
 
 fn view(harness: &'static str, result: SetupResult, restart: bool) -> SetupView {
@@ -82,8 +86,8 @@ fn status(install: &InstallDeps, harness: &'static str) -> Result<SetupView, App
 fn install_plugin(
     install: &InstallDeps,
     harness: &'static str,
-    yes: bool,
-    force: bool,
+    (yes, force): (bool, bool),
+    look: &Look,
 ) -> Result<SetupView, AppError> {
     let plan = setup_plan(install, harness)?;
     let marketplace = Some(describe_source(&plan.marketplace));
@@ -102,7 +106,7 @@ fn install_plugin(
                     .iter()
                     .map(|argv| format!("  {}", argv.join(" "))),
             );
-            if !confirm(&what, yes)? {
+            if !confirm(&what, yes, look)? {
                 return Ok(view(harness, SetupResult::Declined, false));
             }
             setup_apply(install, &plan, force)?;
@@ -119,7 +123,12 @@ fn install_plugin(
     })
 }
 
-fn remove(install: &InstallDeps, harness: &'static str, yes: bool) -> Result<SetupView, AppError> {
+fn remove(
+    install: &InstallDeps,
+    harness: &'static str,
+    yes: bool,
+    look: &Look,
+) -> Result<SetupView, AppError> {
     let what = match setup_status(install, harness)? {
         HarnessStatus::NotInstalled => return Ok(view(harness, SetupResult::NotSetUp, false)),
         HarnessStatus::Partial { .. } => [format!(
@@ -129,7 +138,7 @@ fn remove(install: &InstallDeps, harness: &'static str, yes: bool) -> Result<Set
             "{harness}: timeshare will uninstall the plugin and remove its marketplace"
         )],
     };
-    if !confirm(&what, yes)? {
+    if !confirm(&what, yes, look)? {
         return Ok(view(harness, SetupResult::Declined, false));
     }
     setup_remove(install, harness)?;

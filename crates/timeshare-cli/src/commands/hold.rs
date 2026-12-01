@@ -1,6 +1,6 @@
 //! `timeshare hold --for <duration>`.
 
-use super::{Call, Ctx};
+use super::{Call, Ctx, rich};
 use crate::output::Done;
 use serde::Serialize;
 use std::time::{Duration, UNIX_EPOCH};
@@ -11,17 +11,22 @@ use timeshare_app::usecases::hold::hold;
 #[derive(Serialize)]
 pub(crate) struct HoldView {
     /// Milliseconds since the epoch.
-    until: u64,
+    pub(super) until: u64,
 }
 
 pub(crate) fn run(ctx: &Ctx, d: Duration) -> Done {
-    ctx.emit(&view(&ctx.call(), d), |v| {
-        let at = UNIX_EPOCH + Duration::from_millis(v.until);
-        format!(
-            "this session counts as live until {} (UTC)",
-            humantime::format_rfc3339_seconds(at)
-        )
-    })
+    let now = ctx.deps.clock.now();
+    ctx.emit_rich(
+        &view(&ctx.call(), d),
+        |v| {
+            let at = UNIX_EPOCH + Duration::from_millis(v.until);
+            format!(
+                "this session counts as live until {} (UTC)",
+                humantime::format_rfc3339_seconds(at)
+            )
+        },
+        |v, look| rich::simple::hold(v.until, now).render(look),
+    )
 }
 
 /// Runs `hold` and returns its JSON view.

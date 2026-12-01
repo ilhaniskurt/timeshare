@@ -1,6 +1,6 @@
 //! `timeshare events [--unseen] [--context]`.
 
-use super::{Call, ContextView, Ctx};
+use super::{Call, ContextView, Ctx, rich};
 use crate::output::Done;
 use serde::Serialize;
 use timeshare_app::error::AppError;
@@ -10,7 +10,7 @@ use timeshare_domain::event::Event;
 /// `events` as JSON.
 #[derive(Serialize)]
 pub(crate) struct EventsView {
-    events: Vec<Event>,
+    pub(super) events: Vec<Event>,
 }
 
 pub(crate) fn run(ctx: &Ctx, unseen: bool, context: bool) -> Done {
@@ -21,9 +21,12 @@ pub(crate) fn run(ctx: &Ctx, unseen: bool, context: bool) -> Done {
         });
         return ctx.emit(&view, |v| v.context.clone().unwrap_or_default());
     }
-    ctx.emit(&result.map(|events| EventsView { events }), |v| {
-        events_text(&ctx.deps, &v.events).unwrap_or_else(|| "no events".into())
-    })
+    let now = ctx.deps.clock.now();
+    ctx.emit_rich(
+        &result.map(|events| EventsView { events }),
+        |v| events_text(&ctx.deps, &v.events).unwrap_or_else(|| "no events".into()),
+        |v, look| rich::events::block(&v.events, now).render(look),
+    )
 }
 
 /// Runs `events` without `--context` and returns its JSON view.

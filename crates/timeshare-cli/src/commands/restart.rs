@@ -1,7 +1,7 @@
 //! `timeshare restart <service> [--take <cap>]… [--from <instance>] [--force]`.
 
-use super::Ctx;
 use super::up::{ServiceView, note_work_dir, service_text, up_error_text};
+use super::{Ctx, rich};
 use crate::args::TakeArgs;
 use crate::output::Done;
 use timeshare_app::deps::Deps;
@@ -22,7 +22,12 @@ pub(crate) fn run(ctx: &Ctx, service: &str, take: &TakeArgs) -> Done {
         note_work_dir(&ctx.call(), &result);
         result
     });
-    ctx.emit_with(&result, service_text, up_error_text)
+    ctx.emit_all(
+        &result,
+        service_text,
+        |s, look| rich::up::block(std::slice::from_ref(s), look).render(look),
+        up_error_text,
+    )
 }
 
 /// Runs `restart` and returns its JSON view.

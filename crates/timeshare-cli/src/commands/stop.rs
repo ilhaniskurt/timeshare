@@ -2,8 +2,9 @@
 
 use super::confirm::confirm;
 use super::dev_text::{down_text, down_view};
-use super::{Ctx, HolderView, holders_text, id_strings, warning_lines};
+use super::{Ctx, HolderView, holders_text, id_strings, rich, warning_lines};
 use crate::output::Done;
+use crate::term::live::wait;
 use serde::Serialize;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::dev::DownReport;
@@ -12,16 +13,16 @@ use timeshare_app::usecases::stop_many::{Pick, Preview, StopMany, stop_many, sto
 use timeshare_domain::ids::ServiceName;
 
 #[derive(Serialize)]
-struct StopView {
-    stopped: Vec<String>,
-    kept: Vec<KeptView>,
-    warnings: Vec<String>,
+pub(super) struct StopView {
+    pub(super) stopped: Vec<String>,
+    pub(super) kept: Vec<KeptView>,
+    pub(super) warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct KeptView {
-    instance: String,
-    holders: Vec<HolderView>,
+pub(super) struct KeptView {
+    pub(super) instance: String,
+    pub(super) holders: Vec<HolderView>,
 }
 
 impl From<StopReport> for StopView {
@@ -73,16 +74,23 @@ pub(super) const fn pick(linger: bool, every: bool) -> Option<Pick> {
 
 fn one(ctx: &Ctx, service: &str, force: bool) -> Done {
     let service = ServiceName(service.to_owned());
-    let result = stop(&ctx.deps, &ctx.cwd, &ctx.hint, &service, force).map(StopView::from);
-    ctx.emit(&result, human)
+    let result = wait(&ctx.screen.err, "Stopping", || {
+        stop(&ctx.deps, &ctx.cwd, &ctx.hint, &service, force)
+    })
+    .map(StopView::from);
+    ctx.emit_rich(&result, human, |v, look| rich::stop::one(v).render(look))
 }
 
 fn many(ctx: &Ctx, b: &Bulk) -> Done {
     match bulk(ctx, b) {
-        Ok(Some(report)) => ctx.emit(&Ok(down_view(&report)), down_text),
-        Ok(None) => ctx.emit(&Ok(down_view(&DownReport::default())), |_| {
-            "nothing stopped".to_owned()
+        Ok(Some(report)) => ctx.emit_rich(&Ok(down_view(&report)), down_text, |v, look| {
+            rich::stop::down(v).render(look)
         }),
+        Ok(None) => ctx.emit_rich(
+            &Ok(down_view(&DownReport::default())),
+            |_| "nothing stopped".to_owned(),
+            |_, look| rich::stop::nothing().render(look),
+        ),
         Err(e) => ctx.emit_error(e),
     }
 }
@@ -98,7 +106,7 @@ fn bulk(ctx: &Ctx, b: &Bulk) -> Result<Option<DownReport>, AppError> {
     };
     if b.pick == Pick::Every {
         let preview = stop_many_preview(&ctx.deps, &ctx.cwd, &req)?;
-        if !preview.is_empty() && !confirm(&question(&preview), b.yes)? {
+        if !preview.is_empty() && !confirm(&question(&preview), b.yes, &ctx.screen.err)? {
             return Ok(None);
         }
         req.only = Some(preview.iter().map(Preview::run).collect());

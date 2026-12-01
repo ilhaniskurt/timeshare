@@ -1,5 +1,6 @@
 //! `timeshare ls`.
 
+use super::rich;
 use super::{Call, ContextView, Ctx, HolderView, holders_text, millis, warning_lines};
 use crate::output::Done;
 use crate::term::live::wait;
@@ -17,37 +18,37 @@ use timeshare_domain::time::duration_text;
 /// `ls` as JSON.
 #[derive(Serialize)]
 pub(crate) struct ListView {
-    instances: Vec<InstanceLine>,
-    foreign: Vec<ForeignLine>,
-    warnings: Vec<String>,
+    pub(super) instances: Vec<InstanceLine>,
+    pub(super) foreign: Vec<ForeignLine>,
+    pub(super) warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct InstanceLine {
+pub(super) struct InstanceLine {
     id: String,
-    project: String,
-    service: String,
-    checkout: String,
+    pub(super) project: String,
+    pub(super) service: String,
+    pub(super) checkout: String,
     ordinal: u16,
-    state: &'static str,
-    url: String,
+    pub(super) state: &'static str,
+    pub(super) url: String,
     port: u16,
-    branch: Option<String>,
-    worktree: bool,
+    pub(super) branch: Option<String>,
+    pub(super) worktree: bool,
     is_primary: bool,
-    holders: Vec<HolderView>,
-    stale: Option<Vec<String>>,
-    lingering_left_ms: Option<u64>,
-    human_time_left_ms: Option<u64>,
+    pub(super) holders: Vec<HolderView>,
+    pub(super) stale: Option<Vec<String>>,
+    pub(super) lingering_left_ms: Option<u64>,
+    pub(super) human_time_left_ms: Option<u64>,
     free_slots: BTreeMap<String, u32>,
     uptime_ms: u64,
 }
 
 #[derive(Serialize)]
-struct ForeignLine {
-    port: u16,
-    pid: Option<u32>,
-    cmd: Option<String>,
+pub(super) struct ForeignLine {
+    pub(super) port: u16,
+    pub(super) pid: Option<u32>,
+    pub(super) cmd: Option<String>,
 }
 
 impl From<&InstanceView> for InstanceLine {
@@ -106,7 +107,9 @@ pub(crate) fn run(ctx: &Ctx, mine: bool, all_projects: bool, context: bool) -> D
         return ctx.emit(&view, |v| v.context.clone().unwrap_or_default());
     }
     let report = wait(&ctx.screen.err, "Listing", || list(&ctx.deps, &req));
-    ctx.emit(&report.map(ListView::from), human)
+    ctx.emit_rich(&report.map(ListView::from), human, |v, look| {
+        rich::ls::block(v, all_projects, look).render(look)
+    })
 }
 
 /// The `ls` request of `call`.
@@ -170,7 +173,7 @@ fn instance_text(i: &InstanceLine) -> String {
     parts.join("  ")
 }
 
-fn time_left(ms: u64) -> String {
+pub(super) fn time_left(ms: u64) -> String {
     duration_text(Duration::from_millis(ms))
 }
 

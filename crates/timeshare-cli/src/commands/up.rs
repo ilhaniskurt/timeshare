@@ -1,8 +1,8 @@
 //! `timeshare up [service…]`, and the service lines and errors that `restart` shares.
 
-use super::{Call, Ctx, HolderView, holders_text, names};
+use super::{Call, Ctx, HolderView, holders_text, names, rich};
 use crate::args::UpArgs;
-use crate::output::{Done, error_text, hint_lines, lines_text};
+use crate::output::{Done, hint_lines, lines_text};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use timeshare_app::deps::Deps;
@@ -16,24 +16,24 @@ use timeshare_domain::resolution::{MismatchReport, Mode};
 /// `up` as JSON.
 #[derive(Serialize)]
 pub(crate) struct UpView {
-    services: Vec<ServiceView>,
+    pub(super) services: Vec<ServiceView>,
 }
 
 /// One service of an `up` or `restart`, as JSON.
 #[derive(Serialize)]
 pub(crate) struct ServiceView {
-    service: String,
+    pub(super) service: String,
     instance: String,
-    url: String,
+    pub(super) url: String,
     port: u16,
-    action: &'static str,
+    pub(super) action: &'static str,
     /// The groups that differ, for `joined_despite_mismatch`.
-    mismatch: Option<Vec<String>>,
-    readiness: Option<&'static str>,
-    holders: Vec<HolderView>,
-    capabilities: BTreeMap<String, bool>,
-    stale: Option<Vec<String>>,
-    warnings: Vec<String>,
+    pub(super) mismatch: Option<Vec<String>>,
+    pub(super) readiness: Option<&'static str>,
+    pub(super) holders: Vec<HolderView>,
+    pub(super) capabilities: BTreeMap<String, bool>,
+    pub(super) stale: Option<Vec<String>>,
+    pub(super) warnings: Vec<String>,
 }
 
 impl From<&ServiceReport> for ServiceView {
@@ -79,7 +79,7 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
         note_work_dir(&ctx.call(), &result);
         result
     });
-    ctx.emit_with(&result, human, up_error_text)
+    ctx.emit_all(&result, human, rich::up::summary, up_error_text)
 }
 
 /// Stores the directory of `call` (its cwd, not the checkout root) as the working directory
@@ -157,23 +157,28 @@ pub(crate) fn service_text(s: &ServiceView) -> String {
     lines.join("\n")
 }
 
-/// [`error_text`], plus the candidates of a mismatch and the log tail of a failed
+/// `output::error_text`, plus the candidates of a mismatch and the log tail of a failed
 /// readiness. The hint commands come last.
 pub(crate) fn up_error_text(e: &AppError) -> String {
     let mut lines = vec![format!("timeshare: {e}")];
+    lines.extend(detail_lines(e));
+    lines.extend(hint_lines(e));
+    lines_text(&lines)
+}
+
+/// The lines of `up_error_text` between the message and the hints.
+pub(crate) fn detail_lines(e: &AppError) -> Vec<String> {
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "only two `AppError` variants carry extra lines; every other one, also a new one, has the common text"
     )]
     match e {
-        AppError::Unresolved { reports, .. } => lines.extend(candidate_lines(reports)),
+        AppError::Unresolved { reports, .. } => candidate_lines(reports),
         AppError::Readiness {
             outcome, log_tail, ..
-        } => lines.extend(readiness_lines(*outcome, log_tail)),
-        _ => return error_text(e),
+        } => readiness_lines(*outcome, log_tail),
+        _ => Vec::new(),
     }
-    lines.extend(hint_lines(e));
-    lines_text(&lines)
 }
 
 /// One line per instance that differs, then the notes of its holders.

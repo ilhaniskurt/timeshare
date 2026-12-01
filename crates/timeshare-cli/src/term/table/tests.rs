@@ -187,3 +187,95 @@ fn a_path_stays_as_it_is_without_a_home_or_with_a_home_of_root() {
     assert_eq!(under_home(Path::new("/a/b"), None), "/a/b");
     assert_eq!(under_home(Path::new("/a/b"), Some(Path::new("/"))), "/a/b");
 }
+
+#[test]
+fn a_grid_is_a_table_without_a_header() {
+    let rows = vec![vec![cell("a"), cell("long")], vec![cell("bbb"), cell("x")]];
+    assert_eq!(text_of(&grid(rows)), ["a    long", "bbb  x"]);
+    assert_eq!(grid(Vec::new()).len(), 0);
+}
+
+fn column(header: &'static str, keep: u8, cells: &[&str]) -> Column {
+    Column::new(header, keep, cells.iter().map(|c| cell(c)).collect())
+}
+
+fn three() -> Vec<Column> {
+    vec![
+        column("NAME", ALWAYS, &["api", "web"]),
+        column("NOTE", 1, &["aaaaaaaaaa", "b"]),
+        column("MORE", 2, &["cccccccccc", "d"]),
+    ]
+}
+
+#[test]
+fn a_table_that_fits_keeps_every_column() {
+    let fitted = fit(three(), true, 80);
+    let lines = text_of(&fitted.lines);
+    assert_eq!(lines[0], "NAME  NOTE        MORE");
+    assert_eq!(lines[1], "api   aaaaaaaaaa  cccccccccc");
+    assert_eq!(fitted.kept, ["NAME", "NOTE", "MORE"]);
+}
+
+#[test]
+fn the_least_important_column_goes_first_and_one_that_is_always_kept_stays() {
+    let fitted = fit(three(), true, 20);
+    assert_eq!(
+        text_of(&fitted.lines),
+        ["NAME  MORE", "api   cccccccccc", "web   d"]
+    );
+    assert_eq!(fitted.kept, ["NAME", "MORE"]);
+    let narrow = fit(three(), true, 5);
+    assert_eq!(text_of(&narrow.lines), ["NAME", "api", "web"]);
+    assert_eq!(narrow.kept, ["NAME"]);
+}
+
+#[test]
+fn a_column_with_a_compact_form_shows_it_before_it_goes() {
+    let columns = || {
+        vec![
+            column("NAME", ALWAYS, &["api"]),
+            column("STATE", 1, &["● starting"]).compact("", vec![cell("●")]),
+        ]
+    };
+    assert_eq!(
+        text_of(&fit(columns(), true, 30).lines)[1],
+        "api   ● starting"
+    );
+    let compact = fit(columns(), true, 8);
+    assert_eq!(text_of(&compact.lines)[1], "api   ●");
+    assert_eq!(compact.kept, ["NAME", ""]);
+    let gone = fit(columns(), true, 4);
+    assert_eq!(text_of(&gone.lines)[1], "api");
+    assert_eq!(gone.kept, ["NAME"]);
+}
+
+#[test]
+fn a_header_counts_in_the_width_of_its_column_only_when_the_table_has_one() {
+    let columns = |text: &'static str| vec![column("A-LONG-HEADER", ALWAYS, &[text])];
+    assert_eq!(fit(columns("x"), true, 80).lines[0].width(), 13);
+    assert_eq!(fit(columns("x"), false, 80).lines[0].width(), 1);
+}
+
+#[test]
+fn a_state_word_is_a_dot_in_its_color() {
+    crossterm::style::Colored::set_ansi_color_disabled(false);
+    let look = Look {
+        color: true,
+        ..WIDE
+    };
+    for (word, code) in [
+        ("ready", "38;5;2"),
+        ("starting", "38;5;3"),
+        ("restarting", "38;5;3"),
+        ("crashed", "38;5;1"),
+        ("stopped", "38;5;8"),
+        ("stopping", "38;5;8"),
+    ] {
+        let shown = state_word_line(word).render(&look);
+        assert!(
+            shown.contains(&format!("\x1b[{code}m●")),
+            "{word}: {shown:?}"
+        );
+        assert_eq!(without_resets(&shown), format!("● {word}"));
+    }
+}

@@ -1,6 +1,6 @@
 //! `timeshare note [service…] "<text>"` and `timeshare note [service…] --clear`.
 
-use super::{Ctx, names};
+use super::{Ctx, names, rich};
 use crate::output::Done;
 use timeshare_app::usecases::note::note;
 
@@ -15,7 +15,9 @@ pub(crate) fn run(ctx: &Ctx, mut words: Vec<String>, clear: bool) -> Done {
         &names(&words),
         text.as_deref(),
     );
-    ctx.emit(&result, |()| {
-        if set { "note set" } else { "note cleared" }.into()
-    })
+    ctx.emit_rich(
+        &result,
+        |()| if set { "note set" } else { "note cleared" }.into(),
+        |(), look| rich::simple::note(set).render(look),
+    )
 }

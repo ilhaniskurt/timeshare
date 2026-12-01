@@ -155,11 +155,13 @@ pub(crate) fn emit_failed_report<T: Serialize>(
 
 /// Prints the recorded failure of a dev run and returns its exit code. With `json`, the
 /// envelope has the recorded code, exit code, message and hints, and `data`. Else the
-/// recorded text goes to stderr. `data` that cannot be encoded is an internal error.
+/// recorded text goes to stderr, or `rich` (the same failure for a terminal) when there is
+/// one. `data` that cannot be encoded is an internal error.
 pub(crate) fn emit_recorded_failure<T: Serialize>(
     json: bool,
     data: &T,
     failure: &DevRunFailure,
+    rich: Option<&str>,
 ) -> Done {
     let done = Done {
         code: ExitCode::from(failure.exit_code),
@@ -177,8 +179,11 @@ pub(crate) fn emit_recorded_failure<T: Serialize>(
         };
         return finish(write_stdout(format!("{env}\n").as_bytes()), done);
     }
-    let text = failure.text.trim_end_matches('\n');
-    finish(write_stderr(format!("{text}\n").as_bytes()), done)
+    let text = rich.map_or_else(
+        || format!("{}\n", failure.text.trim_end_matches('\n')),
+        str::to_owned,
+    );
+    finish(write_stderr(text.as_bytes()), done)
 }
 
 /// A reader that went away (a closed pipe) changes nothing: the outcome is the

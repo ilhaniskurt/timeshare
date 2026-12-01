@@ -1,11 +1,13 @@
 //! `timeshare dev up [profile]` and `timeshare dev down [profile | --all]`. CLI only: the
 //! MCP server never offers `dev`.
 
-use super::Ctx;
 use super::dev_text::{UpLines, down_text, down_view, run_view};
+use super::rich::error::rich_recorded;
 use super::up::up_error_text;
+use super::{Ctx, rich};
 use crate::args::{DevAction, DevArgs};
 use crate::output::{Done, emit_recorded_failure, error_text, finish, print_line};
+use crate::term::live::wait;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::dev::dev_down;
 use timeshare_app::usecases::dev_run::{begin_dev_run, follow_dev_run};
@@ -54,7 +56,9 @@ fn ended(ctx: &Ctx, record: &DevRunRecord) -> Done {
     match end_of(record) {
         Ok(DevRunEnd::Succeeded) => ctx.emit(&Ok(run_view(record)), |_| String::new()),
         Ok(DevRunEnd::Failed(failure)) => {
-            emit_recorded_failure(ctx.json, &run_view(record), failure)
+            let err = &ctx.screen.err;
+            let rich = err.rich.then(|| rich_recorded(failure, err));
+            emit_recorded_failure(ctx.json, &run_view(record), failure, rich.as_deref())
         }
         Ok(DevRunEnd::Cancelled) => fail(ctx, &AppError::Cancelled, error_text),
         Err(e) => fail(ctx, &e, error_text),
@@ -73,8 +77,13 @@ fn fail(ctx: &Ctx, e: &AppError, human: fn(&AppError) -> String) -> Done {
 }
 
 fn down(ctx: &Ctx, profile: Option<&str>, all: bool) -> Done {
-    let result = dev_down(&ctx.deps, &ctx.cwd, profile, all).map(|r| down_view(&r));
-    ctx.emit(&result, down_text)
+    let result = wait(&ctx.screen.err, "Stopping", || {
+        dev_down(&ctx.deps, &ctx.cwd, profile, all)
+    })
+    .map(|r| down_view(&r));
+    ctx.emit_rich(&result, down_text, |v, look| {
+        rich::stop::down(v).render(look)
+    })
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! of control characters and the clipping are the ones of the viewer (`view::ui::text`), so
 //! the two agree on what fits. Colors are the named ANSI ones.
 
+pub(crate) mod block;
 pub(crate) mod live;
 pub(crate) mod look;
 pub(crate) mod table;
@@ -99,30 +100,18 @@ impl Line {
     }
 
     /// This line and the pieces of `other` after it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tables use it, in the next commit")
-    )]
     pub(crate) fn append(mut self, other: Self) -> Self {
         self.pieces.extend(other.pieces);
         self
     }
 
     /// The columns that the text takes.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tables use it, in the next commit")
-    )]
     pub(crate) fn width(&self) -> usize {
         cells(&self.pieces)
     }
 
     /// The line in at most `look.width` columns: a longer text is cut and ends with `…`. The
     /// SGR is there only with color.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the commands use it, in the next commit")
-    )]
     pub(crate) fn render(&self, look: &Look) -> String {
         self.render_measured(look).0
     }
@@ -137,14 +126,15 @@ impl Line {
         (text, clipped.width())
     }
 
-    /// The line in rows of at most `look.width` columns, broken at blanks (a word longer than a
-    /// row is cut), for text that must not be lost. A row
-    /// after the first starts with `indent` blanks (at most the width less two). Only a wide
-    /// character in a row of one column is wider than the width.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "errors and warnings use it, in the next commit")
-    )]
+    /// The line in rows, broken at blanks (a word longer than a row is cut), for text that
+    /// must not be lost. A row after the first starts with `indent` blanks (at most the width
+    /// less two).
+    ///
+    /// A row fits `look.width` for ordinary text, not always: where a combining mark follows
+    /// another mark (some rare scripts) the wrapping and the measure of the viewer helpers
+    /// disagree, and a row can be a cell or two wider than the width. A wide character in a row
+    /// of one column is wider than the width as well. [`Line::render`] never passes the width;
+    /// it cuts the text instead.
     pub(crate) fn render_wrapped(&self, look: &Look, indent: usize) -> Vec<String> {
         let width = look.width.max(1);
         let indent = indent.min(width.saturating_sub(2));

@@ -73,9 +73,12 @@ fn bytes_of(
 fn a_human_on_a_terminal_gets_ls_and_doctor() -> TestResult {
     let world = world()?;
     let (screen, raw) = bytes_of(&world, &["ls"], &[])?;
-    assert!(screen.contains("no instances"), "{screen}");
+    assert!(
+        screen.contains("No shared services are running here yet."),
+        "{screen}"
+    );
     let (screen, raw_doctor) = bytes_of(&world, &["doctor"], &[])?;
-    assert!(screen.contains("identity:"), "{screen}");
+    assert!(screen.contains("✔ identity"), "{screen}");
     for bytes in [raw, raw_doctor] {
         let text = String::from_utf8_lossy(&bytes);
         assert!(

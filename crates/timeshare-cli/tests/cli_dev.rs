@@ -640,7 +640,7 @@ fn stop_every_answered_no_on_a_terminal_stops_nothing() -> TestResult {
 
     let pty = stop_every_answered(&world, b"n\r")?;
 
-    pty.wait_text("nothing stopped")?;
+    pty.wait_text("Nothing stopped")?;
     let api = world.instances()?;
     assert_eq!(api.len(), 1, "{api:?}");
     assert!(!api[0].state.is_leaving(), "{api:?}");

@@ -56,13 +56,6 @@ impl Look {
 /// The look of stdout and of stderr.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Screen {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the rich output of the commands reads it, in the next commit"
-        )
-    )]
     pub out: Look,
     pub err: Look,
 }

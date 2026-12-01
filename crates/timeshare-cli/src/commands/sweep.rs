@@ -1,17 +1,18 @@
 //! `timeshare sweep [--quiet]`.
 
-use super::{Ctx, id_strings, warning_lines};
+use super::{Ctx, id_strings, rich, warning_lines};
 use crate::output::Done;
+use crate::term::live::wait;
 use serde::Serialize;
 use timeshare_app::usecases::sweep::{SweepReport, sweep};
 
 #[derive(Serialize)]
-struct SweepView {
-    released_sessions: usize,
-    reaped: Vec<String>,
-    killed_orphans: Vec<String>,
-    deleted_files: usize,
-    warnings: Vec<String>,
+pub(super) struct SweepView {
+    pub(super) released_sessions: usize,
+    pub(super) reaped: Vec<String>,
+    pub(super) killed_orphans: Vec<String>,
+    pub(super) deleted_files: usize,
+    pub(super) warnings: Vec<String>,
 }
 
 impl From<SweepReport> for SweepView {
@@ -28,8 +29,18 @@ impl From<SweepReport> for SweepView {
 
 /// `quiet` drops the text of a successful sweep; errors still go to stderr.
 pub(super) fn run(ctx: &Ctx, quiet: bool) -> Done {
-    let result = sweep(&ctx.deps).map(SweepView::from);
-    ctx.emit(&result, |v| if quiet { String::new() } else { human(v) })
+    let result = wait(&ctx.screen.err, "Sweeping", || sweep(&ctx.deps)).map(SweepView::from);
+    ctx.emit_rich(
+        &result,
+        |v| if quiet { String::new() } else { human(v) },
+        |v, look| {
+            if quiet {
+                String::new()
+            } else {
+                rich::simple::sweep(v).render(look)
+            }
+        },
+    )
 }
 
 fn human(v: &SweepView) -> String {

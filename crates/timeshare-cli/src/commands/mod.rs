@@ -14,6 +14,7 @@ pub(crate) mod ls;
 pub(crate) mod note;
 pub(crate) mod report;
 pub(crate) mod restart;
+mod rich;
 mod schema;
 mod setup;
 mod stop;
@@ -23,8 +24,9 @@ mod update;
 mod view;
 
 use crate::args::{Global, UserCommand};
-use crate::output::{Done, emit, emit_failed_report, emit_with};
-use crate::term::look::Screen;
+use crate::output::{Done, emit_failed_report, emit_with, error_text};
+use crate::term::look::{Look, Screen};
+use rich::error::rich_error;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -66,23 +68,64 @@ impl Ctx {
         }
     }
 
-    /// Prints `result` as this context asks (see [`emit`]).
+    /// Prints `result` as this context asks (see `output::emit`): `human` is the text of a success,
+    /// whoever reads it. An error goes through [`rich_error`] on a rich stderr.
     fn emit<T: Serialize>(
         &self,
         result: &Result<T, AppError>,
         human: impl Fn(&T) -> String,
     ) -> Done {
-        emit(self.json, result, human)
+        self.emit_with(result, human, error_text)
     }
 
-    /// [`Ctx::emit`] with its own human error text.
+    /// [`Ctx::emit`] with its own plain error text.
     fn emit_with<T: Serialize>(
         &self,
         result: &Result<T, AppError>,
         human: impl Fn(&T) -> String,
         error_human: impl Fn(&AppError) -> String,
     ) -> Done {
-        emit_with(self.json, result, human, error_human)
+        self.emit_all(result, &human, |data, _| human(data), error_human)
+    }
+
+    /// [`Ctx::emit`] where a rich stdout gets `rich` in place of `human`. `rich` gets the
+    /// look of stdout.
+    fn emit_rich<T: Serialize>(
+        &self,
+        result: &Result<T, AppError>,
+        human: impl Fn(&T) -> String,
+        rich: impl Fn(&T, &Look) -> String,
+    ) -> Done {
+        self.emit_all(result, human, rich, error_text)
+    }
+
+    /// [`Ctx::emit_rich`] with its own plain error text.
+    fn emit_all<T: Serialize>(
+        &self,
+        result: &Result<T, AppError>,
+        human: impl Fn(&T) -> String,
+        rich: impl Fn(&T, &Look) -> String,
+        error_human: impl Fn(&AppError) -> String,
+    ) -> Done {
+        let (out, err) = (self.screen.out, self.screen.err);
+        emit_with(
+            self.json,
+            result,
+            |data| {
+                if out.rich {
+                    rich(data, &out)
+                } else {
+                    human(data)
+                }
+            },
+            |e| {
+                if err.rich {
+                    rich_error(e, &err)
+                } else {
+                    error_human(e)
+                }
+            },
+        )
     }
 
     /// Prints the error `err` alone.
@@ -90,14 +133,19 @@ impl Ctx {
         self.emit::<()>(&Err(err), |()| String::new())
     }
 
-    /// Prints a report that also carries the failure `err` (see [`emit_failed_report`]).
-    fn emit_failed_report<T: Serialize>(
+    /// Prints a report that also carries the failure `err` (see `output::emit_failed_report`);
+    /// a rich stdout gets `rich` in place of `human`.
+    fn emit_failed_report_rich<T: Serialize>(
         &self,
         data: &T,
         err: &AppError,
         human: impl Fn(&T) -> String,
+        rich: impl Fn(&T, &Look) -> String,
     ) -> Done {
-        emit_failed_report(self.json, data, err, human)
+        let out = self.screen.out;
+        emit_failed_report(self.json, data, err, |d| {
+            if out.rich { rich(d, &out) } else { human(d) }
+        })
     }
 }
 
@@ -155,15 +203,26 @@ pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode
 
 /// Runs `command` and returns what it did.
 fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
+    let hint = global.hint();
+    let screen = Screen::detect(global.json, || is_agent(&deps, &hint));
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(e) => {
             let err = AppError::Internal(format!("cannot read the current directory: {e}"));
-            return emit::<()>(global.json, &Err(err), |()| String::new());
+            return emit_with(
+                global.json,
+                &Err::<(), _>(err),
+                |()| String::new(),
+                |e| {
+                    if screen.err.rich {
+                        rich_error(e, &screen.err)
+                    } else {
+                        error_text(e)
+                    }
+                },
+            );
         }
     };
-    let hint = global.hint();
-    let screen = Screen::detect(global.json, || is_agent(&deps, &hint));
     let ctx = Ctx {
         deps,
         cwd,

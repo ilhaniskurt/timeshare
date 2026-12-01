@@ -1,7 +1,8 @@
 //! `timeshare leave`.
 
-use super::{Call, Ctx, id_strings, names};
+use super::{Call, Ctx, id_strings, names, rich};
 use crate::output::Done;
+use crate::term::live::wait;
 use serde::Serialize;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::leave::{Target, leave};
@@ -9,18 +10,24 @@ use timeshare_app::usecases::leave::{Target, leave};
 /// `leave` as JSON.
 #[derive(Serialize)]
 pub(crate) struct LeaveView {
-    left: Vec<String>,
+    pub(super) left: Vec<String>,
 }
 
 pub(crate) fn run(ctx: &Ctx, services: &[String], all: bool) -> Done {
-    let result = view(&ctx.call(), services, all);
-    ctx.emit(&result, |v| {
-        if v.left.is_empty() {
-            "nothing to leave".into()
-        } else {
-            format!("left {}", v.left.join(", "))
-        }
-    })
+    let result = wait(&ctx.screen.err, "Leaving", || {
+        view(&ctx.call(), services, all)
+    });
+    ctx.emit_rich(
+        &result,
+        |v| {
+            if v.left.is_empty() {
+                "nothing to leave".into()
+            } else {
+                format!("left {}", v.left.join(", "))
+            }
+        },
+        |v, look| rich::simple::leave(&v.left).render(look),
+    )
 }
 
 /// Runs `leave` (every claim with `all`) and returns its JSON view.

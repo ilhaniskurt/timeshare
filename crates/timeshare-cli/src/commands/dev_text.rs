@@ -150,24 +150,24 @@ pub(crate) fn run_view(record: &DevRunRecord) -> RunView {
 /// `dev down` as JSON.
 #[derive(Serialize)]
 pub(crate) struct DownView {
-    cancelled: Vec<String>,
-    stopped: Vec<StoppedView>,
-    kept: Vec<KeptView>,
-    still_held: Vec<String>,
-    warnings: Vec<String>,
+    pub(super) cancelled: Vec<String>,
+    pub(super) stopped: Vec<StoppedView>,
+    pub(super) kept: Vec<KeptView>,
+    pub(super) still_held: Vec<String>,
+    pub(super) warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct StoppedView {
-    service: String,
+pub(super) struct StoppedView {
+    pub(super) service: String,
     instance: String,
 }
 
 #[derive(Serialize)]
-struct KeptView {
-    service: String,
+pub(super) struct KeptView {
+    pub(super) service: String,
     instance: String,
-    holders: Vec<HolderView>,
+    pub(super) holders: Vec<HolderView>,
 }
 
 /// The view of a `dev down` report.
