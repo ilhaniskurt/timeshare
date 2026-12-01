@@ -9,7 +9,7 @@ use crate::usecases::up_plan::project_of;
 use std::path::Path;
 use timeshare_domain::claim::{Claim, Note};
 use timeshare_domain::event::{EventKind, NewEvent};
-use timeshare_domain::ids::{ProjectId, ServiceName};
+use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName};
 use timeshare_domain::instance::{Instance, StopReason};
 use timeshare_domain::session::{Activity, Session, SessionKey};
 use timeshare_domain::telemetry::Fact;
@@ -24,10 +24,12 @@ pub(crate) fn parse_note(text: Option<&str>) -> Result<Option<Note>, AppError> {
 
 /// Reads the caller's session (a new Active one when it is missing), sets its id and
 /// label (for an anchor key only from a hook), applies `f`, writes it and returns
-/// it, all under the sessions lock. `up`, `hold` and `note` write sessions only through
-/// this function, so no update is lost.
+/// it, all under the sessions lock. `up`, `hold` and `note` create or change sessions only
+/// through this function, so no update is lost.
 ///
-/// A session that `f` leaves as it was is not written again.
+/// A session that `f` leaves as it was is not written again. `record_work_dir` and
+/// `renew_live_session` also write a session, each under the same lock, but only an existing
+/// one: they never create it.
 ///
 /// The lock is held only for this sequence. Take the project lock first when you need it.
 pub(crate) fn update_session(
@@ -48,6 +50,8 @@ pub(crate) fn update_session(
         activity: Activity::Active { since: now },
         hold_until: None,
         last_command_at: now,
+        cwd: None,
+        work_dir: None,
     });
     rename(&mut session, caller);
     f(&mut session);
@@ -214,6 +218,20 @@ pub(crate) fn project_instances(
     let mut instances = deps.store.instances()?;
     instances.retain(|i| i.key.project == *project);
     Ok(instances)
+}
+
+/// The stored instance `id` of `project`, as the commands that name one exact instance
+/// (`join_instance`, `restart`) read it without the lock. A missing one, one of another
+/// project and a Stopped one are `NotFound`.
+pub(crate) fn project_instance(
+    deps: &Deps,
+    project: &ProjectId,
+    id: &InstanceId,
+) -> Result<Instance, AppError> {
+    deps.store
+        .instance(id)?
+        .filter(|i| i.key.project == *project && !i.state.is_stopped())
+        .ok_or_else(|| AppError::NotFound(format!("instance '{}'", id.0)))
 }
 
 /// The project config for `cwd`, with the project id.

@@ -5,7 +5,9 @@ use crate::deps::Deps;
 use crate::error::AppError;
 use crate::ports::config::LoadedConfig;
 use crate::ports::session::CallerHint;
-use crate::usecases::caller::{check_services, emit, load_project, pick_instance, touch_session};
+use crate::usecases::caller::{
+    check_services, emit, load_project, pick_instance, project_instance, touch_session,
+};
 use crate::usecases::claims_view::busy_unsettled;
 use crate::usecases::launch::launch_plan;
 use crate::usecases::requests::Requests;
@@ -13,9 +15,10 @@ use crate::usecases::scene::Scene;
 use crate::usecases::take::Take;
 use crate::usecases::up::{ServiceReport, UpAction};
 use crate::usecases::up_exec::{
-    Committed, Exec, free_slots, gained_takes, load, record_takes, report, restart_request,
-    wait_ready,
+    Committed, Exec, announce_committed, free_slots, gained_takes, load, record_takes, report,
+    restart_request, snapshot, wait_ready,
 };
+use crate::usecases::up_observer::{Silent, UpObserver, UpOptions};
 use crate::usecases::up_plan::{PlannedTake, record_refusal};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -23,8 +26,9 @@ use timeshare_domain::capability::{
     Grant, TakePlan, TakeRequest, VictimAction, auto_grant, plan_take,
 };
 use timeshare_domain::event::EventKind;
-use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, ServiceName};
 use timeshare_domain::instance::{Instance, InstanceEvent};
+use timeshare_domain::session::SessionKey;
 
 /// How the restarted instance runs with each capability.
 #[derive(Default)]
@@ -43,8 +47,13 @@ struct CapPlan {
 pub struct RestartRequest {
     pub cwd: PathBuf,
     pub hint: CallerHint,
+    /// Must be the service of `instance` when that is set.
     pub service: ServiceName,
     pub take: Take,
+    /// Restart exactly this instance instead of the one `service` picks. It must be in the
+    /// project of `cwd` (else `NotFound`); its own checkout supplies the config, the
+    /// capabilities and the readiness, and its checkout's config errors are returned.
+    pub instance: Option<InstanceId>,
 }
 
 /// Restarts `service` in place: same port, same generation lineage, holders kept.
@@ -56,11 +65,22 @@ pub struct RestartRequest {
 /// The one `force` flag covers both the non-holder restart and the take
 /// (`TakeRequest::force`: an agent's `--from` an instance with other live holders).
 pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppError> {
+    restart_with(deps, req, &Silent)
+}
+
+/// [`restart`] where `observer` sees the one service as `up` does: planned under the project
+/// lock, committed once the restart is requested, and ready when its readiness is known. It
+/// can cancel the wait.
+pub fn restart_with(
+    deps: &Deps,
+    req: &RestartRequest,
+    observer: &dyn UpObserver,
+) -> Result<ServiceReport, AppError> {
     let service = &req.service;
     let force = req.take.force;
     let caller = deps.sessions.resolve(&req.hint)?;
     let key = caller.key();
-    let (loaded, project) = load_project(deps, &req.cwd)?;
+    let (loaded, project, here) = restart_project(deps, req)?;
     check_services(&loaded, std::slice::from_ref(service))?;
     let svc = &loaded.config.services[service];
     if req.take.from.is_some() && req.take.is_empty() {
@@ -71,11 +91,10 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
     let now = deps.clock.now();
     touch_session(deps, &caller, now)?;
     let scene = Scene::load(deps, &loaded, &caller, now)?;
-    let inst = pick_instance(&scene.instances, service, &loaded.checkout.root, Some(&key))
-        .ok_or_else(|| AppError::NotFound(format!("no instance of {} to restart", service.0)))?;
+    let inst = restart_target(&scene, req, &key)?;
     if scene.unsettled.contains(&inst.id) {
         let pending = scene.pending.contains(&inst.id);
-        return Err(busy_unsettled(inst, &loaded.checkout.root, pending));
+        return Err(busy_unsettled(inst, &here, pending));
     }
     let claim = inst.holders.iter().find(|c| c.session == key);
     if claim.is_none() && !force {
@@ -100,12 +119,66 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
         key,
         label: caller.label.clone(),
         note: claim.and_then(|c| c.note.clone()),
+        options: &UpOptions {
+            observer,
+            wait_on_join: false,
+        },
     };
+    observer.planned(&[(service.clone(), Vec::new())])?;
     let committed = commit(&ex, inst.id.clone(), svc, caps)?;
     record_takes(deps, &ex.project, granted_takes);
+    let announced = snapshot(&ex, std::slice::from_ref(&committed))?;
     drop(lock);
+    announce_committed(&ex, &announced)?;
     let outcomes = wait_ready(&ex, std::slice::from_ref(&committed))?;
     report(&ex, committed, &outcomes)
+}
+
+/// The config that decides the restart, the project to lock, and the checkout of `cwd`.
+/// With `instance`, the config is that of the instance's checkout, and the checkout of
+/// `cwd` is still the one that "this checkout" in a refusal means.
+fn restart_project(
+    deps: &Deps,
+    req: &RestartRequest,
+) -> Result<(LoadedConfig, ProjectId, PathBuf), AppError> {
+    let (loaded, project) = load_project(deps, &req.cwd)?;
+    let here = loaded.checkout.root.clone();
+    let Some(id) = &req.instance else {
+        return Ok((loaded, project, here));
+    };
+    let inst = project_instance(deps, &project, id)?;
+    if inst.key.service != req.service {
+        return Err(AppError::Usage(format!(
+            "{} is an instance of {}, not of {}",
+            id.0, inst.key.service.0, req.service.0
+        )));
+    }
+    let (own, own_project) = load_project(deps, &inst.key.checkout)?;
+    if own_project != project {
+        return Err(AppError::NotFound(format!(
+            "instance '{}': its checkout is now another project",
+            id.0
+        )));
+    }
+    Ok((own, project, here))
+}
+
+/// The instance to restart: the exact `instance`, else the one `pick_instance` chooses.
+fn restart_target<'a>(
+    scene: &'a Scene<'_>,
+    req: &RestartRequest,
+    key: &SessionKey,
+) -> Result<&'a Instance, AppError> {
+    let found = match &req.instance {
+        Some(id) => scene.instances.iter().find(|i| i.id == *id),
+        None => pick_instance(
+            &scene.instances,
+            &req.service,
+            &scene.loaded.checkout.root,
+            Some(key),
+        ),
+    };
+    found.ok_or_else(|| AppError::NotFound(format!("no instance of {} to restart", req.service.0)))
 }
 
 /// The capabilities named by `take` (`all` = every capability the service lists).

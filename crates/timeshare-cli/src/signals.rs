@@ -1,4 +1,4 @@
-//! The signals that ask a long-running edge (the supervisor, the `dev` viewer) to stop.
+//! The signals that ask a long-running edge (the supervisor) to stop.
 
 use std::io;
 use tokio::signal::unix::{Signal, SignalKind, signal};

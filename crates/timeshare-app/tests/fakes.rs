@@ -8,12 +8,15 @@ use timeshare_app::config::ProjectConfig;
 use timeshare_app::deps::Deps;
 use timeshare_app::ports::config::LoadedConfig;
 use timeshare_app::ports::git::CheckoutInfo;
+use timeshare_app::ports::ids::IdSource;
+use timeshare_app::ports::install::Unobserved;
 use timeshare_app::ports::process::{ChildHandle, ExitInfo, ResolvedLaunch, SignalError};
 use timeshare_app::ports::readiness::ProbeOnce;
 use timeshare_app::ports::store::{StoreError, SupervisorRequest};
 use timeshare_app::runtime::ReadyCheck;
 use timeshare_app::runtime::{ChildStdin, StopSignal};
 use timeshare_app::testing::{self, MemStore, TestResult, World};
+use timeshare_domain::dev_run::DevRunId;
 use timeshare_domain::ids::{
     Generation, InstanceId, InstanceKey, ProjectId, ServiceName, SessionId,
 };
@@ -410,6 +413,39 @@ fn config_and_git_use_longest_prefix() -> TestResult {
 }
 
 #[test]
+fn mem_dev_runs_keep_the_dev_run_store_contract() -> TestResult {
+    testing::dev_run_store_contract(&testing::MemDevRuns::default())
+}
+
+#[test]
+fn parts_of_a_missing_log_are_empty() -> TestResult {
+    testing::log_parts_of_a_missing_log_are_empty(World::new().logs())
+}
+
+#[test]
+fn rotated_part_is_readable_after_rotation() -> TestResult {
+    let world = World::new();
+    testing::log_rotated_part_is_readable_after_rotation(world.logs(), &|id| {
+        world.logs().rotate(id);
+        Ok(())
+    })
+}
+
+#[test]
+fn read_part_caps_at_one_mib() -> TestResult {
+    testing::log_read_part_caps_at_one_mib(World::new().logs())
+}
+
+#[test]
+fn fake_ids_count_each_kind_on_its_own() {
+    let ids = testing::FakeIds::default();
+    assert_eq!(ids.generation(), Generation("gen-1".into()));
+    assert_eq!(ids.dev_run(), DevRunId("run-1".into()));
+    assert_eq!(ids.dev_run(), DevRunId("run-2".into()));
+    assert_eq!(ids.generation(), Generation("gen-2".into()));
+}
+
+#[test]
 fn mem_store_keeps_the_state_store_contract() -> TestResult {
     testing::state_store_contract(&MemStore::default())?;
     Ok(())
@@ -451,20 +487,26 @@ fn install_world_records_updates_and_harness_calls() -> TestResult {
     let step = BinaryStep::Release;
     assert!(deps.updaters[0].handles(&step));
     assert!(!deps.updaters[0].handles(&BinaryStep::Skip));
-    assert_eq!(deps.updaters[0].new_state_schema(&step), Ok(None));
-    assert_eq!(deps.updaters[0].update(&step)?.version, "0.2.0");
+    assert_eq!(
+        deps.updaters[0].new_state_schema(&step, &Unobserved),
+        Ok(None)
+    );
+    assert_eq!(
+        deps.updaters[0].update(&step, &Unobserved)?.version,
+        "0.2.0"
+    );
     assert_eq!(world.updater().steps(), vec![step]);
 
     let harness = deps.harnesses.get("claude").ok_or("no claude harness")?;
     assert_eq!(deps.harnesses.names(), vec!["claude"]);
     assert!(deps.harnesses.get("codex").is_none());
     let m = MarketplaceSource::Directory("/repo".into());
-    harness.install(&m)?;
+    harness.install(&m, &Unobserved)?;
     world
         .harness()
         .set_failure(Some(InstallError::Io("boom".into())));
     assert_eq!(
-        harness.update(&m, &PluginStep::Reinstall),
+        harness.update(&m, &PluginStep::Reinstall, &Unobserved),
         Err(InstallError::Io("boom".into()))
     );
     assert_eq!(

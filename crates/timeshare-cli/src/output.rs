@@ -4,11 +4,13 @@
 //! (a closed pipe) is not a panic, and the command keeps its own exit code. Any other
 //! write error fails the command.
 
+use crate::term::live::drawing;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use timeshare_app::error::AppError;
+use timeshare_domain::dev_run::DevRunFailure;
 
 /// What a command did: its exit code and the code of the error it printed, if any.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +44,23 @@ fn encode<T: Serialize>(data: &T) -> Result<Value, AppError> {
         .map_err(|e| AppError::Internal(format!("cannot encode the result: {e}")))
 }
 
+/// The envelope of a failure, as the codes and texts name it.
+fn failure_envelope(
+    data: &Value,
+    code: &str,
+    exit_code: u8,
+    message: &str,
+    hints: &[String],
+) -> Value {
+    json!({
+        "ok": false,
+        "code": code,
+        "exit_code": exit_code,
+        "data": data,
+        "error": { "message": message, "hint_commands": hints },
+    })
+}
+
 fn envelope_of(data: &Value, err: Option<&AppError>) -> (Value, Done) {
     let env = match err {
         None => json!({
@@ -51,13 +70,13 @@ fn envelope_of(data: &Value, err: Option<&AppError>) -> (Value, Done) {
             "data": data,
             "error": null,
         }),
-        Some(e) => json!({
-            "ok": false,
-            "code": e.code(),
-            "exit_code": e.exit_code(),
-            "data": data,
-            "error": { "message": e.to_string(), "hint_commands": e.hint_commands() },
-        }),
+        Some(e) => failure_envelope(
+            data,
+            e.code(),
+            e.exit_code(),
+            &e.to_string(),
+            &e.hint_commands(),
+        ),
     };
     (env, Done::of(err))
 }
@@ -134,9 +153,42 @@ pub(crate) fn emit_failed_report<T: Serialize>(
     finish(written, Done::failed(err))
 }
 
+/// Prints the recorded failure of a dev run and returns its exit code. With `json`, the
+/// envelope has the recorded code, exit code, message and hints, and `data`. Else the
+/// recorded text goes to stderr, or `rich` (the same failure for a terminal) when there is
+/// one. `data` that cannot be encoded is an internal error.
+pub(crate) fn emit_recorded_failure<T: Serialize>(
+    json: bool,
+    data: &T,
+    failure: &DevRunFailure,
+    rich: Option<&str>,
+) -> Done {
+    let done = Done {
+        code: ExitCode::from(failure.exit_code),
+        error: Some(AppError::static_code(&failure.code)),
+    };
+    if json {
+        let (env, done) = match encode(data) {
+            Ok(data) => {
+                let (code, exit) = (failure.code.as_str(), failure.exit_code);
+                let env =
+                    failure_envelope(&data, code, exit, &failure.message, &failure.hint_commands);
+                (env, done)
+            }
+            Err(e) => envelope_of(&Value::Null, Some(&e)),
+        };
+        return finish(write_stdout(format!("{env}\n").as_bytes()), done);
+    }
+    let text = rich.map_or_else(
+        || format!("{}\n", failure.text.trim_end_matches('\n')),
+        str::to_owned,
+    );
+    finish(write_stderr(text.as_bytes()), done)
+}
+
 /// A reader that went away (a closed pipe) changes nothing: the outcome is the
 /// command's. Any other write error is reported on stderr and fails the command.
-fn finish(written: io::Result<()>, done: Done) -> Done {
+pub(crate) fn finish(written: io::Result<()>, done: Done) -> Done {
     match written {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
             say(&format!("timeshare: cannot write the output: {e}\n"));
@@ -156,13 +208,28 @@ fn finish(written: io::Result<()>, done: Done) -> Done {
 
 /// Writes and flushes `bytes` on stdout. `Err` with `BrokenPipe` means the reader is gone.
 pub(crate) fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+    // A live area is on stderr: a stdout that is not a terminal is another stream.
+    debug_assert!(
+        !drawing() || !io::stdout().is_terminal(),
+        "a write while a live area is drawn breaks it"
+    );
     let mut out = io::stdout().lock();
     out.write_all(bytes).and_then(|()| out.flush())
 }
 
 /// Writes `bytes` on stderr.
 pub(crate) fn write_stderr(bytes: &[u8]) -> io::Result<()> {
+    debug_assert!(!drawing(), "a write while a live area is drawn breaks it");
     io::stderr().lock().write_all(bytes)
+}
+
+/// One line of progress on stdout, flushed at once. A reader that went away (a closed
+/// pipe) is not an error: the run goes on without it. Any other write error is returned.
+pub(crate) fn print_line(text: &str) -> io::Result<()> {
+    match write_stdout(format!("{text}\n").as_bytes()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// A line for the user on stderr, so that stdout stays the command's output.

@@ -29,7 +29,8 @@ use timeshare_app::ports::process::{
 };
 use timeshare_app::ports::session::env;
 use timeshare_app::runtime::ChildStdin;
-use timeshare_domain::ids::InstanceId;
+use timeshare_domain::dev_run::DevRunId;
+use timeshare_domain::ids::{InstanceId, ProjectId};
 use timeshare_domain::process::ProcessIdentity;
 
 /// Whether `name` belongs to the caller's Claude Code session or to a test of it: every
@@ -80,12 +81,14 @@ fn adopted_outside(main: &BTreeSet<u32>, me: u32) -> io::Result<Vec<(u32, Stat)>
         .collect())
 }
 
-/// Starts supervisors (`exe __supervise <id>`) and service children with `std::process`.
+/// Starts supervisors (`exe __supervise <id>`), dev run starters (`exe __dev-up <project> <id>`)
+/// and service children with `std::process`.
 #[derive(Clone, Debug)]
 pub struct LinuxSpawner {
-    /// The timeshare binary that runs `__supervise`; `None` when it cannot be located.
+    /// The timeshare binary that runs `__supervise` and `__dev-up`; `None` when it cannot be
+    /// located.
     pub exe: Option<PathBuf>,
-    /// The absolute state dir, set as `TIMESHARE_STATE_DIR` on each supervisor; `None`
+    /// The absolute state dir, set as `TIMESHARE_STATE_DIR` on each detached process; `None`
     /// leaves the inherited env as it is.
     pub state_dir: Option<PathBuf>,
 }
@@ -101,6 +104,57 @@ impl LinuxSpawner {
             exe: std::env::current_exe().ok(),
             state_dir,
         }
+    }
+}
+
+impl LinuxSpawner {
+    /// Starts `exe args` in its own session, in `/`, with null stdio and without the
+    /// session env, and returns its identity. `before_setsid` runs between fork and exec,
+    /// so it may call only async-signal-safe functions. Not waited for: a detached thread
+    /// reaps the child, so a long-lived caller (the MCP server) keeps no zombies.
+    fn spawn_detached(
+        &self,
+        args: &[&str],
+        before_setsid: fn() -> io::Result<()>,
+    ) -> Result<ProcessIdentity, SpawnError> {
+        let boot_id = boot_id()?;
+        let exe = self
+            .exe
+            .as_ref()
+            .ok_or_else(|| SpawnError::Io("cannot locate the timeshare binary".into()))?;
+        let mut cmd = Command::new(exe);
+        remove_session_env(&mut cmd);
+        cmd.args(args)
+            .current_dir("/")
+            .envs(self.state_dir.iter().map(|dir| (env::STATE_DIR, dir)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: the closure runs between fork and exec and calls only `before_setsid`
+        // (async-signal-safe by its contract), setsid, close_range, getrlimit and fcntl,
+        // which are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                before_setsid()?;
+                setsid().map_err(io::Error::from)?;
+                cloexec_from_3()
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| io_err(&format!("spawn {}", exe.display()), e))?;
+        let identity = identify_or_kill(&mut child, &boot_id)?;
+        // The child already runs: if no thread can start, a zombie is acceptable.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the thread only reaps the detached child (R60); its exit status has no reader, and a zombie is acceptable when no thread can start"
+        )]
+        let _ = std::thread::Builder::new()
+            .name("reap-detached".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(identity)
     }
 }
 
@@ -279,46 +333,19 @@ impl ProcessSpawner for LinuxSpawner {
     /// zombies. It runs in `/`, without the caller's session env, so it holds no
     /// checkout dir busy and names no session.
     fn spawn_supervisor(&self, id: &InstanceId) -> Result<ProcessIdentity, SpawnError> {
-        let boot_id = boot_id()?;
-        let exe = self
-            .exe
-            .as_ref()
-            .ok_or_else(|| SpawnError::Io("cannot locate the timeshare binary".into()))?;
-        let mut cmd = Command::new(exe);
-        remove_session_env(&mut cmd);
-        cmd.arg("__supervise")
-            .arg(&id.0)
-            .current_dir("/")
-            .envs(self.state_dir.iter().map(|dir| (env::STATE_DIR, dir)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: the closure runs between fork and exec and calls only pthread_sigmask,
-        // setsid, close_range, getrlimit and fcntl, which are async-signal-safe.
-        unsafe {
-            cmd.pre_exec(|| {
-                // The caller records the supervisor when this spawn returns, so a notify
-                // can come before the supervisor handles it.
-                signal::block_notify()?;
-                setsid().map_err(io::Error::from)?;
-                cloexec_from_3()
-            });
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| io_err(&format!("spawn {}", exe.display()), e))?;
-        let identity = identify_or_kill(&mut child, &boot_id)?;
-        // The supervisor already runs: if no thread can start, a zombie is acceptable.
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "the thread only reaps the detached supervisor (R60); its exit status has no reader, and a zombie is acceptable when no thread can start"
-        )]
-        let _ = std::thread::Builder::new()
-            .name("reap-supervisor".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        Ok(identity)
+        // The caller records the supervisor when this spawn returns, so a notify can come
+        // before the supervisor handles it.
+        self.spawn_detached(&["__supervise", &id.0], signal::block_notify)
+    }
+
+    /// Like a supervisor: detached, in `/`, reaped by a thread. It blocks no signal: the
+    /// starter has no notify to wait for.
+    fn spawn_dev_run(
+        &self,
+        project: &ProjectId,
+        id: &DevRunId,
+    ) -> Result<ProcessIdentity, SpawnError> {
+        self.spawn_detached(&["__dev-up", &project.0, &id.0], || Ok(()))
     }
 
     fn spawn_child(&self, l: &ResolvedLaunch, log: &Path) -> Result<ChildHandle, SpawnError> {

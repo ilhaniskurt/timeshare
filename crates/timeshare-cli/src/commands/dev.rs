@@ -1,74 +1,155 @@
-//! `timeshare dev [profile]` and `timeshare dev down [profile | --all]`. CLI only: the
+//! `timeshare dev up [profile]` and `timeshare dev down [profile | --all]`. CLI only: the
 //! MCP server never offers `dev`.
 
-use super::Ctx;
-use super::up::up_error_text;
+use super::dev_text::{UpLines, down_text, down_view, run_view};
+use super::rich::error::rich_recorded;
+use super::up::{rows_summary, say_settled, up_error_text};
+use super::{Ctx, rich};
 use crate::args::{DevAction, DevArgs};
-use crate::compose;
-use crate::dev::Viewer;
-use crate::dev::render::{down_text, down_view};
-use crate::output::{Done, error_text};
-use std::io::IsTerminal;
-use std::process::ExitCode;
+use crate::output::{Done, emit_recorded_failure, error_text, finish, print_line};
+use crate::term::live::wait;
+use crate::term::up_live::{Area, Board, Row, took_of};
+use std::time::Instant;
 use timeshare_app::error::AppError;
-use timeshare_app::usecases::dev::{dev_attach, dev_down};
-
-const AGENT_REFUSAL: &str =
-    "timeshare dev is for the developer's terminal; agents use timeshare up\n";
-const NO_JSON: &str = "dev has no JSON output; use dev down --json or ls --json";
-const NO_TERMINAL: &str = "timeshare dev needs a terminal\n";
+use timeshare_app::usecases::dev::dev_down;
+use timeshare_app::usecases::dev_run::{begin_dev_run, follow_dev_run};
+use timeshare_domain::dev_run::{DevRunEnd, DevRunRecord};
 
 pub(super) fn run(ctx: &Ctx, args: DevArgs) -> Done {
     match args.action {
-        Some(DevAction::Down { profile, all }) => down(ctx, profile.as_deref(), all),
-        None => attach(ctx, args.profile.as_deref()),
+        DevAction::Up { profile } => up(ctx, profile.as_deref()),
+        DevAction::Down { profile, all } => down(ctx, profile.as_deref(), all),
     }
 }
 
-/// Starts or joins the profile, then hands the terminal to the viewer. The checks come
-/// first, in this order: an agent session (exit 16), `--json` (exit 2), no terminal on
-/// stdin (exit 1). None of them makes a claim.
-fn attach(ctx: &Ctx, profile: Option<&str>) -> Done {
-    if ctx.deps.sessions.agent_session_detected() {
-        let refused = Err(AppError::AgentSession);
-        return ctx.emit_with::<()>(&refused, |()| String::new(), |e| refusal_or(e, error_text));
-    }
-    if ctx.json {
-        return ctx.emit_error(AppError::Usage(NO_JSON.into()));
-    }
-    if !std::io::stdin().is_terminal() {
-        let e = AppError::Internal(NO_TERMINAL.trim_end().into());
-        return ctx.emit_with::<()>(&Err(e), |()| String::new(), |_| NO_TERMINAL.to_owned());
-    }
-    match dev_attach(&ctx.deps, &ctx.cwd, profile) {
-        Ok(session) => {
-            let code = Viewer::new(ctx.deps.clone(), session, compose::terminal()).run();
-            if code == ExitCode::SUCCESS {
-                Done::OK
-            } else {
-                // The viewer printed why it failed; that failure has no code of its own.
-                let error = Some(AppError::Internal(String::new()).code());
-                Done { code, error }
+/// Starts the starter of a dev run and follows its record. On a rich stderr the rows of the
+/// services are drawn there while the run goes on. With a terminal on stdout too, the
+/// summary prints at the end; else each plain line streams to stdout when it is written
+/// (stdout is not the terminal of the rows, so the two do not meet). Ctrl+C ends only this
+/// wait, because the starter has a session of its own.
+fn up(ctx: &Ctx, profile: Option<&str>) -> Done {
+    let run = match begin_dev_run(&ctx.deps, &ctx.cwd, profile, &ctx.hint) {
+        Ok(run) => run,
+        Err(e) => return fail(ctx, &e, up_error_text),
+    };
+    let summary = ctx.screen.err.rich && ctx.screen.out.rich;
+    let plain = !ctx.json && !summary;
+    let area = ctx.screen.err.rich.then(|| {
+        let board = Board::new();
+        Area::start(ctx.screen.err, &ctx.deps, board, "Resolving services")
+    });
+    let mut lines = UpLines::new();
+    let mut written = Ok(());
+    let mut print = |texts: Vec<String>| {
+        for text in texts {
+            if written.is_ok() {
+                written = print_line(&text);
             }
         }
-        Err(e) => ctx.emit_with::<()>(
-            &Err(e),
-            |()| String::new(),
-            |e| refusal_or(e, up_error_text),
-        ),
+    };
+    let followed = follow_dev_run(&ctx.deps, &run, &mut |line| {
+        if let Some(area) = &area {
+            area.board().apply(line, Instant::now());
+        }
+        if plain {
+            print(lines.push(line));
+        }
+    });
+    let rows = area.map(Area::finish);
+    if plain {
+        print(lines.finish());
     }
+    let done = match (&followed, &rows) {
+        (Ok(record), Some(rows)) if summary => ended_with_rows(ctx, record, rows),
+        (Ok(record), rows) => {
+            if !matches!(end_of(record), Ok(DevRunEnd::Succeeded)) {
+                say_settled(&ctx.screen.err, rows.as_deref().unwrap_or_default());
+            }
+            ended(ctx, record)
+        }
+        (Err(e), rows) => {
+            say_settled(&ctx.screen.err, rows.as_deref().unwrap_or_default());
+            fail(ctx, e, error_text)
+        }
+    };
+    finish(written, done)
+}
+
+/// [`ended`] for a run that drew its rows: a good end prints them as the summary, a bad one
+/// shows the services that are up above the failure.
+fn ended_with_rows(ctx: &Ctx, record: &DevRunRecord, rows: &[Row]) -> Done {
+    if matches!(end_of(record), Ok(DevRunEnd::Succeeded)) {
+        let took = took_of(rows);
+        ctx.emit_rich(
+            &Ok(run_view(record)),
+            |_| String::new(),
+            |_, look| rows_summary(rows, look, &took),
+        )
+    } else {
+        say_settled(&ctx.screen.err, rows);
+        ended(ctx, record)
+    }
+}
+
+/// What the finished `record` says: its services, its recorded failure, or a cancel.
+fn ended(ctx: &Ctx, record: &DevRunRecord) -> Done {
+    match end_of(record) {
+        Ok(DevRunEnd::Succeeded) => ctx.emit(&Ok(run_view(record)), |_| String::new()),
+        Ok(DevRunEnd::Failed(failure)) => {
+            let err = &ctx.screen.err;
+            let rich = err.rich.then(|| rich_recorded(failure, err));
+            emit_recorded_failure(ctx.json, &run_view(record), failure, rich.as_deref())
+        }
+        Ok(DevRunEnd::Cancelled) => fail(ctx, &AppError::Cancelled, error_text),
+        Err(e) => fail(ctx, &e, error_text),
+    }
+}
+
+/// How the run ended. A record with no end is an internal error, never a success.
+fn end_of(record: &DevRunRecord) -> Result<&DevRunEnd, AppError> {
+    record.end.as_ref().map(|(_, end)| end).ok_or_else(|| {
+        AppError::Internal(format!("dev run {} ended without a result", record.id.0))
+    })
+}
+
+fn fail(ctx: &Ctx, e: &AppError, human: fn(&AppError) -> String) -> Done {
+    ctx.emit_with::<()>(&Err(e.clone()), |()| String::new(), human)
 }
 
 fn down(ctx: &Ctx, profile: Option<&str>, all: bool) -> Done {
-    let result = dev_down(&ctx.deps, &ctx.cwd, profile, all).map(|r| down_view(&r));
-    ctx.emit_with(&result, down_text, |e| refusal_or(e, error_text))
+    let result = wait(&ctx.screen.err, "Stopping", || {
+        dev_down(&ctx.deps, &ctx.cwd, profile, all)
+    })
+    .map(|r| down_view(&r));
+    ctx.emit_rich(&result, down_text, |v, look| {
+        rich::stop::down(v).render(look)
+    })
 }
 
-/// The agent refusal in its own words; any other error as `other` renders it.
-fn refusal_or(e: &AppError, other: fn(&AppError) -> String) -> String {
-    if matches!(e, AppError::AgentSession) {
-        AGENT_REFUSAL.to_owned()
-    } else {
-        other(e)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timeshare_app::testing::{TestResult, dev_run};
+    use timeshare_domain::time::Timestamp;
+
+    #[test]
+    fn a_record_without_an_end_is_an_internal_error() -> TestResult {
+        let record = dev_run("run-1", "demo-0123abcd", Timestamp(1));
+        let err = end_of(&record)
+            .err()
+            .ok_or("a run with no end has an end")?;
+        assert_eq!(
+            err,
+            AppError::Internal("dev run run-1 ended without a result".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_with_an_end_gives_it() -> TestResult {
+        let mut record = dev_run("run-1", "demo-0123abcd", Timestamp(1));
+        record.end = Some((Timestamp(2), DevRunEnd::Cancelled));
+        assert_eq!(end_of(&record)?, &DevRunEnd::Cancelled);
+        Ok(())
     }
 }

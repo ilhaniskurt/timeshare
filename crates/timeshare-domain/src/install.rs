@@ -56,6 +56,26 @@ impl BuildInfo {
         line.push(')');
         line
     }
+
+    /// The commit this binary was built from, and whether the tree had changes then:
+    /// `a1b2c3d` or `a1b2c3d, dirty`. `None` when the commit is not known.
+    pub fn commit(&self) -> Option<String> {
+        let sha = self.sha.as_ref()?;
+        Some(if self.dirty {
+            format!("{sha}, dirty")
+        } else {
+            sha.clone()
+        })
+    }
+
+    /// Whether a build of a checkout at commit `head` gives this binary again. Uncommitted
+    /// changes, then or now, mean that the commit proves nothing.
+    pub fn is_of(&self, head: Option<&str>, dirty: bool) -> bool {
+        let (Some(sha), Some(head)) = (self.sha.as_deref(), head) else {
+            return false;
+        };
+        !self.dirty && !dirty && !sha.is_empty() && head.starts_with(sha)
+    }
 }
 
 /// Where the installed binary came from.
@@ -134,10 +154,16 @@ pub enum HarnessStatus {
 /// What `update` does to the binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BinaryStep {
-    CargoPath { checkout: PathBuf },
-    CargoGit { url: String },
+    CargoPath {
+        checkout: PathBuf,
+    },
+    CargoGit {
+        url: String,
+    },
     CratesIo,
     Release,
+    /// The installed binary is a build of the checkout as it is.
+    Current,
     Skip,
     Refuse(String),
 }
@@ -146,6 +172,8 @@ pub enum BinaryStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginStep {
     Reinstall,
+    /// The installed plugin has the files of its source.
+    Current,
     /// `git_ref: None` means the update use case sets the tag after the binary step.
     Update {
         git_ref: Option<String>,
@@ -179,6 +207,19 @@ pub struct UpdatePlan {
     pub source: InstallSource,
     pub binary: BinaryStep,
     pub plugin: PluginStep,
+}
+
+impl UpdatePlan {
+    /// Takes the steps out that would install again what is there. Only the steps of local
+    /// files can be known to: a build of a checkout, a plugin from a directory.
+    pub fn leave_out(&mut self, binary_current: bool, plugin_current: bool) {
+        if binary_current && matches!(self.binary, BinaryStep::CargoPath { .. }) {
+            self.binary = BinaryStep::Current;
+        }
+        if plugin_current && self.plugin == PluginStep::Reinstall {
+            self.plugin = PluginStep::Current;
+        }
+    }
 }
 
 /// Decides the binary and plugin steps from the source, the harness state and the scope.
@@ -289,6 +330,69 @@ mod tests {
             dirty: true,
         };
         assert_eq!(b.version_line(), "0.1.0 (local a1b2c3d, dirty)");
+    }
+
+    #[test]
+    fn a_clean_build_of_the_commit_of_a_clean_checkout_is_current() {
+        let built = |sha: Option<&str>, dirty| BuildInfo {
+            sha: sha.map(str::to_owned),
+            dirty,
+            ..local()
+        };
+        let head = Some("a1b2c3d4e5f6");
+        assert!(built(Some("a1b2c3d"), false).is_of(head, false));
+        assert!(!built(Some("a1b2c3d"), false).is_of(head, true));
+        assert!(!built(Some("a1b2c3d"), true).is_of(head, false));
+        assert!(!built(Some("9999999"), false).is_of(head, false));
+        assert!(!built(Some(""), false).is_of(head, false));
+        assert!(!built(None, false).is_of(head, false));
+        assert!(!built(Some("a1b2c3d"), false).is_of(None, false));
+    }
+
+    #[test]
+    fn the_commit_of_a_build_says_when_it_was_dirty() {
+        let mut b = local();
+        assert_eq!(b.commit(), None);
+        b.sha = Some("a1b2c3d".into());
+        assert_eq!(b.commit().as_deref(), Some("a1b2c3d"));
+        b.dirty = true;
+        assert_eq!(b.commit().as_deref(), Some("a1b2c3d, dirty"));
+    }
+
+    #[test]
+    fn only_local_steps_are_left_out() {
+        let dir = HarnessStatus::Installed {
+            marketplace: MarketplaceSource::Directory("/src/ts".into()),
+            plugin_version: None,
+        };
+        let gh = HarnessStatus::Installed {
+            marketplace: MarketplaceSource::GitHub {
+                repo: "o/ts".into(),
+                git_ref: None,
+            },
+            plugin_version: None,
+        };
+        let mut plan = plan_update(&local_src(), &dir, UpdateScope::All);
+        plan.leave_out(true, false);
+        assert_eq!(plan.binary, BinaryStep::Current);
+        assert_eq!(plan.plugin, PluginStep::Reinstall);
+        plan.leave_out(false, true);
+        assert_eq!(plan.plugin, PluginStep::Current);
+        for source in [
+            release_src(),
+            InstallSource::CratesIo {
+                version: "0.1.0".into(),
+            },
+            InstallSource::CargoGit {
+                url: "https://x.test/ts.git".into(),
+                rev: None,
+            },
+        ] {
+            let before = plan_update(&source, &gh, UpdateScope::All);
+            let mut after = before.clone();
+            after.leave_out(true, true);
+            assert_eq!(after, before);
+        }
     }
 
     #[test]

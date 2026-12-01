@@ -1,38 +1,46 @@
 //! `timeshare up [service…]`, and the service lines and errors that `restart` shares.
 
-use super::{Call, Ctx, HolderView, holders_text, names};
+use super::rich::up::Took;
+use super::{Call, Ctx, HolderView, holders_text, names, rich};
 use crate::args::UpArgs;
-use crate::output::{Done, error_text, hint_lines, lines_text};
+use crate::output::{Done, hint_lines, lines_text, say};
+use crate::term::look::Look;
+use crate::term::up_live::{Area, Board, Row, Stage, took_of};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
+use timeshare_app::usecases::activity::record_work_dir;
 use timeshare_app::usecases::take::Take;
-use timeshare_app::usecases::up::{ServiceReport, UpAction, UpReport, UpRequest, up};
+use timeshare_app::usecases::up::{ServiceReport, UpAction, UpReport, UpRequest, up, up_with};
+use timeshare_app::usecases::up_observer::{LISTENING_WARNING, UpOptions as Watch};
 use timeshare_domain::instance::ReadinessOutcome;
 use timeshare_domain::resolution::{MismatchReport, Mode};
 
 /// `up` as JSON.
 #[derive(Serialize)]
 pub(crate) struct UpView {
-    services: Vec<ServiceView>,
+    pub(super) services: Vec<ServiceView>,
 }
 
 /// One service of an `up` or `restart`, as JSON.
 #[derive(Serialize)]
 pub(crate) struct ServiceView {
-    service: String,
+    pub(super) service: String,
     instance: String,
-    url: String,
+    pub(super) url: String,
     port: u16,
-    action: &'static str,
+    pub(super) action: &'static str,
     /// The groups that differ, for `joined_despite_mismatch`.
-    mismatch: Option<Vec<String>>,
-    readiness: Option<&'static str>,
-    holders: Vec<HolderView>,
-    capabilities: BTreeMap<String, bool>,
-    stale: Option<Vec<String>>,
-    warnings: Vec<String>,
+    pub(super) mismatch: Option<Vec<String>>,
+    pub(super) readiness: Option<&'static str>,
+    pub(super) holders: Vec<HolderView>,
+    pub(super) capabilities: BTreeMap<String, bool>,
+    pub(super) stale: Option<Vec<String>>,
+    pub(super) warnings: Vec<String>,
+    /// Who started the instance, or its branch: for the summary of a dev run.
+    #[serde(skip)]
+    pub(super) note: Option<String>,
 }
 
 impl From<&ServiceReport> for ServiceView {
@@ -61,12 +69,86 @@ impl From<&ServiceReport> for ServiceView {
                 .collect(),
             stale: r.stale.clone(),
             warnings: r.warnings.clone(),
+            note: None,
         }
+    }
+}
+
+impl ServiceView {
+    /// A service as a dev run ended it: the run records no holders, capabilities or port.
+    pub(super) fn of_run(
+        row: &Row,
+        url: &str,
+        action: &'static str,
+        outcome: ReadinessOutcome,
+    ) -> Self {
+        let warnings = if outcome == ReadinessOutcome::Listening {
+            vec![LISTENING_WARNING.to_owned()]
+        } else {
+            Vec::new()
+        };
+        Self {
+            service: row.service.clone(),
+            instance: String::new(),
+            url: url.to_owned(),
+            port: 0,
+            action,
+            mismatch: None,
+            readiness: Some(outcome.word()),
+            holders: Vec::new(),
+            capabilities: BTreeMap::new(),
+            stale: None,
+            warnings,
+            note: row.note.clone(),
+        }
+    }
+}
+
+/// The rows of a run as `up` prints its summary: every service that reached an outcome. A
+/// row that waits or still starts is left out.
+pub(super) fn rows_summary(rows: &[Row], look: &Look, took: &Took) -> String {
+    let services: Vec<ServiceView> = rows
+        .iter()
+        .filter_map(|row| match &row.stage {
+            Stage::Done {
+                outcome,
+                url,
+                action,
+                ..
+            } => Some(ServiceView::of_run(row, url, action, *outcome)),
+            Stage::Pending | Stage::Starting { .. } => None,
+        })
+        .collect();
+    rich::up::block_with(&services, look, took).render(look)
+}
+
+/// On a rich stderr, the services of a run that are up, above the error that the caller
+/// prints next: what stays up when a later service fails. Prints nothing when none is.
+pub(super) fn say_settled(look: &Look, rows: &[Row]) {
+    if !look.rich {
+        return;
+    }
+    let up: Vec<Row> = rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.stage,
+                Stage::Done {
+                    outcome: ReadinessOutcome::Answered | ReadinessOutcome::Listening,
+                    ..
+                }
+            )
+        })
+        .cloned()
+        .collect();
+    if !up.is_empty() {
+        say(&format!("{}\n\n", rows_summary(&up, look, &took_of(&up))));
     }
 }
 
 pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
     let mode = args.mode();
+    let mut took = Took::new();
     let result = args.take.take().and_then(|take| {
         let options = UpOptions {
             mode,
@@ -74,9 +156,58 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
             take,
             note: args.note,
         };
-        view(&ctx.deps, &request(&ctx.call(), &args.services, options))
+        let req = request(&ctx.call(), &args.services, options);
+        let (result, waited) = view_live(ctx, &req);
+        took = waited;
+        note_work_dir(&ctx.call(), &result);
+        result
     });
-    ctx.emit_with(&result, human, up_error_text)
+    ctx.emit_all(
+        &result,
+        human,
+        |v, look| rich::up::summary(v, look, &took),
+        up_error_text,
+    )
+}
+
+/// [`view`], and on a rich stderr with the rows of the services drawn while it waits. The
+/// rows are gone when this returns. With them, how long each service that was waited for took.
+fn view_live(ctx: &Ctx, req: &UpRequest) -> (Result<UpView, AppError>, Took) {
+    let look = ctx.screen.err;
+    if !look.rich {
+        return (view(&ctx.deps, req), Took::new());
+    }
+    let area = Area::start(look, &ctx.deps, Board::new(), "Resolving services");
+    let watch = Watch {
+        observer: area.board(),
+        wait_on_join: false,
+    };
+    let result = up_with(&ctx.deps, req, &watch).map(|r| to_view(&r));
+    let rows = area.finish();
+    if result.is_err() {
+        say_settled(&look, &rows);
+    }
+    (result, took_of(&rows))
+}
+
+fn to_view(r: &UpReport) -> UpView {
+    UpView {
+        services: r.services.iter().map(ServiceView::from).collect(),
+    }
+}
+
+/// Stores the directory of `call` (its cwd, not the checkout root) as the working directory
+/// of the caller's session after an `up` or `restart` that reached its services: it
+/// succeeded, or the instance runs but is not ready. A failure to store it is dropped: the
+/// viewer only loses a hint.
+pub(crate) fn note_work_dir<T>(call: &Call<'_>, result: &Result<T, AppError>) {
+    if result.is_ok() || matches!(result, Err(AppError::Readiness { .. })) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the work dir only tells the viewer where the session works; losing it must not fail the command"
+        )]
+        let _ = record_work_dir(call.deps, call.hint, call.cwd);
+    }
 }
 
 /// What an `up` asks for besides its services.
@@ -140,23 +271,28 @@ pub(crate) fn service_text(s: &ServiceView) -> String {
     lines.join("\n")
 }
 
-/// [`error_text`], plus the candidates of a mismatch and the log tail of a failed
+/// `output::error_text`, plus the candidates of a mismatch and the log tail of a failed
 /// readiness. The hint commands come last.
 pub(crate) fn up_error_text(e: &AppError) -> String {
     let mut lines = vec![format!("timeshare: {e}")];
+    lines.extend(detail_lines(e));
+    lines.extend(hint_lines(e));
+    lines_text(&lines)
+}
+
+/// The lines of `up_error_text` between the message and the hints.
+pub(crate) fn detail_lines(e: &AppError) -> Vec<String> {
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "only two `AppError` variants carry extra lines; every other one, also a new one, has the common text"
     )]
     match e {
-        AppError::Unresolved { reports, .. } => lines.extend(candidate_lines(reports)),
+        AppError::Unresolved { reports, .. } => candidate_lines(reports),
         AppError::Readiness {
             outcome, log_tail, ..
-        } => lines.extend(readiness_lines(*outcome, log_tail)),
-        _ => return error_text(e),
+        } => readiness_lines(*outcome, log_tail),
+        _ => Vec::new(),
     }
-    lines.extend(hint_lines(e));
-    lines_text(&lines)
 }
 
 /// One line per instance that differs, then the notes of its holders.

@@ -632,6 +632,49 @@ fn hook_error_is_logged_to_hook_errors_log() -> TestResult {
 }
 
 #[test]
+fn post_tool_use_stores_cwd() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sess = Sess::new("s-1")?;
+    assert_eq!(world.start(&sess)?.cwd, Some(world.root()?));
+
+    world.hook(&sess, "PostToolUse", world.outside.path(), &json!({}))?;
+
+    let stored = world.session(&sess)?;
+    assert_eq!(stored.cwd.as_deref(), Some(world.outside.path()));
+    assert_eq!(stored.working_dir(), Some(world.outside.path()));
+    Ok(())
+}
+
+#[test]
+fn session_start_without_a_config_starts_the_dir_over() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sess = Sess::new("s-1")?;
+    let outside = world.outside.path();
+    let startup = json!({"source": "startup"});
+
+    world.hook(&sess, "SessionStart", outside, &startup)?;
+    assert_eq!(
+        world.store().sessions()?,
+        Vec::<Session>::new(),
+        "an unknown session is not created"
+    );
+
+    world.start(&sess)?;
+    for _ in 0..2 {
+        let mut stored = world.session(&sess)?;
+        stored.work_dir = Some(world.root()?);
+        world.store().put_session(&stored)?;
+
+        world.hook(&sess, "SessionStart", outside, &startup)?;
+
+        let after = world.session(&sess)?;
+        assert_eq!(after.work_dir, None);
+        assert_eq!(after.cwd.as_deref(), Some(outside));
+    }
+    Ok(())
+}
+
+#[test]
 fn guard_deny_does_not_record_activity() -> TestResult {
     let world = World::new(Some(CONFIG))?;
     let sess = Sess::new("s-1")?;

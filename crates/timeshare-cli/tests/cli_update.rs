@@ -49,10 +49,16 @@ fn cargo_install_line(world: &InstallWorld) -> String {
     )
 }
 
-/// `<prefix>V → V`: the fake cargo reinstalls this same binary, so the version stays.
-fn same_version(prefix: &str) -> String {
+/// The binary row of a rebuild: the fake cargo reinstalls this same binary, so the version
+/// stays, and the commits tell the builds apart.
+#[track_caller]
+fn assert_rebuilt(text: &str, prefix: &str) {
     let v = env!("CARGO_PKG_VERSION");
-    format!("{prefix}{v} → {v}")
+    let row = text
+        .lines()
+        .find(|l| l.contains(&format!("{prefix}{v} (")))
+        .unwrap_or_default();
+    assert!(row.contains(&format!(" → {v} (")), "{text}");
 }
 
 fn stdout_of(out: &std::process::Output) -> String {
@@ -182,7 +188,7 @@ fn update_yes_local_runs_cargo_then_reinstall() -> TestResult {
         ]
     );
     let text = stdout_of(&out);
-    assert!(text.contains(&same_version("")), "{text}");
+    assert_rebuilt(&text, "");
     assert!(text.contains("restart Claude Code"), "{text}");
     assert!(
         stderr_of(&out).contains("building timeshare with cargo; this can take a minute"),
@@ -217,6 +223,52 @@ fn update_plugin_only_runs_no_cargo_install() -> TestResult {
         ]
     );
     assert!(!stderr_of(&out).contains("building"), "{}", stderr_of(&out));
+    Ok(())
+}
+
+/// The plugin is installed from the checkout, and Claude Code's copy has the same files.
+#[track_caller]
+fn with_current_plugin(world: &InstallWorld) -> TestResult {
+    let checkout = world.checkout();
+    world.installed_from(&checkout)?;
+    let copy = world.fake.path().join("copy");
+    fs::create_dir_all(checkout.join(".claude-plugin"))?;
+    fs::write(
+        checkout.join(".claude-plugin/marketplace.json"),
+        r#"{"plugins": [{"name": "timeshare", "source": "./plugin"}]}"#,
+    )?;
+    for dir in [checkout.join("plugin"), copy.clone()] {
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("SKILL.md"), "text")?;
+    }
+    world.plugins(&format!(
+        r#"[{{"id": "timeshare@timeshare", "version": "0.1.0", "installPath": "{}"}}]"#,
+        copy.display()
+    ))
+}
+
+#[test]
+fn update_leaves_a_current_plugin_alone_unless_forced() -> TestResult {
+    let world = InstallWorld::new(FAKES)?;
+    with_current_plugin(&world)?;
+    let out = update(&world, &["--yes", "--plugin-only"]).output()?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let text = stdout_of(&out);
+    assert!(text.contains("update: up to date"), "{text}");
+    assert!(text.contains("nothing to update"), "{text}");
+    assert_eq!(world.mutations(), Vec::<String>::new());
+
+    let out = update(&world, &["--yes", "--plugin-only", "--force"]).output()?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(stdout_of(&out).contains("plugin: reinstalled"));
+
+    fs::write(world.checkout().join("plugin/SKILL.md"), "new")?;
+    let out = update(&world, &["--check"]).output()?;
+    let text = stdout_of(&out);
+    assert!(
+        text.contains("marketplace update, then reinstall"),
+        "{text}"
+    );
     Ok(())
 }
 
@@ -299,7 +351,7 @@ fn update_plugin_failure_after_binary_exits_20_with_the_rerun_command() -> TestR
     let out = update(&world, &["--yes"]).output()?;
     assert_eq!(out.status.code(), Some(20), "{}", stderr_of(&out));
     let text = stdout_of(&out);
-    assert!(text.contains(&same_version("")), "{text}");
+    assert_rebuilt(&text, "");
     assert!(text.contains("no network"), "{text}");
     assert!(text.contains("timeshare update --plugin-only"), "{text}");
     Ok(())
@@ -376,6 +428,6 @@ fn update_without_claude_still_updates_binary() -> TestResult {
     assert_eq!(world.mutations(), [cargo_install_line(&world)]);
     let text = stdout_of(&out);
     assert!(text.contains("plugin: skipped ("), "{text}");
-    assert!(text.contains(&same_version("binary: ")), "{text}");
+    assert_rebuilt(&text, "binary: ");
     Ok(())
 }

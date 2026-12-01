@@ -126,6 +126,15 @@ fn cli_error_is_counted() -> TestResult {
 }
 
 #[test]
+fn the_dev_run_starter_is_not_counted() -> TestResult {
+    let world = World::new()?;
+    let out = world.cli(&["__dev-up", "demo-0123abcd", "run-9"], None)?;
+    assert_eq!(out.status.code(), Some(17), "{out:?}");
+    assert!(!world.telemetry_dir().exists());
+    Ok(())
+}
+
+#[test]
 fn hook_session_start_counts_session() -> TestResult {
     let world = World::new()?;
     let out = world.hook(&session_start(&world)?, None)?;

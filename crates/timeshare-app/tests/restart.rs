@@ -3,18 +3,23 @@
 
 mod common;
 
-use common::{MAIN, WT, grant, hold, identity, name, pay, project, running, svc, world};
+use common::{
+    MAIN, WT, as_human, grant, hold, human_claims, identity, name, pay, project, running,
+    running_elsewhere, svc, world,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
+use timeshare_app::ports::config::ConfigError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{
     CallbackLog, FakeSessions, PlayedSupervisor, TestResult, World, expect_err,
 };
-use timeshare_app::usecases::restart::{RestartRequest, restart};
+use timeshare_app::usecases::restart::{RestartRequest, restart, restart_with};
 use timeshare_app::usecases::up::{ServiceReport, UpAction};
+use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver};
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::claim::Note;
 use timeshare_domain::event::EventKind;
@@ -43,6 +48,7 @@ fn request(cwd: &str, service: &str, take: &[&str]) -> RestartRequest {
         hint: CallerHint::default(),
         service: name(service),
         take: common::take(take),
+        instance: None,
     }
 }
 
@@ -624,5 +630,345 @@ fn restart_on_dead_supervisor_with_live_group_is_busy() -> TestResult {
             )>::new()
         );
     }
+    Ok(())
+}
+
+/// A restart of the instance `id` of `service`, asked from `cwd`.
+fn run_instance(
+    world: &World,
+    cwd: &str,
+    service: &str,
+    take: &[&str],
+    id: &InstanceId,
+) -> Result<ServiceReport, AppError> {
+    let mut req = request(cwd, service, take);
+    req.instance = Some(id.clone());
+    restart(&world.deps(), &req)
+}
+
+/// The human holds `web` in MAIN and in WT.
+#[track_caller]
+fn held_in_both(world: &World) -> TestResult<(Instance, Instance)> {
+    as_human(world);
+    let mut main = running(world, "web", MAIN, 100)?;
+    human_claims(world, &mut main)?;
+    let mut wt = running(world, "web", WT, 200)?;
+    human_claims(world, &mut wt)?;
+    Ok((main, wt))
+}
+
+#[test]
+fn restart_targets_the_exact_instance() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (main, wt) = held_in_both(&world)?;
+    let supervisor = restart_on_request(&world, &wt);
+
+    // Without `instance`, the held instance of this checkout would be the one.
+    let report = run_instance(&world, MAIN, "web", &[], &wt.id)?;
+
+    taken(supervisor)?;
+    assert_eq!(report.instance, wt.id);
+    assert_eq!(report.action, UpAction::Restarted);
+    assert_eq!(world.store().take_request(&main.id)?, None);
+    assert_eq!(world.stored(&main.id)?.state, InstanceState::Ready);
+    assert_eq!(world.event_kinds(&main.id), Vec::<EventKind>::new());
+    assert_eq!(
+        world.event_kinds(&wt.id),
+        vec![EventKind::Restarted { note: None }]
+    );
+    Ok(())
+}
+
+#[test]
+fn restart_without_instance_still_picks_by_service() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (main, wt) = held_in_both(&world)?;
+    let supervisor = restart_on_request(&world, &main);
+
+    let report = run(&world, MAIN, "web", &[], false)?;
+
+    taken(supervisor)?;
+    assert_eq!(report.instance, main.id);
+    assert_eq!(world.store().take_request(&wt.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn restart_uses_the_config_of_the_instance_checkout() -> TestResult {
+    // Only the config of WT lets `web` use `pay`.
+    let world = world(&[svc("web")], &[("pay", 1)]);
+    let deps = world.deps();
+    let mut loaded = deps
+        .config
+        .load(WT.as_ref(), &deps.runtimes)?
+        .ok_or("no config for WT")?;
+    loaded.config.services.insert(name("web"), with_pay("web"));
+    world.config().set(WT, loaded);
+    as_human(&world);
+    let mut wt = running(&world, "web", WT, 200)?;
+    human_claims(&world, &mut wt)?;
+
+    // The config of MAIN, where the request is made, refuses the capability.
+    let err = expect_err(run(&world, MAIN, "web", &["pay"], false))?;
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+
+    let supervisor = restart_on_request(&world, &wt);
+    let report = run_instance(&world, MAIN, "web", &["pay"], &wt.id)?;
+
+    taken(supervisor)?;
+    assert_eq!(report.capabilities, BTreeMap::from([(pay(), true)]));
+    assert!(world.stored(&wt.id)?.capabilities[&pay()].on);
+    Ok(())
+}
+
+#[test]
+fn restart_of_an_unheld_instance_is_forbidden() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let mut main = running(&world, "web", MAIN, 100)?;
+    human_claims(&world, &mut main)?;
+    let wt = running(&world, "web", WT, 200)?;
+
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &wt.id))?;
+
+    assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    assert_eq!(world.store().take_request(&wt.id)?, None);
+    assert_eq!(world.store().take_request(&main.id)?, None);
+    assert_eq!(world.stored(&wt.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+#[test]
+fn restart_of_an_instance_of_another_project_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let other = running_elsewhere(&world, "web", 100)?;
+
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &other.id))?;
+
+    assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    assert_eq!(world.store().take_request(&other.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn restart_of_a_gone_instance_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (main, _) = held_in_both(&world)?;
+    let missing = InstanceId("web@missing".into());
+
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &missing))?;
+
+    assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    assert_eq!(world.store().take_request(&main.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn restart_of_an_instance_of_another_service_is_usage() -> TestResult {
+    let world = world(&[svc("web"), svc("api")], &[]);
+    let (_, wt) = held_in_both(&world)?;
+
+    let err = expect_err(run_instance(&world, MAIN, "api", &[], &wt.id))?;
+
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+    assert_eq!(world.store().take_request(&wt.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn restart_returns_the_config_error_of_the_instance_checkout() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (_, wt) = held_in_both(&world)?;
+    world
+        .config()
+        .set_error(WT, ConfigError::message("broken".into()));
+
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &wt.id))?;
+
+    assert_eq!(err.exit_code(), 3);
+    assert_eq!(world.store().take_request(&wt.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn restart_targets_a_second_instance_of_the_same_checkout() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let mut first = running(&world, "web", WT, 200)?;
+    human_claims(&world, &mut first)?;
+    let mut second = first.clone();
+    second.key.ordinal = 1;
+    second.id = second.key.id();
+    second.supervisor = Some(identity(300));
+    second.child = Some(identity(301));
+    second.child_pgid = Some(301);
+    world.processes().add_live(identity(300));
+    world.processes().add_live(identity(301));
+    world.processes().add_group(301);
+    world.store().put_instance(&second)?;
+    let supervisor = restart_on_request(&world, &second);
+
+    let report = run_instance(&world, WT, "web", &[], &second.id)?;
+
+    taken(supervisor)?;
+    assert_eq!(report.instance, second.id);
+    assert_eq!(world.store().take_request(&first.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn restart_of_an_unsettled_exact_instance_names_the_caller_checkout() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (_, wt) = held_in_both(&world)?;
+    world.processes().kill(200);
+    world.processes().kill(201);
+    world.processes().keep_group(201);
+
+    // The request comes from MAIN, so the instance in WT is not "in this checkout".
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &wt.id))?;
+
+    assert_eq!(
+        err,
+        AppError::Busy("web is waiting for process group 201 to exit; see timeshare doctor".into())
+    );
+    Ok(())
+}
+
+#[test]
+fn restart_of_an_instance_whose_checkout_is_another_project_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (main, wt) = held_in_both(&world)?;
+    let deps = world.deps();
+    let mut loaded = deps
+        .config
+        .load(WT.as_ref(), &deps.runtimes)?
+        .ok_or("no config for WT")?;
+    loaded.config.name = "renamed".into();
+    world.config().set(WT, loaded);
+
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &wt.id))?;
+
+    let AppError::NotFound(text) = &err else {
+        return Err(format!("expected NotFound, got {err:?}").into());
+    };
+    assert!(text.contains("another project"), "{text}");
+    assert_eq!(world.store().take_request(&wt.id)?, None);
+    assert_eq!(world.store().take_request(&main.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn restart_of_a_stopped_instance_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let (_, mut wt) = held_in_both(&world)?;
+    wt.state = InstanceState::Stopped {
+        reason: StopReason::Requested,
+    };
+    world.store().put_instance(&wt)?;
+
+    let err = expect_err(run_instance(&world, MAIN, "web", &[], &wt.id))?;
+
+    assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    assert_eq!(world.store().take_request(&wt.id)?, None);
+    Ok(())
+}
+
+/// Keeps what `restart_with` tells it, in order.
+#[derive(Default)]
+struct Told(Mutex<Vec<String>>);
+
+impl Told {
+    fn push(&self, what: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(what);
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl UpObserver for Told {
+    fn planned(&self, services: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+        let each: Vec<String> = services
+            .iter()
+            .map(|(s, waits)| format!("{}+{}", s.0, waits.len()))
+            .collect();
+        self.push(format!("planned {}", each.join(",")));
+        Ok(())
+    }
+    fn committed(&self, step: &CommittedStep) -> Result<(), AppError> {
+        self.push(format!("committed {} {:?}", step.service.0, step.action));
+        Ok(())
+    }
+    fn ready(&self, service: &ServiceName, outcome: ReadinessOutcome) -> Result<(), AppError> {
+        self.push(format!("ready {} {}", service.0, outcome.word()));
+        Ok(())
+    }
+    fn cancelled(&self) -> Result<bool, AppError> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn restart_with_tells_the_observer_planned_committed_ready_for_the_one_service() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+    world.store().require_project_lock(world.lock());
+    let supervisor = restart_on_request(&world, &inst);
+    let told = Told::default();
+
+    let report = restart_with(&world.deps(), &request(MAIN, "web", &[]), &told)?;
+    taken(supervisor)?;
+
+    assert_eq!(report.action, UpAction::Restarted);
+    assert_eq!(
+        told.all(),
+        vec![
+            "planned web+0".to_owned(),
+            "committed web Restarted".to_owned(),
+            "ready web ready".to_owned(),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn restart_with_an_observer_that_fails_ends_the_restart_with_its_error() -> TestResult {
+    struct Refuses;
+    impl UpObserver for Refuses {
+        fn planned(&self, _: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+            Err(AppError::Cancelled)
+        }
+        fn committed(&self, _: &CommittedStep) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn cancelled(&self) -> Result<bool, AppError> {
+            Ok(false)
+        }
+    }
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+
+    let err = expect_err(restart_with(
+        &world.deps(),
+        &request(MAIN, "web", &[]),
+        &Refuses,
+    ))?;
+
+    assert_eq!(err, AppError::Cancelled);
+    assert_eq!(world.store().take_request(&inst.id)?, None);
+    assert_eq!(world.stored(&inst.id)?.state, InstanceState::Ready);
     Ok(())
 }

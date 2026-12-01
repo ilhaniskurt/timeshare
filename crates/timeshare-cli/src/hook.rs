@@ -7,6 +7,7 @@
 
 use crate::compose::{self, CallerMode, EnvSnapshot};
 use crate::output::write_stdout;
+use crate::project_dir::has_config;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
@@ -159,12 +160,12 @@ fn dispatch(
     let project = cwd.filter(|c| has_config(c));
     // The hook does not resolve a project id, so these facts count globally.
     let count = |fact: Fact| deps.record_outside_project(&[fact]);
-    let active = || record_activity(&deps, &hint, ActivityKind::Active);
+    let active = || record_activity(&deps, &hint, ActivityKind::Active, cwd);
     // The revive message and the unseen events, for any caller with a session record,
     // whatever the cwd: the instances it holds may be in another project. A caller
     // without a record costs one session read.
-    let news = || -> Result<Option<String>, AppError> {
-        let Some(tracked) = track_activity(&deps, &hint, ActivityKind::Active)? else {
+    let news = |kind: ActivityKind| -> Result<Option<String>, AppError> {
+        let Some(tracked) = track_activity(&deps, &hint, kind, cwd)? else {
             return Ok(None);
         };
         let unseen = unseen_context(&deps, &hint)?;
@@ -183,9 +184,9 @@ fn dispatch(
                 }
                 Ok(started.map(|c| context(event, &c)))
             }
-            None => news(),
+            None => news(ActivityKind::Start),
         },
-        HookEvent::UserPromptSubmit | HookEvent::PostToolUse => news(),
+        HookEvent::UserPromptSubmit | HookEvent::PostToolUse => news(ActivityKind::Active),
         HookEvent::PreToolUse => {
             if input.tool_name.as_deref() == Some("Bash")
                 && let Some(command) = bash_command(input)
@@ -206,7 +207,7 @@ fn dispatch(
             Ok(active()?.map(|text| context(event, &text)))
         }
         HookEvent::Stop => {
-            record_activity(&deps, &hint, ActivityKind::Idle)?;
+            record_activity(&deps, &hint, ActivityKind::Idle, cwd)?;
             Ok(None)
         }
         HookEvent::SessionEnd => {
@@ -235,20 +236,6 @@ fn unseen_context(deps: &Deps, hint: &CallerHint) -> Result<Option<String>, AppE
 
 fn bash_command(input: &HookPayload) -> Option<&str> {
     input.tool_input.as_ref()?.get("command")?.as_str()
-}
-
-/// Whether a `timeshare.toml` is in `cwd` or a dir above it, up to the git root (a dir
-/// with a `.git` dir or file) or `/`. Cheap: no git, no parse.
-fn has_config(cwd: &Path) -> bool {
-    for dir in cwd.ancestors() {
-        if dir.join(timeshare_infra::CONFIG_FILE).is_file() {
-            return true;
-        }
-        if dir.join(".git").exists() {
-            return false;
-        }
-    }
-    false
 }
 
 fn context(event: HookEvent, text: &str) -> String {
@@ -315,7 +302,6 @@ fn log_error(state: &Path, event: &str, why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use timeshare_app::testing::TestResult;
 
     #[test]
     fn every_event_parses_from_its_name_and_others_do_not() {
@@ -347,27 +333,5 @@ mod tests {
         assert_eq!(cap("abcd", 3), "ab…");
         assert_eq!(cap("日本語です", 4), "日本語…");
         assert_eq!(cap("", 3), "");
-    }
-
-    #[test]
-    fn config_is_found_up_to_the_git_root() -> TestResult {
-        let tmp = tempfile::TempDir::new()?;
-        let repo = tmp.path().join("repo");
-        let deep = repo.join("a/b");
-        fs::create_dir_all(&deep)?;
-        fs::create_dir(repo.join(".git"))?;
-        assert!(!has_config(&deep));
-        fs::write(repo.join("timeshare.toml"), "")?;
-        assert!(has_config(&deep));
-        assert!(has_config(&repo));
-        // A config above the git root is not this project's.
-        fs::remove_file(repo.join("timeshare.toml"))?;
-        fs::write(tmp.path().join("timeshare.toml"), "")?;
-        assert!(!has_config(&deep));
-        // A worktree has a `.git` file.
-        fs::remove_dir(repo.join(".git"))?;
-        fs::write(repo.join(".git"), "gitdir: /x\n")?;
-        assert!(!has_config(&deep));
-        Ok(())
     }
 }

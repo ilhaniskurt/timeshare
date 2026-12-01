@@ -1,10 +1,13 @@
 //! The command line.
 
+use clap::builder::Styles;
+use clap::builder::styling::{AnsiColor, Effects};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::take::Take;
+use timeshare_app::usecases::update::UpdateOptions;
 use timeshare_domain::ids::InstanceId;
 use timeshare_domain::install::UpdateScope;
 use timeshare_domain::resolution::Mode;
@@ -13,9 +16,17 @@ use timeshare_domain::telemetry::Since;
 /// The log lines `logs` prints when the caller gives no number.
 pub(crate) const DEFAULT_LOG_LINES: usize = 100;
 
+/// The colors of `--help` on a terminal: green bold headings, cyan commands and flags. Clap
+/// writes no color to a pipe, a file or a terminal under `NO_COLOR`.
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Cyan.on_default())
+    .placeholder(AnsiColor::Cyan.on_default().effects(Effects::DIMMED));
+
 /// Share dev processes between Claude Code sessions.
 #[derive(Debug, Parser)]
-#[command(name = "timeshare", version)]
+#[command(name = "timeshare", version, styles = STYLES)]
 pub(crate) struct Cli {
     #[command(flatten)]
     pub global: Global,
@@ -85,12 +96,15 @@ pub(crate) enum UserCommand {
         #[command(flatten)]
         take: TakeArgs,
     },
-    /// Start your profile's services as a human holder and watch their logs (your
-    /// terminal only; agents use `up`).
+    /// Start or stop your profile's services as a human holder (your terminal only;
+    /// agents use `up` and `leave`).
     Dev(DevArgs),
     /// Run the supervisor of one instance (started by `up`).
     #[command(name = "__supervise", hide = true)]
-    Supervise { id: String },
+    Supervise {
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
     /// List the instances of this project.
     Ls {
         /// Only instances this session holds.
@@ -141,12 +155,26 @@ pub(crate) enum UserCommand {
         #[arg(long)]
         raw: bool,
     },
-    /// Leave a service and stop it when no live holder is left.
+    /// Leave a service and stop it when no live holder is left; or stop the lingering
+    /// (`--linger`) or all (`--every`) instances of this project.
     Stop {
-        service: String,
+        #[arg(required_unless_present_any = ["linger", "every"])]
+        service: Option<String>,
         /// Stop it now, even with other holders.
         #[arg(long)]
         force: bool,
+        /// Stop every instance in this project that no live holder uses (humans only).
+        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force"])]
+        linger: bool,
+        /// Stop every instance in this project, held or not; asks first (humans only).
+        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force"])]
+        every: bool,
+        /// Only instances a human started.
+        #[arg(long, requires = "bulk")]
+        owned: bool,
+        /// Do not ask.
+        #[arg(short = 'y', long, requires = "every", conflicts_with_all = ["linger", "service"])]
+        yes: bool,
     },
     /// Release dead sessions, reap dead supervisors and delete old files.
     Sweep {
@@ -182,6 +210,18 @@ pub(crate) enum UserCommand {
     Init,
     /// Print the JSON schema of timeshare.toml.
     Schema,
+    /// Run the starter of one dev run (started by `dev up`). Last, so that the visible
+    /// commands keep their `--help` order (see `EdgeCommand::Mcp`).
+    #[command(name = "__dev-up", hide = true)]
+    DevRun {
+        #[arg(allow_hyphen_values = true)]
+        project: String,
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
+    /// Watch this project's processes, sessions and logs in a fullscreen viewer (humans
+    /// only; needs a terminal).
+    View,
 }
 
 /// The harnesses `setup` knows.
@@ -208,6 +248,7 @@ impl UserCommand {
             Self::Restart { .. } => "restart",
             Self::Dev(_) => "dev",
             Self::Supervise { .. } => "__supervise",
+            Self::DevRun { .. } => "__dev-up",
             Self::Ls { .. } => "ls",
             Self::Leave { .. } => "leave",
             Self::Hold { .. } => "hold",
@@ -222,6 +263,7 @@ impl UserCommand {
             Self::Update(_) => "update",
             Self::Init => "init",
             Self::Schema => "schema",
+            Self::View => "view",
         }
     }
 }
@@ -321,14 +363,25 @@ pub(crate) struct UpdateArgs {
     /// Update the plugin only.
     #[arg(long)]
     pub plugin_only: bool,
+    /// Install again what a local checkout install has already.
+    #[arg(long)]
+    pub force: bool,
     /// Do not ask before changing anything.
     #[arg(long)]
     pub yes: bool,
 }
 
 impl UpdateArgs {
+    /// What the flags ask for.
+    pub(crate) const fn options(&self) -> UpdateOptions {
+        UpdateOptions {
+            scope: self.scope(),
+            force: self.force,
+        }
+    }
+
     /// The parts the flags ask to update.
-    pub(crate) const fn scope(&self) -> UpdateScope {
+    const fn scope(&self) -> UpdateScope {
         match (self.binary_only, self.plugin_only) {
             (true, _) => UpdateScope::BinaryOnly,
             (false, true) => UpdateScope::PluginOnly,
@@ -337,18 +390,21 @@ impl UpdateArgs {
     }
 }
 
-/// `dev [profile]` and `dev down [profile | --all]`.
+/// `dev up [profile]` and `dev down [profile | --all]`.
 #[derive(Debug, Args)]
-#[command(args_conflicts_with_subcommands = true)]
+#[command(arg_required_else_help = true)]
 pub(crate) struct DevArgs {
     #[command(subcommand)]
-    pub action: Option<DevAction>,
-    /// The profile (`default` when omitted).
-    pub profile: Option<String>,
+    pub action: DevAction,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum DevAction {
+    /// Start or join the services of a profile, and wait until they are ready.
+    Up {
+        /// The profile (`default` when omitted).
+        profile: Option<String>,
+    },
     /// End your human claims; services that nobody else holds stop at once.
     Down {
         /// The profile (`default` when omitted).
@@ -409,6 +465,40 @@ mod tests {
             .collect();
         assert!(names.windows(3).any(|w| w == ["doctor", "mcp", "events"]));
         assert!(!help.contains("__hook") && !help.contains("__supervise"));
+        assert!(!help.contains("__dev-up"));
+    }
+
+    #[test]
+    fn the_ids_of_the_hidden_commands_may_start_with_a_hyphen() -> TestResult {
+        let cli = Cli::parse_from(["timeshare", "__dev-up", "-demo-0123abcd", "-run-1"]);
+        let Command::User(UserCommand::DevRun { project, id }) = cli.command else {
+            return Err("not the dev run starter".into());
+        };
+        assert_eq!(
+            (project.as_str(), id.as_str()),
+            ("-demo-0123abcd", "-run-1")
+        );
+        let cli = Cli::parse_from(["timeshare", "__supervise", "-demo.web.0123abcd.0"]);
+        let Command::User(UserCommand::Supervise { id }) = cli.command else {
+            return Err("not the supervisor".into());
+        };
+        assert_eq!(id, "-demo.web.0123abcd.0");
+        Ok(())
+    }
+
+    #[test]
+    fn dev_run_takes_a_project_and_an_id() -> TestResult {
+        let cli = Cli::parse_from(["timeshare", "__dev-up", "demo-0123abcd", "run-1"]);
+        let Command::User(command) = cli.command else {
+            return Err("not a user command".into());
+        };
+        assert_eq!(command.name(), "__dev-up");
+        let UserCommand::DevRun { project, id } = command else {
+            return Err("not the dev run starter".into());
+        };
+        assert_eq!((project.as_str(), id.as_str()), ("demo-0123abcd", "run-1"));
+        assert!(Cli::try_parse_from(["timeshare", "__dev-up", "demo-0123abcd"]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -439,41 +529,53 @@ mod tests {
     }
 
     #[test]
-    fn dev_takes_a_profile_or_down() {
+    fn dev_takes_up_or_down() {
         let dev = |argv: &[&str]| {
             let full: Vec<&str> = ["timeshare", "dev"].iter().chain(argv).copied().collect();
             match Cli::try_parse_from(full).map(|c| c.command) {
-                Ok(Command::User(UserCommand::Dev(args))) => Some((args.profile, args.action)),
+                Ok(Command::User(UserCommand::Dev(args))) => Some(args.action),
                 _ => None,
             }
         };
-        assert!(matches!(dev(&[]), Some((None, None))));
-        assert!(matches!(dev(&["front"]), Some((Some(p), None)) if p == "front"));
+        assert!(dev(&[]).is_none());
+        assert!(dev(&["front"]).is_none());
+        assert!(matches!(
+            dev(&["up"]),
+            Some(DevAction::Up { profile: None })
+        ));
+        assert!(matches!(
+            dev(&["up", "front"]),
+            Some(DevAction::Up { profile: Some(p) }) if p == "front"
+        ));
+        assert!(dev(&["up", "front", "back"]).is_none());
         assert!(matches!(
             dev(&["down"]),
-            Some((
-                None,
-                Some(DevAction::Down {
-                    profile: None,
-                    all: false
-                })
-            ))
+            Some(DevAction::Down {
+                profile: None,
+                all: false
+            })
         ));
         assert!(matches!(
             dev(&["down", "front"]),
-            Some((None, Some(DevAction::Down { profile: Some(p), all: false }))) if p == "front"
+            Some(DevAction::Down { profile: Some(p), all: false }) if p == "front"
         ));
         assert!(matches!(
             dev(&["down", "--all"]),
-            Some((
-                None,
-                Some(DevAction::Down {
-                    profile: None,
-                    all: true
-                })
-            ))
+            Some(DevAction::Down {
+                profile: None,
+                all: true
+            })
         ));
         assert!(dev(&["down", "front", "--all"]).is_none());
+    }
+
+    #[test]
+    fn dev_alone_asks_for_its_help() {
+        let err = Cli::try_parse_from(["timeshare", "dev"]).err();
+        assert_eq!(
+            err.map(|e| e.kind()),
+            Some(clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand)
+        );
     }
 
     #[test]

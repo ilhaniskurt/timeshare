@@ -365,6 +365,63 @@ fn an_instance_id_that_is_not_a_file_name_is_a_usage_error() -> TestResult {
 }
 
 #[test]
+fn stop_flag_combinations_are_usage_errors() -> TestResult {
+    let world = World::new()?;
+    let cases: [&[&str]; 8] = [
+        &["stop"],
+        &["stop", "api", "--linger"],
+        &["stop", "api", "--owned"],
+        &["stop", "api", "--yes"],
+        &["stop", "--linger", "--every"],
+        &["stop", "--owned"],
+        &["stop", "--linger", "--yes"],
+        &["stop", "--linger", "--force"],
+    ];
+    for args in cases {
+        let out = world.cmd().arg("--json").args(args).assert().code(2);
+        let v = json_of(&out.get_output().stdout)?;
+        assert_eq!(v["code"], "usage", "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn dev_run_with_unknown_id_exits_17() -> TestResult {
+    let world = World::new()?;
+    let out = world
+        .cmd()
+        .args(["--json", "__dev-up", "demo-0123abcd", "run-9"])
+        .assert()
+        .code(17);
+    let v = json_of(&out.get_output().stdout)?;
+    assert_eq!(v["code"], "not_found");
+    Ok(())
+}
+
+#[test]
+fn a_dev_run_or_project_id_that_is_not_a_file_name_is_a_usage_error() -> TestResult {
+    let world = World::new()?;
+    for (project, id, noun) in [
+        ("demo-0123abcd", "../evil", "dev run id"),
+        ("demo-0123abcd", "a..b", "dev run id"),
+        ("demo-0123abcd", ".hidden", "dev run id"),
+        ("a/b", "run-1", "project id"),
+        ("", "run-1", "project id"),
+    ] {
+        let out = world
+            .cmd()
+            .args(["--json", "__dev-up", project, id])
+            .assert()
+            .code(2);
+        let v = json_of(&out.get_output().stdout)?;
+        assert_eq!(v["code"], "usage", "{project:?} {id:?}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.ends_with(&format!("is not a valid {noun}")), "{v}");
+    }
+    Ok(())
+}
+
+#[test]
 fn unknown_service_exit_17() -> TestResult {
     let world = World::new()?;
     world.cmd().args(["stop", "nosuch"]).assert().code(17);

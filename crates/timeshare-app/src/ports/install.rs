@@ -38,13 +38,138 @@ pub struct UpdatedBinary {
     pub changed: bool,
 }
 
+/// The kind of work an install step is doing now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallPhase {
+    /// Looking at what is installed and what is new.
+    Checking,
+    /// Fetching sources or an index.
+    Fetching,
+    /// Compiling.
+    Building,
+    /// Downloading files.
+    Downloading,
+    /// Putting the new binary in place.
+    Installing,
+    /// Running a `claude plugin` command.
+    Plugin,
+    /// Stopping running instances.
+    Stopping,
+}
+
+/// What an [`Amount`] counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Items,
+    Bytes,
+    /// `done` is a percentage, `total` is 100.
+    Percent,
+}
+
+/// How far a phase has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Amount {
+    pub done: u64,
+    /// `None` when the total is not known.
+    pub total: Option<u64>,
+    pub unit: Unit,
+}
+
+impl Amount {
+    pub fn items(done: u64, total: u64) -> Self {
+        Self {
+            done,
+            total: Some(total),
+            unit: Unit::Items,
+        }
+    }
+
+    pub fn bytes(done: u64, total: Option<u64>) -> Self {
+        Self {
+            done,
+            total,
+            unit: Unit::Bytes,
+        }
+    }
+
+    /// `percent` is clamped to 100.
+    pub fn percent(percent: u64) -> Self {
+        Self {
+            done: percent.min(100),
+            total: Some(100),
+            unit: Unit::Percent,
+        }
+    }
+}
+
+/// One report of progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallProgress {
+    pub phase: InstallPhase,
+    pub amount: Option<Amount>,
+    /// What the phase works on now: a crate, a file, a command line.
+    pub detail: Option<String>,
+}
+
+impl InstallProgress {
+    /// A phase with no amount and no detail.
+    pub fn new(phase: InstallPhase) -> Self {
+        Self {
+            phase,
+            amount: None,
+            detail: None,
+        }
+    }
+
+    #[must_use]
+    pub fn amount(mut self, amount: Amount) -> Self {
+        self.amount = Some(amount);
+        self
+    }
+
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+}
+
+/// Receives the progress of install work. Calls come from any thread, so an observer is
+/// cheap and never blocks.
+///
+/// Work reports to `progress` whether or not anybody watches; `Unobserved` drops it.
+pub trait InstallObserver: Send + Sync {
+    /// False when nobody looks: the work then skips what exists for the report alone (a
+    /// watcher thread, an extra environment, the streaming of a tool's output).
+    fn watching(&self) -> bool;
+    fn progress(&self, p: InstallProgress);
+}
+
+/// The observer that nobody looks at.
+pub struct Unobserved;
+
+impl InstallObserver for Unobserved {
+    fn watching(&self) -> bool {
+        false
+    }
+    fn progress(&self, _: InstallProgress) {}
+}
+
 /// Replaces the binary for one kind of install source.
 pub trait SourceUpdater: Send + Sync {
     fn handles(&self, step: &BinaryStep) -> bool;
     /// The state schema of the binary `step` would install, when it can be known before
     /// installing it.
-    fn new_state_schema(&self, step: &BinaryStep) -> Result<Option<u32>, InstallError>;
-    fn update(&self, step: &BinaryStep) -> Result<UpdatedBinary, InstallError>;
+    fn new_state_schema(
+        &self,
+        step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<Option<u32>, InstallError>;
+    fn update(
+        &self,
+        step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<UpdatedBinary, InstallError>;
 }
 
 /// An install or update step failed.

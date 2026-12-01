@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use timeshare_domain::ids::InstanceId;
+use timeshare_domain::dev_run::DevRunId;
+use timeshare_domain::ids::{InstanceId, ProjectId};
 use timeshare_domain::process::{ProbeResult, ProcessIdentity};
 
 /// Boot id of every fake process.
@@ -21,10 +22,14 @@ const WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 type SupervisorHook = Arc<dyn Fn(&InstanceId) + Send + Sync>;
 type ChildHook = Arc<dyn Fn() + Send + Sync>;
+type DevRunFn = dyn Fn(&ProjectId, &DevRunId) + Send + Sync;
+type DevRunHook = Arc<DevRunFn>;
 
 struct SpawnState {
     next_pid: u32,
     supervisors: Vec<InstanceId>,
+    dev_runs: Vec<DevRunId>,
+    fail_dev_run: Option<SpawnError>,
     launches: Vec<(ResolvedLaunch, PathBuf)>,
 }
 
@@ -34,6 +39,7 @@ pub struct FakeSpawner {
     state: Mutex<SpawnState>,
     hook: Mutex<Option<SupervisorHook>>,
     child_hook: Mutex<Option<ChildHook>>,
+    dev_run_hook: Mutex<Option<DevRunHook>>,
     processes: Arc<FakeProcesses>,
 }
 
@@ -43,10 +49,13 @@ impl FakeSpawner {
             state: Mutex::new(SpawnState {
                 next_pid: 1000,
                 supervisors: Vec::new(),
+                dev_runs: Vec::new(),
+                fail_dev_run: None,
                 launches: Vec::new(),
             }),
             hook: Mutex::new(None),
             child_hook: Mutex::new(None),
+            dev_run_hook: Mutex::new(None),
             processes,
         }
     }
@@ -57,6 +66,21 @@ impl FakeSpawner {
     /// the project lock. Record the spawn and drive the supervisor afterwards.
     pub fn on_spawn_supervisor(&self, f: Box<dyn Fn(&InstanceId) + Send + Sync>) {
         *lock_of(&self.hook) = Some(Arc::from(f));
+    }
+
+    /// Runs `f` after each `spawn_dev_run`, like [`FakeSpawner::on_spawn_supervisor`].
+    pub fn on_spawn_dev_run(&self, f: Box<DevRunFn>) {
+        *lock_of(&self.dev_run_hook) = Some(Arc::from(f));
+    }
+
+    /// The next `spawn_dev_run` fails with `e`, and records and runs nothing.
+    pub fn fail_dev_run_next(&self, e: SpawnError) {
+        lock_of(&self.state).fail_dev_run = Some(e);
+    }
+
+    /// Dev runs whose starter was spawned, in order.
+    pub fn dev_runs(&self) -> Vec<DevRunId> {
+        lock_of(&self.state).dev_runs.clone()
     }
 
     /// Runs `f` at the start of each `spawn_child`.
@@ -95,6 +119,23 @@ impl ProcessSpawner for FakeSpawner {
         let hook = lock_of(&self.hook).clone();
         if let Some(hook) = hook {
             hook(id);
+        }
+        Ok(identity)
+    }
+    fn spawn_dev_run(
+        &self,
+        project: &ProjectId,
+        id: &DevRunId,
+    ) -> Result<ProcessIdentity, SpawnError> {
+        let failure = lock_of(&self.state).fail_dev_run.take();
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        let identity = self.next_identity();
+        lock_of(&self.state).dev_runs.push(id.clone());
+        let hook = lock_of(&self.dev_run_hook).clone();
+        if let Some(hook) = hook {
+            hook(project, id);
         }
         Ok(identity)
     }

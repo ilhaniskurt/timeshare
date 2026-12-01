@@ -1,16 +1,18 @@
 //! `timeshare report [--since S] [--project NAME]`.
 
-use super::{Ctx, plural};
+use super::{Ctx, plural, rich};
 use crate::output::Done;
+use crate::term::live::wait;
 use timeshare_app::usecases::report::{
     ProjectSummary, Report, ReportRequest, ReportView, Summary, report,
 };
 use timeshare_domain::telemetry::{Day, Since};
 use timeshare_domain::time::Timestamp;
 
-const LOCAL_ONLY: &str = "Telemetry stays on this machine; timeshare sends nothing off it.";
+pub(super) const LOCAL_ONLY: &str =
+    "Telemetry stays on this machine; timeshare sends nothing off it.";
 /// Commands, errors, sessions and guard denials are recorded without a project.
-const NOT_PER_PROJECT: &str = "not tracked per project";
+pub(super) const NOT_PER_PROJECT: &str = "not tracked per project";
 
 /// Exits 0 for every outcome of a successful read, also when telemetry is off or empty.
 pub(crate) fn run(ctx: &Ctx, since: Option<Since>, project: Option<String>) -> Done {
@@ -18,8 +20,12 @@ pub(crate) fn run(ctx: &Ctx, since: Option<Since>, project: Option<String>) -> D
         since: since.unwrap_or(Since::Lifetime),
         project,
     };
-    let result = report(&ctx.deps, &req);
-    ctx.emit(&result, |view| human(view, &req))
+    let result = wait(&ctx.screen.err, "Reading", || report(&ctx.deps, &req));
+    ctx.emit_rich(
+        &result,
+        |view| human(view, &req),
+        |view, look| rich::report::block(view, &req, look).render(look),
+    )
 }
 
 fn human(view: &ReportView, req: &ReportRequest) -> String {
@@ -197,7 +203,7 @@ fn project_lines(r: &Report) -> Vec<String> {
     lines
 }
 
-fn why_not_joined(t: &Summary) -> String {
+pub(super) fn why_not_joined(t: &Summary) -> String {
     let groups = if t.miss_groups.is_empty() {
         String::new()
     } else {
@@ -209,7 +215,7 @@ fn why_not_joined(t: &Summary) -> String {
     )
 }
 
-fn commands(t: &Summary) -> String {
+pub(super) fn commands(t: &Summary) -> String {
     if t.commands.is_empty() {
         return "none".to_owned();
     }
@@ -236,7 +242,7 @@ fn project_line(p: &ProjectSummary, label: &str, width: usize) -> String {
 }
 
 /// The first `max` items as `name n`, joined by `sep`; `none` when empty.
-fn pairs(items: &[(String, u64)], sep: &str, max: usize) -> String {
+pub(super) fn pairs(items: &[(String, u64)], sep: &str, max: usize) -> String {
     if items.is_empty() {
         return "none".to_owned();
     }
@@ -248,29 +254,29 @@ fn pairs(items: &[(String, u64)], sep: &str, max: usize) -> String {
         .join(sep)
 }
 
-fn count(n: usize, noun: &str) -> String {
+pub(super) fn count(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", plural(n))
 }
 
 /// `value`, or a dash for a value that is not known.
-fn or_dash(value: Option<String>) -> String {
+pub(super) fn or_dash(value: Option<String>) -> String {
     value.unwrap_or_else(|| "-".to_owned())
 }
 
-fn percent(rate: Option<f64>) -> String {
+pub(super) fn percent(rate: Option<f64>) -> String {
     or_dash(rate.map(|r| format!("{:.0}%", r * 100.0)))
 }
 
-fn megabytes(mb: Option<u64>) -> String {
+pub(super) fn megabytes(mb: Option<u64>) -> String {
     or_dash(mb.map(|mb| format!("~{mb} MB")))
 }
 
-fn approx(ms: Option<u64>) -> String {
+pub(super) fn approx(ms: Option<u64>) -> String {
     or_dash(ms.map(|ms| format!("~{}", duration(ms))))
 }
 
 /// `850ms`, `12s`, `38m`, `2h 10m`, `3d 4h`.
-fn duration(ms: u64) -> String {
+pub(super) fn duration(ms: u64) -> String {
     let secs = ms / 1000;
     let (mins, hours, days) = (secs / 60, secs / 3600, secs / 86_400);
     if ms < 1000 {

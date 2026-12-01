@@ -59,6 +59,12 @@ timeshare update          # update the binary and the plugin from where they cam
 timeshare update --check  # show what would change, change nothing
 ```
 
+With a binary that cargo built from a local checkout, `update` builds what is checked out
+there now, with uncommitted changes, and does not pull. It leaves out the binary when the
+installed commit is the one checked out and nothing is uncommitted, and the plugin when its
+files are the same; `--force` installs both again. `update --check` and `doctor` show the
+branch and commit, and the installed commit when it is another.
+
 `update` asks first (`--yes` skips the question). `--binary-only` and `--plugin-only` limit
 it to one part. It updates through the source the binary was installed from: a release
 (the installer above), crates.io (`cargo install timeshare-cli`), `cargo install --path`, or
@@ -133,7 +139,7 @@ Key notes:
   (`linger`, `max_instances`, `guard`, `inputs`, `preferred_port`) do not count. The group
   names `other` and `config` are reserved.
 - **Profiles.** `[profiles.<name>]` with `services` and `mode` (`here`, `auto` or
-  `shared`) is for the developer command `timeshare dev` (phase 2).
+  `shared`) is for the developer commands `timeshare dev up` and `timeshare dev down`.
 
 ## User config and telemetry
 
@@ -179,6 +185,7 @@ instance shows as "repeat ups" and is left out of the share rate.
 | `timeshare note [svc...] "text"` / `note --clear [svc...]` | Set or clear your note (at most 120 characters) |
 | `timeshare logs <svc> [-n N] [-f] [--raw]` | Print a service's log (ANSI is stripped unless `--raw`) |
 | `timeshare stop <svc> [--force]` | Leave, and stop it when no live holder is left |
+| `timeshare stop --linger\|--every [--owned] [-y]` | Stop many instances of this project at once (humans only). `--linger`: each one that no live holder uses. `--every`: each one, held or not; it lists them with their holders and asks first (`-y` skips the question; without a terminal it needs `-y`, exit 22); it stops what it listed, even if more holders joined while the question was open, and not an instance that started after it. `--owned`: only the instances a human started. Prints one `<svc>  stopped` line each, as `dev down` does, and its `--json` has the same shape |
 | `timeshare events [--unseen]` | Events on the instances this session holds |
 | `timeshare sweep [--quiet]` | Release dead sessions, reap dead supervisors, delete old files |
 | `timeshare doctor` | Show identity, state dir, config, ports. Exits 3 when `timeshare.toml` does not load |
@@ -186,15 +193,55 @@ instance shows as "repeat ups" and is left out of the share rate.
 | `timeshare init` | Write a commented `timeshare.toml` template |
 | `timeshare schema` | Print the JSON schema |
 | `timeshare setup cc [--yes] [--force] [--remove\|--status]` | Install the Claude Code plugin (asks first) |
-| `timeshare update [--check] [--binary-only\|--plugin-only] [--yes]` | Update the binary and the plugin from the install source (asks first) |
+| `timeshare update [--check] [--binary-only\|--plugin-only] [--force] [--yes]` | Update the binary and the plugin from the install source (asks first) |
 | `timeshare mcp` | Run the stdio MCP server (Claude Code starts it) |
-| `timeshare dev [profile]` | Start or join a profile's services and watch their logs in a terminal viewer (humans only; needs a terminal) |
-| `timeshare dev down [profile\|--all]` | Leave the services of a profile (or all of yours), and stop those that no live holder keeps |
+| `timeshare dev up [profile]` | Start or join a profile's services as a human holder: prints one line for each step as it happens; with a terminal on stderr it draws live rows there instead, and with a terminal on stdout too it ends with a summary (a stdout that is not a terminal still gets the lines) and returns when all are ready (humans only; needs no terminal). Ctrl+C ends only the wait, and the start goes on |
+| `timeshare dev down [profile\|--all]` | Cancel an unfinished `dev up`, leave the services of a profile (or all of yours), and stop those that no live holder keeps. Prints `cancelled N launches` when it cancelled one, then one line for each service: stopped, or kept and for whom, then one line for each dependency outside the profile that you still hold. `--json` adds `cancelled` (run ids) and `still_held` (service names) |
+| `timeshare dev` | Print the help of `dev` |
+| `timeshare view` | Watch this project's processes, sessions and logs in a fullscreen viewer (humans only; needs a terminal) |
 
 Global options: `--json`, `--session <ID>`, `--as <LABEL>`.
 
 MCP tools (in Claude Code: `mcp__plugin_timeshare_timeshare__<tool>`): `up`, `leave`,
 `note`, `hold`, `events`, `ls`, `logs`, `restart`, `doctor`.
+
+## Viewer
+
+`timeshare view` opens a fullscreen viewer of this project: Home (checkouts, instances,
+sessions, profiles, events) and one tab for each process, with its output, its full log
+history, its state and who holds it. It opens at once, before it reads anything, and it
+starts and claims nothing until you press a key that asks for it. It is for people, in a
+terminal. In an agent session it is refused (exit 16).
+
+| Key | Action |
+| --- | --- |
+| `0`-`9`, `←`, `→`, a click | Switch tabs |
+| `↑` `↓` PgUp PgDn Home End, wheel | Scroll |
+| `f` | Follow the end of the log |
+| `/`, `n`, `N` | Search the whole history (case-insensitive); next; previous |
+| `v`, then `y` | Select lines, then copy them with OSC 52 (`Esc` ends); Shift+drag works too |
+| `r` | Restart the instance of the tab (asks first when another session holds it; needs your claim) |
+| `j` | Join a running instance that you only look at |
+| `u` | On Home: pick a profile, `Enter` launches it |
+| `?` | Help |
+| `q`, Ctrl+C | Quit; claims and processes stay |
+| `Q`, Ctrl+Q | Cancel launches, leave everything you hold in this project, quit |
+| `X`, Ctrl+X | Like `Q`, then stop the instances of this project that you started and nobody holds (`stop --linger --owned`), quit |
+
+## Terminal output
+
+In a terminal, every command prints text made for people: colors, aligned tables and
+marks (`✔`, `✖`, `!`). `up`, `restart`, `dev up`, `update` and `setup` also show live
+progress on stderr: one row for each service or step, a bar and a timer for a download or
+a build. The live rows erase themselves when the command ends, and the summary stays on
+stdout. Slow work with no steps, such as `ls` on a big machine, shows a spinner. Ctrl+C
+leaves the prompt under the last frame.
+
+Text is rich only when the stream is a terminal, `--json` is off, the caller is not an
+agent and `TERM` is not `dumb`. Set `NO_COLOR` (to anything but an empty value) to keep the
+layout and drop the colors. In a pipe, with `--json`, in an agent session, in hooks and in
+the MCP server, the text and the JSON are the same as without this feature. `logs` and
+`schema` always print their content as it is.
 
 ## Exit codes
 
@@ -203,7 +250,7 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 | Exit | `code` | Meaning |
 | --- | --- | --- |
 | 0 | `ok` | Success (a service that listens but does not answer is a warning, not an error) |
-| 1 | `internal` | Internal error |
+| 1 | `internal`, or `cancelled` | Internal error; `cancelled` when a `dev up` run was cancelled |
 | 2 | `usage` | Usage error (bad arguments, a hold over 60 minutes, a note over 120 characters, `init` over an existing file) |
 | 3 | `config_error` | Config error |
 | 10 | `mismatch` | Fingerprint mismatch; nothing started |
@@ -212,7 +259,7 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 | 13 | `forbidden` | Forbidden (not a holder, human-held, needs `--force`) |
 | 14 | `readiness_failed` | Readiness failed (timed out or exited) |
 | 15 | `no_identity` | No caller identity |
-| 16 | `agent_session` | `dev` refused in an agent session |
+| 16 | `agent_session` | `dev`, `view`, `stop --linger` or `stop --every` refused in an agent session |
 | 17 | `not_found` | Instance or service not found |
 | 18 | `busy` | The instance slot is still stopping; run the command again in a few seconds |
 | 19 | `state_schema` | A state file has another schema version than this binary uses; stop the running instances with the binary that started them, or run `timeshare update` |

@@ -11,7 +11,9 @@
     reason = "shared by several test binaries; none uses every item"
 )]
 
+pub(crate) mod detached;
 pub(crate) mod install;
+pub(crate) mod pty;
 
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
@@ -380,6 +382,22 @@ impl Project {
         })
     }
 
+    /// Starts `args` as a human in the primary checkout and returns at once. Its stdout
+    /// and stderr are the files `stdout` and `stderr` of the returned dir. The child is
+    /// killed when it drops.
+    #[track_caller]
+    pub(crate) fn spawn_human(&self, args: &[&str]) -> TestResult<(KillOnDrop, TempDir)> {
+        let out = TempDir::new_in(self.home.path())?;
+        let child = self
+            .command(None, &self.root())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(File::create(out.path().join("stdout"))?)
+            .stderr(File::create(out.path().join("stderr"))?)
+            .spawn()?;
+        Ok((KillOnDrop(child), out))
+    }
+
     /// Runs `args` as `session` in `dir`.
     #[track_caller]
     pub(crate) fn run_in(
@@ -503,6 +521,13 @@ impl Project {
     /// Live processes started for this test: every process whose env names this test's
     /// state dir (supervisors, children and their descendants inherit it).
     pub(crate) fn processes(&self) -> Vec<u32> {
+        self.marked().iter().map(detached::Seen::pid).collect()
+    }
+
+    /// [`Project::processes`] with the identity of each one. The identity is taken before
+    /// the environment is read and checked again after it, so the environment that names
+    /// this test's state dir is the one of the process that is returned.
+    fn marked(&self) -> Vec<detached::Seen> {
         let marker = format!("TIMESHARE_STATE_DIR={}", self.state.path().display());
         let mut found = Vec::new();
         let Ok(proc) = fs::read_dir("/proc") else {
@@ -512,12 +537,15 @@ impl Project {
             let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
             };
+            let Some(seen) = detached::Seen::of(pid) else {
+                continue;
+            };
             let Ok(env) = fs::read(entry.path().join("environ")) else {
                 continue;
             };
             let ours = env.split(|b| *b == 0).any(|v| v == marker.as_bytes());
-            if ours && alive(pid) {
-                found.push(pid);
+            if ours && alive(pid) && seen.is_same() {
+                found.push(seen);
             }
         }
         found
@@ -537,22 +565,18 @@ impl Drop for Project {
         let gone = wait_for(WAIT, || self.stored().is_empty());
         let mut left = Vec::new();
         wait_for(WAIT, || {
-            left = self.processes();
+            left = self.marked();
             left.is_empty()
         });
-        // Never leak processes, whatever the assertions say.
-        for pid in &left {
-            let killed = Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status();
-            if let Err(e) = killed {
-                eprintln!("kill -9 {pid}: {e}");
-            }
+        // Never leak processes, whatever the assertions say. Each one dies only while it is
+        // still the process that was seen when its environment was read.
+        for seen in &left {
+            seen.kill_now();
         }
         if !std::thread::panicking() {
             assert!(gone, "instance files left: {:?}", self.stored());
-            assert!(left.is_empty(), "processes left: {left:?}");
+            let pids: Vec<u32> = left.iter().map(detached::Seen::pid).collect();
+            assert!(left.is_empty(), "processes left: {pids:?}");
         }
     }
 }

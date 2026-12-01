@@ -31,6 +31,10 @@ humantime = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 strip-ansi-escapes = { workspace = true }
+crossterm = { workspace = true, features = ["events", "osc52"] }
+ratatui = { workspace = true }
+vte = { workspace = true }
+nix = { workspace = true, features = ["poll", "ioctl"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync"] }
 rmcp = { workspace = true }
 schemars = { workspace = true }
@@ -42,7 +46,11 @@ ureq = { workspace = true }
 assert_cmd = { workspace = true }
 yaml-rust2 = { workspace = true }
 tempfile = { workspace = true }
+proptest = { workspace = true }
 toml = { workspace = true }
 timeshare-app = { workspace = true, features = ["testing"] }
+nix = { workspace = true, features = ["term", "poll", "ioctl", "fs"] }
+libc = { workspace = true }
+vt100 = { workspace = true }
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process"] }

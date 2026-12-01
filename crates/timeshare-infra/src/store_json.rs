@@ -5,13 +5,12 @@
 //! directory, is synced, and is renamed over the target, so a crash leaves no partial file.
 
 use crate::fsx::{
-    ReadError, ReadFailure, io_err, read_dir_or_empty, read_file, remove_file, safe_id, write_file,
-    write_guarded,
+    PROJECTS_DIR, ReadError, ReadFailure, io_err, read_file, remove_file, safe_id, scan_dir,
+    write_file, write_guarded,
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use timeshare_app::ports::store::{StateStore, StoreError, SupervisorRequest};
@@ -25,7 +24,6 @@ pub(crate) const SEQ_FILE: &str = "seq";
 const INSTANCES_DIR: &str = "instances";
 const SESSIONS_DIR: &str = "sessions";
 const REQUESTS_DIR: &str = "requests";
-const PROJECTS_DIR: &str = "projects";
 
 type Scan<T> = (Vec<T>, Vec<ReadError>);
 
@@ -77,27 +75,8 @@ impl JsonStateStore {
     /// The readable files of `dir`, and the files that were skipped with their errors.
     /// Only a failure to list the directory is an error.
     fn scan<T: DeserializeOwned>(&self, dir: &str) -> Result<Scan<T>, StoreError> {
-        let dir = self.root.join(dir);
-        let mut paths = Vec::new();
-        for entry in read_dir_or_empty(&dir)? {
-            let path = entry.path();
-            let hidden = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_none_or(|n| n.starts_with('.'));
-            if path.extension() == Some(OsStr::new("json")) && !hidden {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        let (mut values, mut skipped) = (Vec::new(), Vec::new());
-        for path in paths {
-            match read_file(&path) {
-                Ok(value) => values.extend(value),
-                Err(e) => skipped.push(e),
-            }
-        }
-        Ok((values, skipped))
+        let (found, skipped) = scan_dir(&self.root.join(dir))?;
+        Ok((found.into_iter().map(|(_, value)| value).collect(), skipped))
     }
 
     /// The readable values of `dir`. Under `SchemaPolicy::Refuse`, a file with another

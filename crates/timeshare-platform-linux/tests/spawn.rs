@@ -9,11 +9,14 @@ mod pid;
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
-use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, raise, sigaction};
+use nix::sys::signal::{
+    SaFlags, SigAction, SigHandler, SigSet, Signal, kill, killpg, raise, sigaction, signal,
+};
 use pid::nix_pid;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,10 +26,12 @@ use tempfile::TempDir;
 use timeshare_app::ports::lock::Lock;
 use timeshare_app::ports::process::{
     ChildHandle, ExitInfo, ProcessIdentityProbe, ProcessSignaller, ProcessSpawner, ResolvedLaunch,
+    SpawnError,
 };
 use timeshare_app::runtime::{ChildStdin, StopSignal};
 use timeshare_app::testing::{TestResult, expect_err};
-use timeshare_domain::ids::InstanceId;
+use timeshare_domain::dev_run::DevRunId;
+use timeshare_domain::ids::{InstanceId, ProjectId};
 use timeshare_domain::process::{ProbeResult, ProcessIdentity};
 use timeshare_platform_linux::identity::LinuxIdentityProbe;
 use timeshare_platform_linux::lock::FlockLock;
@@ -258,33 +263,48 @@ fn text_file_busy() -> String {
     e.to_string()
 }
 
-/// A started supervisor, killed when the test ends. The spawner's thread reaps it.
+/// A started supervisor or dev run starter, killed when the test ends. The spawner's thread
+/// reaps it.
 ///
 /// Test-only cleanup: probe, then `kill`, without a pidfd. The pid of a child of this
 /// process is not reused before the spawner's thread reaps it, and the window after
 /// that is accepted in tests.
-struct Supervisor(ProcessIdentity);
+struct Detached(ProcessIdentity);
 
-impl Supervisor {
+impl Detached {
     #[track_caller]
     fn spawn(spawner: &LinuxSpawner) -> TestResult<Self> {
         let id = InstanceId("demo.web.0123abcd.0".into());
+        Self::retrying(|| spawner.spawn_supervisor(&id))
+    }
+
+    #[track_caller]
+    fn spawn_dev_run(spawner: &LinuxSpawner) -> TestResult<Self> {
+        let project = ProjectId("demo-0123abcd".into());
+        let id = DevRunId("run-1".into());
+        Self::retrying(|| spawner.spawn_dev_run(&project, &id))
+    }
+
+    #[track_caller]
+    fn retrying(
+        mut spawn: impl FnMut() -> Result<ProcessIdentity, SpawnError>,
+    ) -> TestResult<Self> {
         for _ in 0..50 {
-            match spawner.spawn_supervisor(&id) {
+            match spawn() {
                 Ok(identity) => return Ok(Self(identity)),
                 // The stand-in can be briefly busy while another test thread forks.
                 // SpawnError carries only text, so this matches the ETXTBSY message.
                 Err(e) if e.to_string().contains(&text_file_busy()) => {
                     thread::sleep(Duration::from_millis(20));
                 }
-                Err(e) => return Err(format!("spawn supervisor: {e}").into()),
+                Err(e) => return Err(format!("spawn: {e}").into()),
             }
         }
-        Err("spawn supervisor: text file stayed busy".into())
+        Err("spawn: text file stayed busy".into())
     }
 }
 
-impl Drop for Supervisor {
+impl Drop for Detached {
     #[expect(
         clippy::let_underscore_must_use,
         reason = "`Drop` cannot report an error; the kill fails only when the supervisor ended after the probe"
@@ -654,7 +674,7 @@ fn kill_adopted_skips_non_children() -> TestResult {
 fn supervisor_is_session_leader() -> TestResult {
     let dir = TempDir::new()?;
     let sp = stand_in(dir.path())?;
-    let sup = Supervisor::spawn(&sp)?;
+    let sup = Detached::spawn(&sp)?;
     let pid = sup.0.pid;
 
     assert_eq!(LinuxIdentityProbe::new().probe(&sup.0), ProbeResult::Same);
@@ -679,7 +699,7 @@ fn supervisor_inherits_no_lock_fd() -> TestResult {
     let lock = FlockLock::new(dir.path().to_path_buf());
     let _held = lock.ports()?;
     let sp = stand_in(dir.path())?;
-    let sup = Supervisor::spawn(&sp)?;
+    let sup = Detached::spawn(&sp)?;
     let pid = sup.0.pid;
     wait_exec(pid, "sleep")?;
 
@@ -711,7 +731,7 @@ fn a_notify_right_after_the_spawn_stays_pending() -> TestResult {
     let usr1 = 1u64 << (Signal::SIGUSR1 as i32 - 1);
     let dir = TempDir::new()?;
     let sp = stand_in(dir.path())?;
-    let sup = Supervisor::spawn(&sp)?;
+    let sup = Detached::spawn(&sp)?;
     let pid = sup.0.pid;
     assert_ne!(status_mask(pid, "SigBlk")? & usr1, 0, "SIGUSR1 is blocked");
 
@@ -763,7 +783,7 @@ fn unblock_notify_delivers_a_pending_notify() -> TestResult {
 fn spawn_supervisor_leaves_no_zombie() -> TestResult {
     let dir = TempDir::new()?;
     let sp = stand_in(dir.path())?;
-    let sup = Supervisor::spawn(&sp)?;
+    let sup = Detached::spawn(&sp)?;
     let pid = sup.0.pid;
     wait_exec(pid, "sleep")?;
     kill(nix_pid(pid)?, Signal::SIGKILL)?;
@@ -826,6 +846,15 @@ fn env_names(pid: u32) -> TestResult<BTreeSet<String>> {
         .collect())
 }
 
+/// The value of the variable `name` in the environment of `pid`, as bytes.
+#[track_caller]
+fn env_value(pid: u32, name: &str) -> TestResult<Option<Vec<u8>>> {
+    let prefix = format!("{name}=");
+    Ok(fs::read(format!("/proc/{pid}/environ"))?
+        .split(|b| *b == 0)
+        .find_map(|kv| kv.strip_prefix(prefix.as_bytes()).map(<[u8]>::to_vec)))
+}
+
 const SESSION_VARS: [&str; 8] = [
     "CLAUDECODE",
     "CLAUDE_CODE_MESSAGING_TOKEN",
@@ -857,7 +886,7 @@ fn supervisor_and_child_get_no_session_env_and_supervisor_runs_in_root() -> Test
         assert!(std::env::var_os(k).is_some(), "the helper has {k}");
     }
     let dir = TempDir::new()?;
-    let sup = Supervisor::spawn(&stand_in(dir.path())?)?;
+    let sup = Detached::spawn(&stand_in(dir.path())?)?;
     wait_exec(sup.0.pid, "sleep")?;
     let sp = spawner();
     // A service's own configured env is applied after the scrub.
@@ -891,5 +920,214 @@ fn supervisor_and_child_get_no_session_env_and_supervisor_runs_in_root() -> Test
         "the child keeps its plan cwd"
     );
     println!("{HELPER_OK}");
+    Ok(())
+}
+
+#[test]
+fn spawn_dev_run_without_exe_is_an_error() -> TestResult {
+    let spawner = LinuxSpawner {
+        exe: None,
+        state_dir: None,
+    };
+    let err = expect_err(spawner.spawn_dev_run(
+        &ProjectId("demo-0123abcd".into()),
+        &DevRunId("run-1".into()),
+    ))?;
+    assert!(
+        err.to_string()
+            .contains("cannot locate the timeshare binary"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn dev_run_gets_project_and_id_as_args() -> TestResult {
+    let dir = TempDir::new()?;
+    let run = Detached::spawn_dev_run(&stand_in(dir.path())?)?;
+    wait_exec(run.0.pid, "sleep")?;
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("argv"))?,
+        "__dev-up\ndemo-0123abcd\nrun-1\n",
+    );
+    Ok(())
+}
+
+#[test]
+fn dev_run_is_its_own_session_leader() -> TestResult {
+    let dir = TempDir::new()?;
+    let run = Detached::spawn_dev_run(&stand_in(dir.path())?)?;
+    let pid = run.0.pid;
+    wait_exec(pid, "sleep")?;
+
+    assert_eq!(LinuxIdentityProbe::new().probe(&run.0), ProbeResult::Same);
+    let st = stat_of(pid)?;
+    assert_eq!(st.sid, pid, "leads its own session");
+    assert_eq!(st.pgid, pid);
+    assert_eq!(st.tty, 0, "no controlling terminal");
+    for fd in [0, 1, 2] {
+        assert_eq!(fd_target(pid, fd)?, Path::new("/dev/null"), "fd {fd}");
+    }
+    assert_eq!(fs::read_link(format!("/proc/{pid}/cwd"))?, Path::new("/"));
+    Ok(())
+}
+
+/// A helper process in its own process group, and the dev run it started. Both are killed
+/// when this goes out of scope, so an early return of the test leaves nothing running.
+struct HelperGroup {
+    child: std::process::Child,
+    dir: PathBuf,
+}
+
+impl Drop for HelperGroup {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "`Drop` cannot report an error; the group or the helper may be gone already, and the wait still reaps the helper"
+    )]
+    fn drop(&mut self) {
+        // A helper that ended is reaped by `try_wait` (or was by the test), so its pid and
+        // group are never signalled after they could be reused. A running one is not
+        // reaped, so its pid stays ours.
+        if matches!(self.child.try_wait(), Ok(None))
+            && let Ok(pid) = nix_pid(self.child.id())
+        {
+            let _ = killpg(pid, Signal::SIGKILL);
+        }
+        let _ = self.child.wait();
+        // The dev run is in its own session: the group kill does not reach it. `Detached`
+        // signals it only when the probe proves the identity.
+        if let Some(identity) = dev_run_in(&self.dir) {
+            drop(Detached(identity));
+        }
+    }
+}
+
+/// The identity that the helper wrote to `dir`, if it did.
+fn dev_run_in(dir: &Path) -> Option<ProcessIdentity> {
+    let line = fs::read_to_string(dir.join("identity")).ok()?;
+    let (pid, start) = line.split_once(' ')?;
+    Some(ProcessIdentity {
+        pid: pid.parse().ok()?,
+        start_ticks: start.parse().ok()?,
+        boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .to_owned(),
+    })
+}
+
+/// The starter runs `up`, which can take a minute: the signal that a Ctrl+C or a closing
+/// terminal sends to the group of the caller must not end it.
+fn dev_run_survives_a_signal_to_the_parent_group(name: &str, sig: Signal) -> TestResult {
+    const DIR: &str = "TIMESHARE_SPAWN_TEST_DIR";
+    if in_helper(name) {
+        let dir = PathBuf::from(std::env::var(DIR)?);
+        // SAFETY: the helper has no other thread yet, and the default action is a plain
+        // signal disposition that the stand-in inherits.
+        unsafe { signal(sig, SigHandler::SigDfl) }?;
+        let run = Detached::spawn_dev_run(&stand_in(&dir)?)?;
+        let line = format!("{} {}", run.0.pid, run.0.start_ticks);
+        fs::write(dir.join("identity.tmp"), line)?;
+        fs::rename(dir.join("identity.tmp"), dir.join("identity"))?;
+        thread::sleep(DEADLINE * 3);
+        return Err("the helper was not stopped by the signal".into());
+    }
+    let dir = TempDir::new()?;
+    let child = Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(HELPER, name)
+        .env(DIR, dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let mut helper = HelperGroup {
+        child,
+        dir: dir.path().to_path_buf(),
+    };
+    let run = wait_for("the identity of the dev run", || Ok(dev_run_in(dir.path())))?;
+    let (pid, start) = (run.pid, run.start_ticks);
+    wait_exec(pid, "sleep")?;
+
+    killpg(nix_pid(helper.child.id())?, sig)?;
+    let status = helper.child.wait()?;
+
+    assert_eq!(status.signal(), Some(sig as i32), "{status:?}");
+    assert!(alive(pid, start), "the dev run died with the group");
+    Ok(())
+}
+
+#[test]
+fn dev_run_survives_sigint_to_the_parent_group() -> TestResult {
+    dev_run_survives_a_signal_to_the_parent_group(
+        "dev_run_survives_sigint_to_the_parent_group",
+        Signal::SIGINT,
+    )
+}
+
+#[test]
+fn dev_run_survives_sighup_to_the_parent_group() -> TestResult {
+    dev_run_survives_a_signal_to_the_parent_group(
+        "dev_run_survives_sighup_to_the_parent_group",
+        Signal::SIGHUP,
+    )
+}
+
+#[test]
+fn dev_run_gets_no_session_env() -> TestResult {
+    let name = "dev_run_gets_no_session_env";
+    if !in_helper(name) {
+        let env: Vec<(&str, &str)> = SESSION_VARS.iter().map(|k| (*k, "1")).collect();
+        let (ok, out) = run_helper_with(name, &env)?;
+        assert!(ok, "{out}");
+        return Ok(());
+    }
+    for k in SESSION_VARS {
+        assert!(std::env::var_os(k).is_some(), "the helper has {k}");
+    }
+    let dir = TempDir::new()?;
+    let run = Detached::spawn_dev_run(&stand_in(dir.path())?)?;
+    wait_exec(run.0.pid, "sleep")?;
+
+    let names = env_names(run.0.pid)?;
+    for k in SESSION_VARS {
+        assert!(!names.contains(k), "the dev run has {k}");
+    }
+    assert!(names.contains("PATH"), "it keeps the rest");
+    assert_eq!(
+        env_value(run.0.pid, "TIMESHARE_STATE_DIR")?.as_deref(),
+        Some(dir.path().as_os_str().as_encoded_bytes()),
+        "it gets the passed state dir"
+    );
+    println!("{HELPER_OK}");
+    Ok(())
+}
+
+#[test]
+fn dev_run_leaves_no_zombie() -> TestResult {
+    let dir = TempDir::new()?;
+    let run = Detached::spawn_dev_run(&stand_in(dir.path())?)?;
+    let pid = run.0.pid;
+    wait_exec(pid, "sleep")?;
+    kill(nix_pid(pid)?, Signal::SIGKILL)?;
+
+    wait_for("the dev run to be reaped", || {
+        Ok(stat(pid)
+            .is_none_or(|s| s.start != run.0.start_ticks)
+            .then_some(()))
+    })
+}
+
+/// Only the supervisor has a notify to wait for: the dev run starter has none.
+#[test]
+fn dev_run_does_not_block_signals() -> TestResult {
+    let usr1 = 1u64 << (Signal::SIGUSR1 as i32 - 1);
+    let dir = TempDir::new()?;
+    let run = Detached::spawn_dev_run(&stand_in(dir.path())?)?;
+    wait_exec(run.0.pid, "sleep")?;
+
+    assert_eq!(status_mask(run.0.pid, "SigBlk")? & usr1, 0);
     Ok(())
 }

@@ -11,7 +11,7 @@ use timeshare_domain::ids::{InstanceId, ProjectId, SessionId};
 use timeshare_domain::instance::{Instance, InstanceEvent, InstanceState, StopReason};
 use timeshare_domain::process::{ProbeResult, may_signal};
 use timeshare_domain::session::{
-    Activity, AnchorStatus, HolderKind, Liveness, Session, SessionKey, liveness,
+    Activity, AnchorStatus, HolderKind, Liveness, LivenessPolicy, Session, SessionKey, liveness,
 };
 use timeshare_domain::time::Timestamp;
 
@@ -28,6 +28,69 @@ pub struct Holder {
 impl Holder {
     pub fn is_live(&self) -> bool {
         self.liveness == Liveness::Live
+    }
+
+    /// The holder as one line; `caller` is the key of the one who asks.
+    pub fn into_line(self, caller: Option<&SessionKey>) -> HolderLine {
+        HolderLine {
+            label: self.session.label,
+            session_id: self.session.session_id.0,
+            kind: self.session.kind,
+            liveness: self.liveness,
+            is_caller: caller == Some(&self.claim.session),
+            note: self.claim.note.map(|n| n.as_str().to_owned()),
+            mismatch: self.claim.mismatch,
+        }
+    }
+
+    /// The time left of this holder's session; `None` for one that cannot be read.
+    pub fn time_left(&self, policy: &LivenessPolicy, now: Timestamp) -> Option<TimeLeft> {
+        if self.unreadable {
+            return None;
+        }
+        time_left(policy, &self.session, self.liveness, now)
+    }
+}
+
+/// How long a live session has before its state changes by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeLeft {
+    /// A human session expires after a time with no command.
+    HumanExpiry(Duration),
+    /// An agent is kept from parking until its hold ends.
+    Hold(Duration),
+    /// An idle agent parks when its idle time reaches the limit.
+    Park(Duration),
+}
+
+/// The time left of `s`, which has `liveness` at `now`: the expiry of a human, the end of
+/// an agent's hold, or the time before an idle agent with an anchor parks. A session that
+/// is not live, an active agent that has no hold, and an idle agent with no anchor and no
+/// hold have none.
+pub fn time_left(
+    policy: &LivenessPolicy,
+    s: &Session,
+    liveness: Liveness,
+    now: Timestamp,
+) -> Option<TimeLeft> {
+    if liveness != Liveness::Live {
+        return None;
+    }
+    if s.kind == HolderKind::Human {
+        let idle = now.since(s.last_command_at);
+        return Some(TimeLeft::HumanExpiry(
+            policy.human_idle_expiry.saturating_sub(idle),
+        ));
+    }
+    if let Some(until) = s.hold_until.filter(|until| *until > now) {
+        return Some(TimeLeft::Hold(until.since(now)));
+    }
+    // An agent with no anchor never parks: it expires by its TTL instead.
+    match s.activity {
+        Activity::Idle { since } if s.anchor.is_some() => Some(TimeLeft::Park(
+            policy.idle_park.saturating_sub(now.since(since)),
+        )),
+        Activity::Idle { .. } | Activity::Active { .. } => None,
     }
 }
 
@@ -106,6 +169,8 @@ fn placeholder(claim: &Claim) -> Session {
         activity: Activity::Idle { since: claim.since },
         hold_until: None,
         last_command_at: claim.since,
+        cwd: None,
+        work_dir: None,
     }
 }
 
@@ -131,15 +196,7 @@ pub fn holder_lines(
 ) -> Vec<HolderLine> {
     let mut lines: Vec<HolderLine> = holders(deps, inst, now)
         .into_iter()
-        .map(|h| HolderLine {
-            label: h.session.label,
-            session_id: h.session.session_id.0,
-            kind: h.session.kind,
-            liveness: h.liveness,
-            is_caller: caller == Some(&h.claim.session),
-            note: h.claim.note.map(|n| n.as_str().to_owned()),
-            mismatch: h.claim.mismatch,
-        })
+        .map(|h| h.into_line(caller))
         .collect();
     // The sort is stable, so the others keep their stored order.
     lines.sort_by_key(|l| !l.is_caller);

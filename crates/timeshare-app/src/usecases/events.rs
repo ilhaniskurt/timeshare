@@ -245,7 +245,8 @@ fn event_line(e: &Event, url: Option<&String>) -> String {
     format!("{head}: {text}")
 }
 
-fn reason_text(reason: StopReason) -> &'static str {
+/// The words for why an instance stopped.
+pub fn reason_text(reason: StopReason) -> &'static str {
     match reason {
         StopReason::LingerEnded => "linger ended",
         StopReason::Requested => "requested",

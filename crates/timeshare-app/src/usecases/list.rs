@@ -166,14 +166,35 @@ fn build_report(
 
     let mut foreign = Vec::new();
     if let (Some(p), Some(cfg)) = (&project, cfg) {
-        foreign = foreign_listeners(deps, cfg, &live);
-        warnings.extend(same_name_warnings(deps, cfg, p, &live));
+        let probed = probed_warnings(deps, cfg, p, &live);
+        foreign = probed.foreign;
+        warnings.extend(probed.same_name);
     }
     Ok(ListReport {
         instances,
         foreign,
         warnings,
     })
+}
+
+/// What `ls` and the viewer learn by probing ports and other projects' checkouts.
+pub(crate) struct Probed {
+    pub foreign: Vec<(u16, ListenerInfo)>,
+    pub same_name: Vec<String>,
+}
+
+/// The foreign listeners and the same-name warnings of `project`, for the instances `live`
+/// of every project.
+pub(crate) fn probed_warnings(
+    deps: &Deps,
+    cfg: &ProjectConfig,
+    project: &ProjectId,
+    live: &[Instance],
+) -> Probed {
+    Probed {
+        foreign: foreign_listeners(deps, cfg, live),
+        same_name: same_name_warnings(deps, cfg, project, live),
+    }
 }
 
 /// What the rows of one `ls` share.

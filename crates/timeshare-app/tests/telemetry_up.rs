@@ -105,7 +105,9 @@ fn cold_start_then_join_counts_both() -> TestResult {
 
     assert_eq!(demo(&world).get("up.started_cold"), 1);
     assert_eq!(demo(&world).get("up.by.agent"), 1);
-    assert_eq!(world.stored(&id)?.starter, Some(agent("a").key()));
+    let started = world.stored(&id)?;
+    assert_eq!(started.starter, Some(agent("a").key()));
+    assert_eq!(started.starter_label.as_deref(), Some("a"));
 
     world.sessions().set_caller(Ok(agent("b")));
     up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
@@ -298,7 +300,12 @@ fn telemetry_off_records_nothing_and_samples_nothing() -> TestResult {
 
     assert_eq!(world.resources().calls(), 0);
     let inst = world.stored(&id)?;
-    assert_eq!(inst.starter, None);
+    assert_eq!(
+        inst.starter,
+        Some(agent("a").key()),
+        "the starter is always kept"
+    );
+    assert_eq!(inst.starter_label.as_deref(), Some("a"));
     assert!(inst.holders.iter().all(|c| c.rss_at_join.is_none()));
     let tallies = world.telemetry();
     assert!(tallies.projects.is_empty());
@@ -324,6 +331,7 @@ fn restart_take_refusal_records_refused() -> TestResult {
         hint: CallerHint::default(),
         service: ServiceName("web".into()),
         take,
+        instance: None,
     };
     expect_err(restart(&world.deps(), &req))?;
 

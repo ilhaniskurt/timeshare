@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use timeshare_app::ports::logs::LogSink;
 use timeshare_app::ports::store::StoreError;
-use timeshare_app::testing::TestResult;
+use timeshare_app::testing::{self, TestResult};
 use timeshare_domain::ids::InstanceId;
 use timeshare_domain::time::Timestamp;
 use timeshare_infra::FileLogSink;
@@ -268,4 +268,28 @@ fn list_skips_names_that_are_not_safe_ids() -> TestResult {
         vec!["ok"]
     );
     Ok(())
+}
+
+#[test]
+fn parts_of_a_missing_log_are_empty() -> TestResult {
+    let (_dir, sink) = sink()?;
+    testing::log_parts_of_a_missing_log_are_empty(&sink)
+}
+
+#[test]
+fn rotated_part_is_readable_after_rotation() -> TestResult {
+    let (_dir, sink) = sink()?;
+    testing::log_rotated_part_is_readable_after_rotation(&sink, &|id| {
+        // Grows the log past the limit: the filler has no newline, so it ends the rotated part.
+        let mut file = fs::File::options().append(true).open(sink.path(id))?;
+        file.write_all(&vec![b'x'; 20 * MIB + 1])?;
+        sink.rotate_if_large(id)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn read_part_caps_at_one_mib() -> TestResult {
+    let (_dir, sink) = sink()?;
+    testing::log_read_part_caps_at_one_mib(&sink)
 }

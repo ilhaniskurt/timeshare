@@ -8,9 +8,14 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use timeshare_app::ports::install::{
-    InstallError, InstallProbe, SourceUpdater, UpdatedBinary, UserPaths,
+    InstallError, InstallObserver, InstallPhase, InstallProbe, InstallProgress, SourceUpdater,
+    UpdatedBinary, UserPaths,
 };
 use timeshare_domain::install::{BinaryStep, InstallSource};
+
+mod watch;
+#[doc(hidden)]
+pub use watch::{Stop, StopOnDrop, download_of, watch_downloads};
 
 const APP: &str = "timeshare";
 const TOKEN_VAR: &str = "AXOUPDATER_GITHUB_TOKEN";
@@ -157,10 +162,15 @@ impl SourceUpdater for ReleaseUpdater {
         matches!(step, BinaryStep::Release)
     }
 
-    fn new_state_schema(&self, _step: &BinaryStep) -> Result<Option<u32>, InstallError> {
+    fn new_state_schema(
+        &self,
+        _step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<Option<u32>, InstallError> {
         let Ok(repo) = self.repo() else {
             return Ok(None);
         };
+        observer.progress(InstallProgress::new(InstallPhase::Checking));
         let version = block_on(async {
             let mut updater = updater(self.client()?)?;
             let version = updater.query_new_version().await.map_err(|e| text(&e))?;
@@ -172,12 +182,35 @@ impl SourceUpdater for ReleaseUpdater {
         Ok(self.release_meta_schema(repo, &version))
     }
 
-    fn update(&self, _step: &BinaryStep) -> Result<UpdatedBinary, InstallError> {
+    fn update(
+        &self,
+        _step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<UpdatedBinary, InstallError> {
         self.repo()?;
-        let ran = block_on(async {
-            let mut updater = updater(self.client()?)?;
-            let result = updater.run().await.map_err(|e| text(&e))?;
-            Ok::<_, String>(result.map(|r| r.new_version.to_string()))
+        observer.progress(InstallProgress::new(InstallPhase::Checking));
+        let stop = Stop::new();
+        // The installer runs inside `run()`, which blocks this thread: the watcher is another.
+        // It is only an aid: no thread, or a watcher that panics, leaves the update as it is.
+        let ran = std::thread::scope(|scope| {
+            let guard = StopOnDrop(&stop);
+            let watcher = if observer.watching() {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || watch_downloads(observer, &stop, &self.meta_base))
+                    .ok()
+            } else {
+                None
+            };
+            let ran = block_on(async {
+                let mut updater = updater(self.client()?)?;
+                let result = updater.run().await.map_err(|e| text(&e))?;
+                Ok::<_, String>(result.map(|r| r.new_version.to_string()))
+            });
+            drop(guard);
+            if let Some(watcher) = watcher {
+                watcher.join().ok();
+            }
+            ran
         })
         .ok_or_else(|| tool_error("cannot start the async runtime".into()))?;
         match ran {

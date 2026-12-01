@@ -3,6 +3,7 @@ use crate::process::ProcessIdentity;
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Whether a holder is an agent session or a human.
@@ -54,6 +55,13 @@ pub struct Session {
     pub activity: Activity,
     pub hold_until: Option<Timestamp>,
     pub last_command_at: Timestamp,
+    /// The directory of the last hook of this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// The directory given to the last `up` or `restart` of this session (for MCP only
+    /// an explicit `cwd`); it wins over `cwd` until a hook reports another directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<PathBuf>,
 }
 
 /// What a probe says about a session's anchor process.
@@ -145,6 +153,27 @@ impl Session {
         }
     }
 
+    /// Starts the session in `dir`: sets `cwd` and clears `work_dir`.
+    pub fn start_in(&mut self, dir: &Path) {
+        self.cwd = Some(dir.to_path_buf());
+        self.work_dir = None;
+    }
+
+    /// Records the hook directory `dir`. A first directory keeps `work_dir`; a changed one
+    /// clears it; the same one changes nothing.
+    pub fn set_cwd(&mut self, dir: &Path) {
+        match self.cwd.as_deref() {
+            Some(known) if known == dir => {}
+            Some(_) => self.start_in(dir),
+            None => self.cwd = Some(dir.to_path_buf()),
+        }
+    }
+
+    /// The directory the session works in: `work_dir`, else `cwd`.
+    pub fn working_dir(&self) -> Option<&Path> {
+        self.work_dir.as_deref().or(self.cwd.as_deref())
+    }
+
     /// Records a command at `now`.
     pub fn touch(&mut self, now: Timestamp) {
         self.last_command_at = now;
@@ -189,6 +218,7 @@ pub fn liveness(s: &Session, anchor: AnchorStatus, now: Timestamp, p: &LivenessP
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestResult;
 
     const fn m(n: u64) -> Timestamp {
         Timestamp(n * 60_000)
@@ -220,6 +250,8 @@ mod tests {
             activity: Activity::Active { since: m(0) },
             hold_until: None,
             last_command_at: m(0),
+            cwd: None,
+            work_dir: None,
         }
     }
 
@@ -364,6 +396,81 @@ mod tests {
         let just_before = Timestamp(h(12).0 - 1);
         assert_eq!(live(&s, AnchorStatus::Alive, just_before), Liveness::Live);
         assert_eq!(live(&s, AnchorStatus::Alive, h(12)), Liveness::Released);
+    }
+
+    fn session(key: SessionKey) -> Session {
+        crate::testing::session(key, h(0))
+    }
+
+    #[test]
+    fn a_new_hook_cwd_clears_the_work_dir() {
+        let mut s = session(SessionKey::Human { uid: 1 });
+        s.start_in(Path::new("/w/main"));
+        s.work_dir = Some("/w/wt".into());
+        s.set_cwd(Path::new("/w/main"));
+        assert_eq!(s.working_dir(), Some(Path::new("/w/wt")));
+        s.set_cwd(Path::new("/w/other"));
+        assert_eq!(s.working_dir(), Some(Path::new("/w/other")));
+    }
+
+    #[test]
+    fn start_in_clears_the_work_dir() {
+        let mut s = session(SessionKey::Human { uid: 1 });
+        s.work_dir = Some("/w/wt".into());
+        s.start_in(Path::new("/w/main"));
+        assert_eq!(s.work_dir, None);
+        assert_eq!(s.cwd.as_deref(), Some(Path::new("/w/main")));
+        assert_eq!(s.working_dir(), Some(Path::new("/w/main")));
+    }
+
+    #[test]
+    fn a_first_hook_cwd_keeps_the_work_dir() {
+        let mut s = session(SessionKey::Human { uid: 1 });
+        s.work_dir = Some("/w/wt".into());
+        s.set_cwd(Path::new("/w/main"));
+        assert_eq!(s.cwd.as_deref(), Some(Path::new("/w/main")));
+        assert_eq!(s.working_dir(), Some(Path::new("/w/wt")));
+        s.set_cwd(Path::new("/w/other"));
+        assert_eq!(s.working_dir(), Some(Path::new("/w/other")));
+    }
+
+    /// A session as the version before `cwd` and `work_dir` wrote it.
+    const OLD_SESSION: &str = r#"{
+        "key": {"Human": {"uid": 1}},
+        "session_id": "user:1",
+        "label": "user:1",
+        "kind": "Human",
+        "anchor": null,
+        "activity": {"Active": {"since": 1}},
+        "hold_until": null,
+        "last_command_at": 1
+    }"#;
+
+    #[test]
+    fn session_without_dirs_still_reads_and_writes_none() -> TestResult {
+        let read: Session = serde_json::from_str(OLD_SESSION)?;
+        assert_eq!(read.cwd, None);
+        assert_eq!(read.work_dir, None);
+        assert_eq!(read.working_dir(), None);
+        let json = serde_json::to_value(&read)?;
+        for field in ["cwd", "work_dir"] {
+            assert!(
+                json.get(field).is_none(),
+                "{field} is not written when None"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dirs_round_trip() -> TestResult {
+        let mut set = session(SessionKey::Human { uid: 1 });
+        set.start_in(Path::new("/w/main"));
+        set.work_dir = Some("/w/wt".into());
+        let read: Session = serde_json::from_value(serde_json::to_value(&set)?)?;
+        assert_eq!(read, set);
+        assert_eq!(read.working_dir(), Some(Path::new("/w/wt")));
+        Ok(())
     }
 
     #[test]

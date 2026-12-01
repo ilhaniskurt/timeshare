@@ -63,10 +63,15 @@ touches still exist in that form. A stale diff is a finding in itself.
 11. **AGENTS.md rules.** No `#[allow]` (use `#[expect(..., reason)]` on the smallest item). No
     `unwrap`/`expect`/`panic!` in tests, and no `unwrap_or_else(|_| panic!(..))` to get around it.
     Ignored `Result`s go through the named helper (`output::say`, `Supervisor::note`,
-    `spawn::kill_and_reap`). No tokio outside the four edges. No dependency against the layer
+    `spawn::kill_and_reap`). No tokio outside the four edges (MCP server, `__supervise`, `view`, `release.rs`). No dependency against the layer
     direction. No edit of the user's project files. A new dependency passes `cargo deny check`.
     Comments only for non-obvious invariants.
-12. **Size.** clippy limits: 80 lines per function, 5 arguments, nesting depth 4. A file that
+12. **Terminal output.** The plain text and the `--json` data of a command stay byte-identical to
+    before; only a rich stream (`Ctx.screen`) gets new text. A second renderer is not a reason to
+    change the plain one. A live area (`term::live::Live`) is dropped before any other write, any
+    prompt (`confirm`) and any error. No raw mode, no hidden cursor, and no line wider than the
+    terminal (check display cells, not bytes). Slow work that has no area is wrapped in `term::live::wait`.
+13. **Size.** clippy limits: 80 lines per function, 5 arguments, nesting depth 4. A file that
     grows past a few hundred lines with several concerns should be split. Earlier reviews split
     five files.
 

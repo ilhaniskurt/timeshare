@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 46811774623e3dc3c037299d9003c0738ee874debf1706d31aa4dc1ea7844988 # shrinks to steps = [Step { enabled: [false, false, false], cells: [None, None, None, None, None, None, Some((0, 0)), None, None, None, None, None, None, None, None, None, None, None], runs: [None, None, None], select: None }, Step { enabled: [false, true, false], cells: [None, None, None, None, None, None, Some((0, 0)), None, None, None, None, None, None, None, None, None, None, None], runs: [None, None, None], select: None }], at_worktree = false

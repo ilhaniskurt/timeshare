@@ -14,6 +14,7 @@ use support::{Project, Session, alive, enabled, link_node_modules, try_wait_for}
 use timeshare_app::testing::TestResult;
 use timeshare_domain::event::{Event, EventKind};
 use timeshare_domain::instance::InstanceState;
+use timeshare_domain::session::SessionKey;
 
 /// Long enough for a rebuild by `dotnet watch` on a loaded machine.
 const RELOAD_WAIT: Duration = Duration::from_secs(120);
@@ -301,5 +302,47 @@ fn capability_off_env_reaches_dotnet() -> TestResult {
         get(&format!("{}/env/Demo__Enabled", url(here)?))?,
         (200, "false".into())
     );
+    Ok(())
+}
+
+/// The starter of `dev up` owns the run: the caller can go away.
+#[test]
+fn dev_up_starts_a_dependent_after_its_parent_exits() -> TestResult {
+    if !enabled() {
+        return Ok(());
+    }
+    let p = project()?;
+    let (mut up, _output) = p.spawn_human(&["dev", "up"])?;
+    let api_starting = try_wait_for(RELOAD_WAIT, || {
+        Ok(p.instances()?.iter().any(|i| i.key.service.0 == "api"))
+    })?;
+    assert!(api_starting, "api never started");
+    // web waits for api: it is not there yet when the caller goes away.
+    assert!(
+        !p.instances()?.iter().any(|i| i.key.service.0 == "web"),
+        "web started before api was ready"
+    );
+
+    up.kill();
+
+    let both_ready = try_wait_for(RELOAD_WAIT, || {
+        let all = p.instances()?;
+        let ready = |name: &str| {
+            all.iter()
+                .any(|i| i.key.service.0 == name && i.state == InstanceState::Ready)
+        };
+        Ok(ready("api") && ready("web"))
+    })?;
+    assert!(both_ready, "{:?}", p.instances()?);
+    for inst in p.instances()? {
+        assert!(
+            inst.holders
+                .iter()
+                .any(|c| matches!(c.session, SessionKey::Human { .. })),
+            "{} has no human claim: {:?}",
+            inst.key.service.0,
+            inst.holders
+        );
+    }
     Ok(())
 }

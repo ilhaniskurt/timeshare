@@ -9,4 +9,3 @@ pub mod resources;
 pub mod session;
 pub mod signal;
 pub mod spawn;
-pub mod terminal;

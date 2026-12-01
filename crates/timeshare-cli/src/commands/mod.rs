@@ -2,6 +2,8 @@
 
 mod confirm;
 mod dev;
+mod dev_run;
+mod dev_text;
 pub(crate) mod doctor;
 pub(crate) mod events;
 pub(crate) mod hold;
@@ -12,15 +14,19 @@ pub(crate) mod ls;
 pub(crate) mod note;
 pub(crate) mod report;
 pub(crate) mod restart;
+mod rich;
 mod schema;
 mod setup;
 mod stop;
 mod sweep;
 pub(crate) mod up;
 mod update;
+mod view;
 
 use crate::args::{Global, UserCommand};
-use crate::output::{Done, emit, emit_failed_report, emit_with};
+use crate::output::{Done, emit_failed_report, emit_with, error_text};
+use crate::term::look::{Look, Screen};
+use rich::error::error_for;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -48,6 +54,8 @@ pub(crate) struct Ctx {
     pub cwd: PathBuf,
     pub hint: CallerHint,
     pub json: bool,
+    /// Which of stdout and stderr are for people.
+    pub screen: Screen,
 }
 
 impl Ctx {
@@ -60,23 +68,58 @@ impl Ctx {
         }
     }
 
-    /// Prints `result` as this context asks (see [`emit`]).
+    /// Prints `result` as this context asks (see `output::emit`): `human` is the text of a success,
+    /// whoever reads it. An error goes through [`rich_error`] on a rich stderr.
     fn emit<T: Serialize>(
         &self,
         result: &Result<T, AppError>,
         human: impl Fn(&T) -> String,
     ) -> Done {
-        emit(self.json, result, human)
+        self.emit_with(result, human, error_text)
     }
 
-    /// [`Ctx::emit`] with its own human error text.
+    /// [`Ctx::emit`] with its own plain error text.
     fn emit_with<T: Serialize>(
         &self,
         result: &Result<T, AppError>,
         human: impl Fn(&T) -> String,
         error_human: impl Fn(&AppError) -> String,
     ) -> Done {
-        emit_with(self.json, result, human, error_human)
+        self.emit_all(result, &human, |data, _| human(data), error_human)
+    }
+
+    /// [`Ctx::emit`] where a rich stdout gets `rich` in place of `human`. `rich` gets the
+    /// look of stdout.
+    fn emit_rich<T: Serialize>(
+        &self,
+        result: &Result<T, AppError>,
+        human: impl Fn(&T) -> String,
+        rich: impl Fn(&T, &Look) -> String,
+    ) -> Done {
+        self.emit_all(result, human, rich, error_text)
+    }
+
+    /// [`Ctx::emit_rich`] with its own plain error text.
+    fn emit_all<T: Serialize>(
+        &self,
+        result: &Result<T, AppError>,
+        human: impl Fn(&T) -> String,
+        rich: impl Fn(&T, &Look) -> String,
+        error_human: impl Fn(&AppError) -> String,
+    ) -> Done {
+        let (out, err) = (self.screen.out, self.screen.err);
+        emit_with(
+            self.json,
+            result,
+            |data| {
+                if out.rich {
+                    rich(data, &out)
+                } else {
+                    human(data)
+                }
+            },
+            |e| error_for(&err, e, &error_human),
+        )
     }
 
     /// Prints the error `err` alone.
@@ -84,14 +127,19 @@ impl Ctx {
         self.emit::<()>(&Err(err), |()| String::new())
     }
 
-    /// Prints a report that also carries the failure `err` (see [`emit_failed_report`]).
-    fn emit_failed_report<T: Serialize>(
+    /// Prints a report that also carries the failure `err` (see `output::emit_failed_report`);
+    /// a rich stdout gets `rich` in place of `human`.
+    fn emit_failed_report_rich<T: Serialize>(
         &self,
         data: &T,
         err: &AppError,
         human: impl Fn(&T) -> String,
+        rich: impl Fn(&T, &Look) -> String,
     ) -> Done {
-        emit_failed_report(self.json, data, err, human)
+        let out = self.screen.out;
+        emit_failed_report(self.json, data, err, |d| {
+            if out.rich { rich(d, &out) } else { human(d) }
+        })
     }
 }
 
@@ -118,12 +166,23 @@ pub(crate) fn command_fact(name: &str, channel: Channel, error: Option<&'static 
     }
 }
 
+/// The caller is an agent: the environment says so, or the session resolves to one (an
+/// explicit session id in `hint` is an agent's). This reads the process tree and the
+/// environment only.
+pub(crate) fn is_agent(deps: &Deps, hint: &CallerHint) -> bool {
+    deps.sessions.agent_session_detected()
+        || deps
+            .sessions
+            .resolve(hint)
+            .is_ok_and(|caller| caller.kind != HolderKind::Human)
+}
+
 /// Runs `command`.
 pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode {
     let name = command.name();
     let untracked = matches!(
         command,
-        UserCommand::Supervise { .. } | UserCommand::Report { .. }
+        UserCommand::Supervise { .. } | UserCommand::DevRun { .. } | UserCommand::Report { .. }
     );
     let telemetry = if untracked {
         None
@@ -138,18 +197,26 @@ pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode
 
 /// Runs `command` and returns what it did.
 fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
+    let hint = global.hint();
+    let screen = Screen::detect(global.json, || is_agent(&deps, &hint));
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(e) => {
             let err = AppError::Internal(format!("cannot read the current directory: {e}"));
-            return emit::<()>(global.json, &Err(err), |()| String::new());
+            return emit_with(
+                global.json,
+                &Err::<(), _>(err),
+                |()| String::new(),
+                |e| error_for(&screen.err, e, error_text),
+            );
         }
     };
     let ctx = Ctx {
         deps,
         cwd,
-        hint: global.hint(),
+        hint,
         json: global.json,
+        screen,
     };
     match command {
         UserCommand::Up(args) => up::run(&ctx, args),
@@ -162,6 +229,7 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
             },
             Err(e) => ctx.emit_error(e.into()),
         },
+        UserCommand::DevRun { project, id } => dev_run::run(&ctx, &project, &id),
         UserCommand::Ls {
             mine,
             all_projects,
@@ -176,7 +244,17 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
             follow,
             raw,
         } => logs::run(&ctx, &service, lines, follow, raw),
-        UserCommand::Stop { service, force } => stop::run(&ctx, &service, force),
+        UserCommand::Stop {
+            service,
+            force,
+            linger,
+            every,
+            owned,
+            yes,
+        } => {
+            let bulk = stop::pick(linger, every).map(|pick| stop::Bulk { pick, owned, yes });
+            stop::run(&ctx, service.as_deref(), force, bulk.as_ref())
+        }
         UserCommand::Sweep { quiet } => sweep::run(&ctx, quiet),
         UserCommand::Doctor => doctor::run(&ctx),
         UserCommand::Events { unseen, context } => events::run(&ctx, unseen, context),
@@ -185,6 +263,7 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
         UserCommand::Report { since, project } => report::run(&ctx, since, project),
         UserCommand::Init => init::run(&ctx),
         UserCommand::Schema => schema::run(&ctx),
+        UserCommand::View => view::run(&ctx),
     }
 }
 
@@ -260,4 +339,42 @@ pub(crate) fn holders_text(holders: &[HolderView]) -> String {
 
 pub(crate) fn warning_lines(out: &mut Vec<String>, warnings: &[String]) {
     out.extend(warnings.iter().map(|w| format!("warning: {w}")));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timeshare_app::ports::session::IdentityError;
+    use timeshare_app::testing::{FakeSessions, World};
+
+    fn agent_with(setup: impl FnOnce(&FakeSessions)) -> bool {
+        let world = World::new();
+        setup(world.sessions());
+        is_agent(&world.deps(), &CallerHint::default())
+    }
+
+    #[test]
+    fn a_detected_agent_session_is_an_agent() {
+        assert!(agent_with(|s| s.set_agent_session_detected(true)));
+    }
+
+    #[test]
+    fn a_caller_that_resolves_to_an_agent_is_an_agent() {
+        assert!(agent_with(|_| {}));
+    }
+
+    #[test]
+    fn a_caller_that_resolves_to_a_human_is_not() {
+        let human = timeshare_app::ports::session::CallerIdentity {
+            kind: HolderKind::Human,
+            ..FakeSessions::default_caller()
+        };
+        assert!(!agent_with(|s| s.set_caller(Ok(human))));
+    }
+
+    #[test]
+    fn a_caller_that_does_not_resolve_is_not() {
+        let missing = IdentityError::NotFound("no session".into());
+        assert!(!agent_with(|s| s.set_caller(Err(missing))));
+    }
 }

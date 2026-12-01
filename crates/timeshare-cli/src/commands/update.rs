@@ -1,21 +1,27 @@
 //! `timeshare update`: replace the binary and the plugin from the install source.
 
 use super::confirm::confirm;
+use super::rich::update::Shown;
 use super::{Ctx, id_strings, plural};
 use crate::args::UpdateArgs;
 use crate::compose::{EnvSnapshot, install_deps};
 use crate::output::{Done, say};
+use crate::term::live::wait;
+use crate::term::look::Look;
+use crate::term::steps::{Area, Steps};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Instant;
 use timeshare_app::deps::InstallDeps;
 use timeshare_app::error::AppError;
+use timeshare_app::ports::install::{InstallObserver, Unobserved};
 use timeshare_app::usecases::setup::describe_source;
 use timeshare_app::usecases::update::{
     UpdateCheck, UpdateReport, probe_schema, update_apply, update_check,
 };
 use timeshare_domain::install::{BinaryStep, HarnessStatus, PluginStep, SchemaCheck};
 
-const RERUN: &str = "timeshare update --plugin-only";
+pub(super) const RERUN: &str = "timeshare update --plugin-only";
 const FINISH: &str = "run timeshare setup cc to finish the plugin install";
 
 /// What `update` found or did, as JSON.
@@ -59,15 +65,18 @@ enum UpdateResult {
 struct Outcome {
     view: UpdateView,
     text: String,
+    /// The same, for a terminal.
+    rich: Shown,
     error: Option<AppError>,
 }
 
 impl Outcome {
-    fn ended(mut view: UpdateView, result: UpdateResult, text: String) -> Self {
+    fn ended(mut view: UpdateView, result: UpdateResult, text: String, rich: Shown) -> Self {
         view.result = result;
         Self {
             view,
             text,
+            rich,
             error: None,
         }
     }
@@ -76,21 +85,33 @@ impl Outcome {
 pub(super) fn run(ctx: &Ctx, args: &UpdateArgs) -> Done {
     let install = install_deps(&EnvSnapshot::capture());
     match execute(ctx, &install, args) {
-        Ok(Outcome { view, text, error }) => match error {
-            None => ctx.emit(&Ok(view), |_| text.clone()),
-            Some(err) => ctx.emit_failed_report(&view, &err, |_| text.clone()),
-        },
+        Ok(Outcome {
+            view,
+            text,
+            rich,
+            error,
+        }) => {
+            let human = |_: &UpdateView| text.clone();
+            let styled = |_: &UpdateView, look: &Look| rich.render(look);
+            match error {
+                None => ctx.emit_rich(&Ok(view), human, styled),
+                Some(err) => ctx.emit_failed_report_rich(&view, &err, human, styled),
+            }
+        }
         Err(e) => ctx.emit_error(e),
     }
 }
 
 fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcome, AppError> {
     let yes = args.yes;
-    let check = update_check(&ctx.deps, install, args.scope())?;
+    let check = wait(&ctx.screen.err, "Checking install", || {
+        update_check(&ctx.deps, install, args.options())
+    })?;
     let block = check_block(&check).join("\n");
     let mut view = view_of(&check);
     if args.check {
-        return Ok(Outcome::ended(view, UpdateResult::Checked, block));
+        let rich = Shown::Check(check);
+        return Ok(Outcome::ended(view, UpdateResult::Checked, block, rich));
     }
     if let BinaryStep::Refuse(msg) = &check.plan.binary {
         return Err(AppError::UnknownInstall(msg.clone()));
@@ -98,35 +119,29 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
     let changes = changes(&check);
     if changes.is_empty() {
         let text = format!("{block}\nnothing to update");
-        return Ok(Outcome::ended(view, UpdateResult::NothingToDo, text));
+        let rich = Shown::NothingToDo(check);
+        return Ok(Outcome::ended(view, UpdateResult::NothingToDo, text, rich));
     }
-    if !ctx.json {
-        say(&format!("{block}\n"));
-    }
-    if !confirm(&changes, yes)? {
+    show_check(ctx, &check, &block);
+    if !confirm(&changes, yes, &ctx.screen.err)? {
         let text = "nothing changed".to_owned();
-        return Ok(Outcome::ended(view, UpdateResult::Declined, text));
+        let rich = Shown::Declined;
+        return Ok(Outcome::ended(view, UpdateResult::Declined, text, rich));
     }
-    match &check.plan.binary {
-        BinaryStep::CargoPath { .. } | BinaryStep::CargoGit { .. } | BinaryStep::CratesIo => {
-            say("building timeshare with cargo; this can take a minute\n");
-        }
-        BinaryStep::Release => say("downloading the latest release\n"),
-        BinaryStep::Skip | BinaryStep::Refuse(_) => {}
-    }
-    // Reading the schema of the new binary can build it, so it waits for the confirmation.
-    let check = probe_schema(install, &check)?;
-    view.state = schema_text(&check.schema);
-    let stop_running = match decide_stop_first(&check, |what| confirm(what, yes))? {
-        StopFirst::Stop => true,
-        StopFirst::NotNeeded => false,
-        StopFirst::Cancel(message) => {
-            return Ok(Outcome::ended(view, UpdateResult::Cancelled, message));
+    let (check, report) = match install_binary_and_plugin(ctx, install, &check, yes, &mut view)? {
+        Installed::Done(done) => *done,
+        Installed::Cancelled(message) => {
+            let rich = Shown::Cancelled(message.clone());
+            return Ok(Outcome::ended(view, UpdateResult::Cancelled, message, rich));
         }
     };
-    let report = update_apply(&ctx.deps, install, &check, stop_running)?;
     let summary = summarize(&check, &report);
     let error = plugin_failure(&summary)?;
+    let rich = Shown::Summary {
+        check,
+        report: report.clone(),
+        summary: summary.clone(),
+    };
     view.result = if summary.failed_after_binary {
         UpdateResult::Partial
     } else {
@@ -139,8 +154,123 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
     Ok(Outcome {
         view,
         text: summary.lines.join("\n"),
+        rich,
         error,
     })
+}
+
+/// How the install work of `update` ended.
+enum Installed {
+    Done(Box<(UpdateCheck, UpdateReport)>),
+    /// The user would not stop the running instances; nothing changed.
+    Cancelled(String),
+}
+
+/// The work after the confirmation: reads the schema of the new binary (which can build it),
+/// asks about the running instances when the schema differs, then replaces the binary and
+/// the plugin. On a rich stderr the steps are drawn while it runs. The area is gone before
+/// a question and before this returns; a step that failed leaves the finished ones above
+/// the error.
+fn install_binary_and_plugin(
+    ctx: &Ctx,
+    install: &InstallDeps,
+    check: &UpdateCheck,
+    yes: bool,
+    view: &mut UpdateView,
+) -> Result<Installed, AppError> {
+    let look = ctx.screen.err;
+    let steps = look
+        .rich
+        .then(|| Steps::for_update(&check.plan.binary, &check.plan.plugin));
+    let mut area = None;
+    let probed = match &steps {
+        Some(steps) if steps.begin_probe() => {
+            area = Some(Area::start(look, steps));
+            let probed = probe_schema(install, check, steps);
+            steps.end_probe(Instant::now(), probed.is_ok());
+            probed
+        }
+        Some(_) => wait(&look, "Checking the new version", || {
+            probe_schema(install, check, &Unobserved)
+        }),
+        None => {
+            say_what_runs(&check.plan.binary);
+            probe_schema(install, check, &Unobserved)
+        }
+    };
+    let check = probed.map_err(|e| after_failure(area.take(), steps.as_ref(), &look, e))?;
+    view.state = schema_text(&check.schema);
+    let decided = decide_stop_first(&check, |what| {
+        if let Some(area) = area.take() {
+            area.end();
+        }
+        confirm(what, yes, &look)
+    });
+    let stop_running = match decided {
+        Ok(StopFirst::Stop) => true,
+        Ok(StopFirst::NotNeeded) => false,
+        Ok(StopFirst::Cancel(message)) => return Ok(Installed::Cancelled(message)),
+        Err(e) => return Err(after_failure(area.take(), steps.as_ref(), &look, e)),
+    };
+    let observer: &dyn InstallObserver = steps.as_ref().map_or(&Unobserved, |s| s);
+    if let Some(steps) = steps.as_ref() {
+        if stop_running {
+            steps.add_stop();
+        }
+        if area.is_none() {
+            area = Some(Area::start(look, steps));
+        }
+    }
+    let applied = update_apply(&ctx.deps, install, &check, stop_running, observer);
+    if let Some(steps) = steps.as_ref().filter(|_| applied.is_ok()) {
+        steps.finish(Instant::now());
+    }
+    match applied {
+        Ok(report) => {
+            if let Some(area) = area.take() {
+                area.end();
+            }
+            Ok(Installed::Done(Box::new((check, report))))
+        }
+        Err(e) => Err(after_failure(area.take(), steps.as_ref(), &look, e)),
+    }
+}
+
+/// The line of a plain stderr that says what takes a while.
+fn say_what_runs(step: &BinaryStep) {
+    match step {
+        BinaryStep::CargoPath { .. } | BinaryStep::CargoGit { .. } | BinaryStep::CratesIo => {
+            say("building timeshare with cargo; this can take a minute\n");
+        }
+        BinaryStep::Release => say("downloading the latest release\n"),
+        BinaryStep::Current | BinaryStep::Skip | BinaryStep::Refuse(_) => {}
+    }
+}
+
+/// Ends the area, shows the steps that finished as `✔` lines above the error that the caller
+/// prints, and returns the error.
+fn after_failure(area: Option<Area>, steps: Option<&Steps>, look: &Look, e: AppError) -> AppError {
+    if let Some(area) = area {
+        area.end();
+    }
+    for line in steps.map_or_default(Steps::done_lines) {
+        say(&format!("{}\n", line.render(look)));
+    }
+    e
+}
+
+/// Shows what `update` found before it asks, on stderr and not for `--json`: the rich block
+/// on a rich stderr, else the plain `block`.
+fn show_check(ctx: &Ctx, check: &UpdateCheck, block: &str) {
+    if ctx.json {
+        return;
+    }
+    let err = &ctx.screen.err;
+    if err.rich {
+        say(&format!("{}\n\n", Shown::Check(check.clone()).render(err)));
+    } else {
+        say(&format!("{block}\n"));
+    }
 }
 
 /// The failure that a partial update reports next to its view. A plugin step that
@@ -164,17 +294,17 @@ fn plugin_failure(summary: &Summary) -> Result<Option<AppError>, AppError> {
 }
 
 /// The lines `update` prints after it ran, and what they rest on.
-#[derive(Debug)]
-struct Summary {
+#[derive(Clone, Debug)]
+pub(super) struct Summary {
     lines: Vec<String>,
-    restart: bool,
+    pub(super) restart: bool,
     /// The version of the new binary; `None` when the binary did not change.
-    new_version: Option<String>,
-    plugin_error: Option<String>,
-    failed_after_binary: bool,
+    pub(super) new_version: Option<String>,
+    pub(super) plugin_error: Option<String>,
+    pub(super) failed_after_binary: bool,
 }
 
-fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
+pub(super) fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
     let new_version = report
         .binary
         .as_ref()
@@ -189,8 +319,14 @@ fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
             ));
     let mut lines = Vec::new();
     match (&report.binary, &new_version) {
-        (_, Some(new)) => lines.push(format!("binary: {} → {new}", check.version)),
+        (_, Some(new)) => lines.push(match rebuilt(check, new) {
+            Rebuilt::Same(commit) => format!("binary: rebuilt, same commit ({commit})"),
+            Rebuilt::FromTo(from, to) => format!("binary: {from} → {to}"),
+        }),
         (Some(b), None) => lines.push(format!("binary: already up to date ({})", b.version)),
+        (None, None) if check.plan.binary == BinaryStep::Current => {
+            lines.push(format!("binary: already up to date ({})", check.version));
+        }
         (None, None) => lines.push("binary: not changed".into()),
     }
     if !matches!(check.schema, SchemaCheck::Unknown) {
@@ -199,6 +335,7 @@ fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
     match (&plugin_error, &check.plan.plugin) {
         (Some(e), _) => lines.push(format!("plugin: failed: {e}")),
         (None, PluginStep::Reinstall) => lines.push("plugin: reinstalled".into()),
+        (None, PluginStep::Current) => lines.push("plugin: already up to date".into()),
         (None, PluginStep::Update { .. }) => lines.push("plugin: updated".into()),
         (None, PluginStep::NotSetUp) => {
             lines.push("plugin: not set up (run timeshare setup cc)".into());
@@ -238,6 +375,36 @@ fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
         plugin_error,
         failed_after_binary,
     }
+}
+
+/// What a new binary replaced.
+pub(super) enum Rebuilt {
+    /// The commit of both: only uncommitted changes can make a difference.
+    Same(String),
+    FromTo(String, String),
+}
+
+/// Names both binaries. The versions say nothing between two builds of a checkout, so its
+/// builds are named by their commits too.
+pub(super) fn rebuilt(check: &UpdateCheck, new: &str) -> Rebuilt {
+    let head = check.checkout.as_ref().and_then(|c| c.head.as_ref());
+    let Some(head) = head else {
+        return Rebuilt::FromTo(check.version.clone(), new.to_owned());
+    };
+    let dirty = check.checkout.as_ref().is_some_and(|c| c.dirty);
+    let mut to: String = head.chars().take(7).collect();
+    let same = check.build.sha.as_ref() == Some(&to);
+    if dirty {
+        to.push_str(", dirty");
+    }
+    if same && check.version == new {
+        return Rebuilt::Same(to);
+    }
+    let from = check.build.commit().map_or_else(
+        || check.version.clone(),
+        |commit| format!("{} ({commit})", check.version),
+    );
+    Rebuilt::FromTo(from, format!("{new} ({to})"))
 }
 
 /// What to do about the running instances before the binary changes.
@@ -301,28 +468,30 @@ fn view_of(check: &UpdateCheck) -> UpdateView {
     }
 }
 
-fn binary_action(step: &BinaryStep) -> String {
+pub(super) fn binary_action(step: &BinaryStep) -> String {
     match step {
         BinaryStep::CargoPath { .. } => "cargo install from the working tree".into(),
         BinaryStep::CargoGit { url } => format!("cargo install from {url}"),
         BinaryStep::CratesIo => "cargo install the newest version from crates.io".into(),
         BinaryStep::Release => "download the latest release".into(),
+        BinaryStep::Current => "up to date".into(),
         BinaryStep::Skip => "skipped".into(),
         BinaryStep::Refuse(msg) => format!("refused: {msg}"),
     }
 }
 
-fn plugin_action(step: &PluginStep) -> String {
+pub(super) fn plugin_action(step: &PluginStep) -> String {
     match step {
         PluginStep::Reinstall => "marketplace update, then reinstall".into(),
         PluginStep::Update { .. } => "marketplace update, then plugin update".into(),
         PluginStep::NotSetUp => "nothing to update (run timeshare setup cc)".into(),
         PluginStep::Unfinished => format!("nothing to update ({FINISH})"),
+        PluginStep::Current => "up to date".into(),
         PluginStep::Skip => "skipped".into(),
     }
 }
 
-fn schema_text(schema: &SchemaCheck) -> String {
+pub(super) fn schema_text(schema: &SchemaCheck) -> String {
     match schema {
         SchemaCheck::Same(n) => format!("schema {n} → {n} (compatible)"),
         SchemaCheck::Differs { ours, new } => {
@@ -377,6 +546,17 @@ fn check_block(check: &UpdateCheck) -> Vec<String> {
         ));
         lines.push(format!("         update: {}", schema_text(&check.schema)));
     }
+    let running = running_parts(check);
+    lines.push(if running.is_empty() {
+        "running  none".into()
+    } else {
+        format!("running  {}", running.join(", "))
+    });
+    lines
+}
+
+/// What runs now: the instances that keep the old binary, and the files of another schema.
+pub(super) fn running_parts(check: &UpdateCheck) -> Vec<String> {
     let n = check.running.len();
     let mut running = Vec::new();
     if n > 0 {
@@ -391,23 +571,18 @@ fn check_block(check: &UpdateCheck) -> Vec<String> {
             .iter()
             .map(|(schema, k)| format!("{k} unreadable, schema {schema}")),
     );
-    lines.push(if running.is_empty() {
-        "running  none".into()
-    } else {
-        format!("running  {}", running.join(", "))
-    });
-    lines
+    running
 }
 
 /// What the prompt lists: the parts that change.
 fn changes(check: &UpdateCheck) -> Vec<String> {
     let mut lines = Vec::new();
-    if !matches!(check.plan.binary, BinaryStep::Skip) {
+    if !matches!(check.plan.binary, BinaryStep::Skip | BinaryStep::Current) {
         lines.push(format!("binary: {}", binary_action(&check.plan.binary)));
     }
     if !matches!(
         check.plan.plugin,
-        PluginStep::Skip | PluginStep::NotSetUp | PluginStep::Unfinished
+        PluginStep::Skip | PluginStep::Current | PluginStep::NotSetUp | PluginStep::Unfinished
     ) {
         lines.push(format!("plugin: {}", plugin_action(&check.plan.plugin)));
     }
@@ -421,6 +596,7 @@ fn changes(check: &UpdateCheck) -> Vec<String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use timeshare_app::ports::git::CheckoutInfo;
     use timeshare_app::ports::install::UpdatedBinary;
     use timeshare_domain::ids::InstanceId;
     use timeshare_domain::install::{InstallSource, UpdatePlan};
@@ -437,6 +613,8 @@ mod tests {
                 plugin: PluginStep::Skip,
             },
             install_line: "local checkout /src/ts".into(),
+            checkout: None,
+            build: crate::build_info(),
             version: "0.1.0".into(),
             harness: None,
             harness_error: None,
@@ -469,6 +647,54 @@ mod tests {
         assert!(!s.restart);
         assert_eq!(s.new_version, None);
         assert!(!s.failed_after_binary);
+    }
+
+    fn at(c: &mut UpdateCheck, built: &str, head: &str, dirty: bool) {
+        c.build.sha = Some(built.into());
+        c.build.dirty = false;
+        c.checkout = Some(CheckoutInfo {
+            root: "/src/ts".into(),
+            common_dir: None,
+            is_primary: true,
+            branch: Some("main".into()),
+            head: Some(head.into()),
+            dirty,
+        });
+    }
+
+    #[test]
+    fn a_rebuild_of_a_checkout_names_the_commits() {
+        let line = |built, head, dirty| {
+            let mut c = check(SchemaCheck::Unknown, 0);
+            at(&mut c, built, head, dirty);
+            summarize(&c, &report("0.1.0", true)).lines.remove(0)
+        };
+        assert_eq!(
+            line("a1b2c3d", "9f02ab1cc", false),
+            "binary: 0.1.0 (a1b2c3d) → 0.1.0 (9f02ab1)"
+        );
+        assert_eq!(
+            line("a1b2c3d", "a1b2c3dff", true),
+            "binary: rebuilt, same commit (a1b2c3d, dirty)"
+        );
+    }
+
+    #[test]
+    fn what_is_current_is_not_a_change() {
+        let mut c = check(SchemaCheck::Same(1), 0);
+        c.plan.binary = BinaryStep::Current;
+        c.plan.plugin = PluginStep::Current;
+        assert_eq!(changes(&c), Vec::<String>::new());
+        let block = check_block(&c).join("\n");
+        assert!(block.contains("update: up to date"), "{block}");
+        c.plan.plugin = PluginStep::Reinstall;
+        assert_eq!(
+            changes(&c),
+            [
+                "timeshare will update:",
+                "plugin: marketplace update, then reinstall"
+            ]
+        );
     }
 
     #[test]

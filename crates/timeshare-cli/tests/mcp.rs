@@ -16,6 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use support::KillOnDrop;
+use support::detached::Seen;
 use tempfile::TempDir;
 use timeshare_app::ports::process::ProcessIdentityProbe;
 use timeshare_app::ports::store::StateStore;
@@ -37,17 +38,22 @@ ready = { http = "/" }
 
 type Client = RunningService<RoleClient, ()>;
 
-/// A state dir and a git repo with a `command`-runtime `timeshare.toml`.
+/// A state dir and a git repo with a `command`-runtime `timeshare.toml`, and a port range
+/// of its own: two state dirs do not see each other's ports, so two worlds that start a
+/// service at once would both take the lowest free port of the default range.
 struct World {
     state: TempDir,
     repo: TempDir,
     home: TempDir,
+    ports: support::PortRange,
 }
 
 impl World {
     #[track_caller]
     fn new() -> TestResult<Self> {
+        let test = std::thread::current().name().unwrap_or("main").to_owned();
         Ok(Self {
+            ports: support::port_range(&test)?,
             state: TempDir::new()?,
             repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), CONFIG)?))?,
             home: TempDir::new()?,
@@ -69,6 +75,10 @@ impl World {
             &support::host_path(),
         );
         cmd.arg("mcp")
+            .env(
+                "TIMESHARE_PORT_RANGE",
+                format!("{}-{}", self.ports.first, self.ports.last),
+            )
             .env("CLAUDECODE", "1")
             .env("CLAUDE_CODE_SESSION_ID", "mcp-test");
         cmd
@@ -318,39 +328,138 @@ async fn bad_claude_project_dir_falls_back_to_the_cwd() -> TestResult {
     Ok(())
 }
 
-/// Kills the supervisors and child groups of every stored instance when it drops.
+/// Kills the supervisors and child groups of every stored instance when it drops, each only
+/// while it is still the process the store recorded.
 struct KillStarted<'a>(&'a World);
 
 impl Drop for KillStarted<'_> {
     fn drop(&mut self) {
         for inst in self.0.store().instances().unwrap_or_default() {
-            if let Some(pgid) = inst.child_pgid {
-                kill_now(&format!("-{pgid}"));
+            if let Some(child) = inst.child {
+                kill_seen(&Seen::from_identity(child), true);
             }
             if let Some(sup) = inst.supervisor {
-                kill_now(&sup.pid.to_string());
+                kill_seen(&Seen::from_identity(sup), false);
             }
         }
     }
 }
 
-/// `kill -9` of a pid or of a group (`-pgid`). It cannot fail, so that `Drop` can use it.
-fn kill_now(target: &str) {
-    if let Err(e) = StdCommand::new("kill").args(["-9", "--", target]).status() {
-        eprintln!("kill -9 {target}: {e}");
+/// SIGKILLs the process (or its group) while it is the one that was seen. It cannot fail,
+/// so that `Drop` can use it.
+fn kill_seen(seen: &Seen, group: bool) {
+    if let Err(e) = seen.signal("KILL", group) {
+        eprintln!("kill {}: {e:?}", seen.pid());
     }
 }
 
-#[tokio::test]
-async fn up_with_cwd_uses_that_worktree() -> TestResult {
-    let world = World::new()?;
+/// Adds a git worktree `wt` next to the repo and returns its canonical path.
+#[track_caller]
+fn add_worktree(world: &World) -> TestResult<PathBuf> {
     let worktree = world.home.path().join("wt");
     let dir = worktree.to_str().ok_or("the worktree path is not UTF-8")?;
     support::git(
         world.repo.path(),
         &["worktree", "add", "-q", "-b", "wt", dir],
     )?;
-    let worktree = fs::canonicalize(&worktree)?;
+    Ok(fs::canonicalize(&worktree)?)
+}
+
+/// The one session that the server stored.
+#[track_caller]
+fn only_session(world: &World) -> TestResult<timeshare_domain::session::Session> {
+    let mut sessions = world.store().sessions()?;
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    Ok(sessions.remove(0))
+}
+
+#[tokio::test]
+async fn explicit_cwd_of_up_is_the_work_dir() -> TestResult {
+    let world = World::new()?;
+    let worktree = add_worktree(&world)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "mode": "here", "cwd": worktree}),
+    )
+    .await?;
+
+    assert!(!is_error, "{env}");
+    assert_eq!(only_session(&world)?.work_dir, Some(worktree));
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_stores_the_work_dir_only_with_an_explicit_cwd() -> TestResult {
+    let world = World::new()?;
+    let worktree = add_worktree(&world)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+    let up = json!({"services": ["web"], "mode": "here", "cwd": worktree});
+    let (is_error, env) = call(&client, "up", up).await?;
+    assert!(!is_error, "{env}");
+
+    let (is_error, env) = call(&client, "restart", json!({"service": "web"})).await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(
+        only_session(&world)?.work_dir,
+        Some(worktree.clone()),
+        "no cwd: the stored dir stays"
+    );
+    forget_work_dir(&world)?;
+    let (is_error, env) = call(&client, "restart", json!({"service": "web"})).await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(
+        only_session(&world)?.work_dir,
+        None,
+        "no cwd: nothing stored"
+    );
+
+    let with_cwd = json!({"service": "web", "cwd": worktree});
+    let (is_error, env) = call(&client, "restart", with_cwd).await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(only_session(&world)?.work_dir, Some(worktree));
+    client.cancel().await?;
+    Ok(())
+}
+
+/// Forgets the work dir of the one stored session.
+#[track_caller]
+fn forget_work_dir(world: &World) -> TestResult {
+    let mut session = only_session(world)?;
+    session.work_dir = None;
+    Ok(world.store().put_session(&session)?)
+}
+
+#[tokio::test]
+async fn cwd_of_ls_is_not() -> TestResult {
+    let world = World::new()?;
+    let worktree = add_worktree(&world)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+
+    let (is_error, env) = call(&client, "ls", json!({"cwd": worktree})).await?;
+
+    assert!(!is_error, "{env}");
+    assert_eq!(
+        only_session(&world)?.work_dir,
+        None,
+        "an `up` without cwd and an `ls` with one"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_with_cwd_uses_that_worktree() -> TestResult {
+    let world = World::new()?;
+    let worktree = add_worktree(&world)?;
     let client = world.client().await?;
     let _cleanup = KillStarted(&world);
 
@@ -376,6 +485,10 @@ async fn up_with_cwd_uses_that_worktree() -> TestResult {
     let instances = world.store().instances()?;
     assert_eq!(instances.len(), 1, "{instances:?}");
     assert_eq!(instances[0].key.checkout, worktree);
+    assert!(
+        (world.ports.first..=world.ports.last).contains(&instances[0].port),
+        "the port is outside the range of the test: {instances:?}"
+    );
     let primary = InstanceKey {
         checkout: world.root()?,
         ..instances[0].key.clone()

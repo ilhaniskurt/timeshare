@@ -1,7 +1,8 @@
 //! Test support shared by every crate. Feature `testing`.
 
+use crate::dev_run::{DevRunId, DevRunRecord};
 use crate::fingerprint::{Fingerprint, ReloadMode};
-use crate::ids::{Generation, InstanceKey, SessionId};
+use crate::ids::{Generation, InstanceKey, ProjectId, ServiceName, SessionId};
 use crate::instance::{Instance, InstanceState, local_url};
 use crate::session::{Activity, HolderKind, Session, SessionKey};
 use crate::time::Timestamp;
@@ -84,6 +85,7 @@ pub fn instance(key: InstanceKey, now: Timestamp) -> Instance {
         orphan_since: None,
         config_hash: None,
         starter: None,
+        starter_label: None,
         cold_ms: None,
         cold_cpu_ms: None,
     }
@@ -106,6 +108,27 @@ pub fn session(key: SessionKey, now: Timestamp) -> Session {
         activity: Activity::Active { since: now },
         hold_until: None,
         last_command_at: now,
+        cwd: None,
+        work_dir: None,
+    }
+}
+
+/// An unfinished dev run `id` of `project` that was created at `now`: it asks for `web`, has
+/// no starter and no history. A test overrides the fields it asserts with struct update
+/// syntax.
+pub fn dev_run(id: &str, project: &str, now: Timestamp) -> DevRunRecord {
+    DevRunRecord {
+        id: DevRunId(id.into()),
+        project: ProjectId(project.into()),
+        checkout: PathBuf::from("/work/app"),
+        cwd: PathBuf::from("/work/app"),
+        profile: "default".into(),
+        requested: vec![ServiceName("web".into())],
+        label: "up".into(),
+        created_at: now,
+        starter: None,
+        history: Vec::new(),
+        end: None,
     }
 }
 

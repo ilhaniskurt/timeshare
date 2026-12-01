@@ -4,7 +4,7 @@ use crate::deps::InstallDeps;
 use crate::error::AppError;
 use crate::ports::git::CheckoutInfo;
 use std::path::{Path, PathBuf};
-use timeshare_domain::install::{InstallSource, choose_source};
+use timeshare_domain::install::{BuildInfo, InstallSource, choose_source};
 
 /// The manifest of the binary crate, relative to a checkout.
 const CLI_MANIFEST: &str = "crates/timeshare-cli/Cargo.toml";
@@ -18,6 +18,8 @@ pub struct DetectedInstall {
     pub checkout: Option<CheckoutInfo>,
     /// The primary checkout that the local-path checkout belongs to.
     pub main_checkout: Option<PathBuf>,
+    /// How the running binary was built.
+    pub build: BuildInfo,
     /// One line per probe that failed.
     pub warnings: Vec<String>,
 }
@@ -70,8 +72,38 @@ pub fn detect_install(install: &InstallDeps) -> Result<DetectedInstall, AppError
         exe,
         checkout,
         main_checkout,
+        build: install.build.clone(),
         warnings,
     })
+}
+
+impl DetectedInstall {
+    /// Whether the binary is a build of its local checkout as it is now.
+    pub fn is_current(&self) -> bool {
+        self.checkout
+            .as_ref()
+            .is_some_and(|c| self.build.is_of(c.head.as_deref(), c.dirty))
+    }
+
+    /// The branch and the commit of the local checkout, and the commit of the binary when
+    /// it is another: `develop a1b2c3d, dirty; installed 9f02ab1`.
+    fn local_note(&self) -> Option<String> {
+        let info = self.checkout.as_ref()?;
+        let head: String = info.head.as_ref()?.chars().take(7).collect();
+        let branch = info.branch.as_deref().unwrap_or("detached");
+        let mut note = format!("{branch} {head}");
+        if info.dirty {
+            note.push_str(", dirty");
+        }
+        match self.build.commit() {
+            Some(commit) if !self.is_current() => {
+                note.push_str("; installed ");
+                note.push_str(&commit);
+            }
+            _ => {}
+        }
+        Some(note)
+    }
 }
 
 /// The primary checkout that `info` belongs to.
@@ -86,15 +118,7 @@ fn main_of(info: &CheckoutInfo) -> Option<PathBuf> {
 pub fn install_line(d: &DetectedInstall) -> String {
     match &d.source {
         InstallSource::LocalPath { checkout } => {
-            let mut notes = Vec::new();
-            if let Some(info) = &d.checkout {
-                if let Some(head) = &info.head {
-                    notes.push(head.chars().take(7).collect::<String>());
-                }
-                if info.dirty {
-                    notes.push("dirty".to_owned());
-                }
-            }
+            let notes: Vec<String> = d.local_note().into_iter().collect();
             with_notes(format!("local checkout {}", checkout.display()), &notes)
         }
         InstallSource::Release { version, receipt } => {
@@ -279,6 +303,10 @@ mod tests {
             exe: "/usr/bin/timeshare".into(),
             checkout,
             main_checkout: None,
+            build: BuildInfo {
+                sha: Some("a1b2c3d".into()),
+                ..install_world().build
+            },
             warnings: Vec::new(),
         }
     }
@@ -288,12 +316,26 @@ mod tests {
         let mut info = checkout("/src/ts", true, "/src/ts/.git");
         assert_eq!(
             install_line(&detected(local("/src/ts"), Some(info.clone()))),
-            "local checkout /src/ts (a1b2c3d)"
+            "local checkout /src/ts (main a1b2c3d)"
         );
         info.dirty = true;
         assert_eq!(
             install_line(&detected(local("/src/ts"), Some(info.clone()))),
-            "local checkout /src/ts (a1b2c3d, dirty)"
+            "local checkout /src/ts (main a1b2c3d, dirty; installed a1b2c3d)"
+        );
+        let mut found = detected(local("/src/ts"), Some(info.clone()));
+        found.build.sha = Some("9f02ab1".into());
+        assert_eq!(
+            install_line(&found),
+            "local checkout /src/ts (main a1b2c3d, dirty; installed 9f02ab1)"
+        );
+        info.branch = None;
+        info.dirty = false;
+        let found = detected(local("/src/ts"), Some(info.clone()));
+        assert!(found.is_current());
+        assert_eq!(
+            install_line(&found),
+            "local checkout /src/ts (detached a1b2c3d)"
         );
         info.head = None;
         info.dirty = false;

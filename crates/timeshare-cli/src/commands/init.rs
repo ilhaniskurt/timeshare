@@ -1,6 +1,6 @@
 //! `timeshare init`: writes a commented `timeshare.toml` template in the current directory.
 
-use super::Ctx;
+use super::{Ctx, rich};
 use crate::output::Done;
 use serde::Serialize;
 use std::fs::OpenOptions;
@@ -51,12 +51,12 @@ env = { API_URL = "{services.api.url}" }   # templates name other services' valu
 runtime = "command"
 cmd = ["python3", "-m", "http.server", "{port}"]   # argv, no shell; {port} is the port
 
-# Profiles for `timeshare dev`.
-[profiles.default]          # `timeshare dev`
+# Profiles for `timeshare dev up`.
+[profiles.default]          # `timeshare dev up`
 services = ["api", "web"]
 mode = "here"               # here | auto | shared (same meaning as `up`)
 
-[profiles.front]            # `timeshare dev front`
+[profiles.front]            # `timeshare dev up front`
 services = ["web"]
 mode = "auto"
 "#;
@@ -87,5 +87,9 @@ pub(super) fn run(ctx: &Ctx) -> Done {
             path.display()
         ))),
     };
-    ctx.emit(&result, |v| format!("wrote {}", v.path))
+    ctx.emit_rich(
+        &result,
+        |v| format!("wrote {}", v.path),
+        |v, look| rich::simple::init(&v.path).render(look),
+    )
 }

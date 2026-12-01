@@ -1,6 +1,6 @@
 use super::{FakeClock, lock_of};
 use crate::ports::clock::Clock;
-use crate::ports::logs::LogSink;
+use crate::ports::logs::{LogPart, LogSink};
 use crate::ports::store::StoreError;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -8,11 +8,16 @@ use std::sync::Mutex;
 use timeshare_domain::ids::InstanceId;
 use timeshare_domain::time::Timestamp;
 
+/// The most that one `read_part` returns, as in the file adapter.
+const READ_MAX: usize = 1024 * 1024;
+
 #[derive(Default)]
 struct Logs {
     lines: BTreeMap<InstanceId, Vec<String>>,
     /// The start of a line whose newline is not written yet.
     partial: BTreeMap<InstanceId, String>,
+    /// The rotated copy: the bytes of the log before its last rotation.
+    rotated: BTreeMap<InstanceId, Vec<u8>>,
     mtimes: BTreeMap<InstanceId, Timestamp>,
     rotations: BTreeMap<InstanceId, usize>,
     fail_rotation: Option<StoreError>,
@@ -47,9 +52,12 @@ impl FakeLogs {
         st.partial.entry(id.clone()).or_default().push_str(text);
         st.mtimes.insert(id.clone(), self.clock.now());
     }
-    /// Empties the log, as a rotation leaves a new file.
+    /// Rotates the log as `rotate_if_large` does: the bytes move to the rotated copy
+    /// (which replaces the older one) and the log is empty.
     pub fn rotate(&self, id: &InstanceId) {
+        let old = self.bytes(id);
         let mut st = lock_of(&self.state);
+        st.rotated.insert(id.clone(), old);
         st.lines.insert(id.clone(), Vec::new());
         st.partial.remove(id);
         st.mtimes.insert(id.clone(), self.clock.now());
@@ -94,6 +102,16 @@ impl FakeLogs {
         }
         bytes
     }
+    fn part_bytes(&self, id: &InstanceId, part: LogPart) -> Vec<u8> {
+        match part {
+            LogPart::Current => self.bytes(id),
+            LogPart::Rotated => lock_of(&self.state)
+                .rotated
+                .get(id)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
     /// Whether a log exists for `id`.
     pub fn exists(&self, id: &InstanceId) -> bool {
         lock_of(&self.state).mtimes.contains_key(id)
@@ -120,6 +138,21 @@ impl LogSink for FakeLogs {
     fn end_offset(&self, id: &InstanceId) -> Result<u64, StoreError> {
         Ok(self.bytes(id).len() as u64)
     }
+    fn part_len(&self, id: &InstanceId, part: LogPart) -> Result<u64, StoreError> {
+        Ok(self.part_bytes(id, part).len() as u64)
+    }
+    fn read_part(
+        &self,
+        id: &InstanceId,
+        part: LogPart,
+        offset: u64,
+        max: usize,
+    ) -> Result<Vec<u8>, StoreError> {
+        let bytes = self.part_bytes(id, part);
+        let start = usize::try_from(offset).map_or(bytes.len(), |o| o.min(bytes.len()));
+        let end = start + max.min(READ_MAX).min(bytes.len() - start);
+        Ok(bytes[start..end].to_vec())
+    }
     fn rotate_if_large(&self, id: &InstanceId) -> Result<(), StoreError> {
         let mut st = lock_of(&self.state);
         *st.rotations.entry(id.clone()).or_default() += 1;
@@ -134,6 +167,7 @@ impl LogSink for FakeLogs {
         if st.mtimes.get(id) == Some(&listed_mtime) {
             st.lines.remove(id);
             st.partial.remove(id);
+            st.rotated.remove(id);
             st.mtimes.remove(id);
         }
         Ok(())

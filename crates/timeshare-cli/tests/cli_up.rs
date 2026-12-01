@@ -6,18 +6,22 @@ use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{Command, Output};
 use std::time::Duration;
+use support::detached::{Detached, Mode, Seen};
 use support::{alive, try_wait_for, wait_for};
 use tempfile::TempDir;
-use timeshare_app::ports::store::StateStore;
+use timeshare_app::ports::dev_runs::DevRunStore;
 use timeshare_app::ports::telemetry::TelemetryStore;
-use timeshare_app::testing::TestResult;
+use timeshare_app::testing::{self, TestResult};
+use timeshare_domain::dev_run::{DevRunEnd, DevRunRecord, DevRunStep};
+use timeshare_domain::ids::{ProjectId, ServiceName};
 use timeshare_domain::instance::Instance;
+use timeshare_domain::session::SessionKey;
 use timeshare_domain::telemetry::Tally;
-use timeshare_infra::{JsonStateStore, JsonTelemetryStore};
+use timeshare_domain::time::Timestamp;
+use timeshare_infra::{JsonDevRunStore, JsonTelemetryStore};
 
 const CONFIG: &str = r#"name = "demo"
 
@@ -32,70 +36,70 @@ const WAIT: Duration = Duration::from_secs(20);
 /// Longer than a readiness timeout (30 s) plus the wait of `up` (5 s).
 const RUN_WAIT: Duration = Duration::from_secs(60);
 
-/// `python3 -c DETACH <dir> <argv…>`: forks, and the parent exits at once. The child
-/// waits until it is re-parented, runs argv with stdout and stderr in `<dir>`, then
-/// writes the exit code to `<dir>/code`. A test run under Claude Code would otherwise
-/// give every call the same anchor (the `claude` ancestor), so that two sessions would
-/// be one.
-const DETACH: &str = r#"
-import os, subprocess, sys, time
-d, argv = sys.argv[1], sys.argv[2:]
-parent = os.getpid()
-if os.fork():
-    os._exit(0)
-while os.getppid() == parent:
-    time.sleep(0.005)
-with open(d + "/stdout", "wb") as o, open(d + "/stderr", "wb") as e:
-    rc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=o, stderr=e).returncode
-with open(d + "/code.tmp", "w") as c:
-    c.write(str(rc))
-os.rename(d + "/code.tmp", d + "/code")
-"#;
-
-/// A state dir, a git repo with the config, and a port range of its own. Dropping it
-/// force-stops `api`, waits for the instance file to go, and checks that no python
-/// server of this test is left (also when the test panicked).
+/// A state dir, a git repo with the config, and a port range of its own (see
+/// [`Detached`]; dropping it force-stops `api` and checks that no server is left).
 struct World {
-    state: TempDir,
-    repo: TempDir,
-    home: TempDir,
-    ports: support::PortRange,
+    inner: Detached,
+}
+
+impl std::ops::Deref for World {
+    type Target = Detached;
+
+    fn deref(&self) -> &Detached {
+        &self.inner
+    }
 }
 
 impl World {
     #[track_caller]
     fn new() -> TestResult<Self> {
-        let test = std::thread::current().name().unwrap_or("main").to_owned();
         Ok(Self {
-            state: TempDir::new()?,
-            repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), CONFIG)?))?,
-            home: TempDir::new()?,
-            ports: support::port_range(&test)?,
+            inner: Detached::new(CONFIG, &["http.server"])?,
         })
     }
 
     /// The binary as agent `session`, with a clean environment. It runs detached (see
-    /// [`DETACH`]), so that a `claude` process above the test run is not its anchor.
+    /// `support::detached`), so that a `claude` process above the test run is not its
+    /// anchor.
     fn cmd(&self, session: &str, args: &[&str], out: &Path) -> Command {
-        let mut cmd = support::launch(
-            "python3",
-            self.home.path(),
-            self.state.path(),
-            self.repo.path(),
-            &support::host_path(),
-        );
-        cmd.args(["-I", "-c", DETACH])
-            .arg(out)
-            .arg(support::BIN)
-            .args(args)
-            .env(
-                "TIMESHARE_PORT_RANGE",
-                format!("{}-{}", self.ports.first, self.ports.last),
-            )
-            .env("TIMESHARE_HOLDER_CHECK_MS", "200")
-            .env("TIMESHARE_STOP_GRACE_MS", "1000")
-            .env("TIMESHARE_SESSION", session);
+        let mut cmd = self.inner.command(Mode::Plain, args, out);
+        cmd.env("TIMESHARE_SESSION", session);
         cmd
+    }
+
+    /// Runs the command as a human and waits for it.
+    #[track_caller]
+    fn run_human(&self, args: &[&str]) -> TestResult<Output> {
+        Ok(self
+            .try_run_human(args)
+            .ok_or_else(|| format!("{args:?} did not finish"))?)
+    }
+
+    /// `None` when the launcher failed or the command did not finish in time.
+    fn try_run_human(&self, args: &[&str]) -> Option<Output> {
+        self.inner.try_run(None, args)
+    }
+
+    /// Writes the record of an unstarted dev run of the default profile in `cwd`.
+    #[track_caller]
+    fn put_dev_run(&self, id: &str, cwd: &Path) -> TestResult<DevRunRecord> {
+        let root = fs::canonicalize(cwd)?;
+        let project = ProjectId::derive("demo", &fs::canonicalize(root.join(".git"))?);
+        let record = DevRunRecord {
+            checkout: root.clone(),
+            cwd: root,
+            requested: vec![ServiceName("api".into())],
+            ..testing::dev_run(id, &project.0, Timestamp(1))
+        };
+        JsonDevRunStore::new(self.state.path().to_path_buf()).put(&record)?;
+        Ok(record)
+    }
+
+    #[track_caller]
+    fn dev_run(&self, run: &DevRunRecord) -> TestResult<DevRunRecord> {
+        Ok(JsonDevRunStore::new(self.state.path().to_path_buf())
+            .get(&run.project, &run.id)?
+            .ok_or("the dev run has no record")?)
     }
 
     #[track_caller]
@@ -134,18 +138,6 @@ impl World {
     }
 
     #[track_caller]
-    fn instances(&self) -> TestResult<Vec<Instance>> {
-        Ok(JsonStateStore::new(self.state.path().to_path_buf()).instances()?)
-    }
-
-    /// The instances, or none when the store cannot be read: `Drop` must not panic.
-    fn stored(&self) -> Vec<Instance> {
-        JsonStateStore::new(self.state.path().to_path_buf())
-            .instances()
-            .unwrap_or_default()
-    }
-
-    #[track_caller]
     fn api(&self) -> TestResult<Instance> {
         let mut all = self.instances()?;
         assert_eq!(all.len(), 1, "{all:?}");
@@ -162,82 +154,16 @@ impl World {
             .to_owned())
     }
 
-    /// Pids of the python servers of this test: on a port of its range, and with its
-    /// state dir in the environment.
+    /// Pids of the python servers of this test.
     fn servers(&self) -> Vec<u32> {
-        let marker = format!("TIMESHARE_STATE_DIR={}", self.state.path().display());
-        let mut found = Vec::new();
-        let Ok(proc) = fs::read_dir("/proc") else {
-            return found;
-        };
-        for entry in proc.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let argv: Vec<String> = raw
-                .split(|b| *b == 0)
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect();
-            let ours = argv.iter().any(|a| a == "http.server")
-                && argv.iter().any(|a| {
-                    a.parse::<u16>()
-                        .is_ok_and(|p| (self.ports.first..=self.ports.last).contains(&p))
-                });
-            let ours = ours
-                && fs::read(entry.path().join("environ"))
-                    .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == marker.as_bytes()));
-            if ours && alive(pid) {
-                found.push(pid);
-            }
-        }
-        found
+        self.inner.servers().iter().map(Seen::pid).collect()
     }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let supervisors: Vec<u32> = self
-            .stored()
-            .iter()
-            .filter_map(|i| i.supervisor.as_ref().map(|s| s.pid))
-            .collect();
-        let _ = self.try_run("sess-ab12", &["stop", "api", "--force"]);
-        let gone = wait_until(|| self.stored().is_empty());
-        let servers = wait_for_servers_to_end(self);
-        // Never leak processes, whatever the assertions say.
-        for pid in servers.iter().chain(&supervisors).filter(|p| alive(**p)) {
-            if let Err(e) = Command::new("kill").args(["-9", &pid.to_string()]).status() {
-                eprintln!("kill -9 {pid}: {e}");
-            }
-        }
-        if !std::thread::panicking() {
-            assert!(gone, "the instance file is still there");
-            assert!(servers.is_empty(), "python servers left: {servers:?}");
-        }
-    }
-}
-
-fn wait_for_servers_to_end(world: &World) -> Vec<u32> {
-    wait_until(|| world.servers().is_empty());
-    world.servers()
 }
 
 /// The output of a command that [`World::start`] started. `None` when it does not finish
 /// in time.
 fn finish(dir: &TempDir) -> Option<Output> {
-    let code = dir.path().join("code");
-    if !wait_for(RUN_WAIT, || code.exists()) {
-        return None;
-    }
-    let code: i32 = fs::read_to_string(code).ok()?.trim().parse().ok()?;
-    Some(Output {
-        status: ExitStatus::from_raw(code << 8),
-        stdout: fs::read(dir.path().join("stdout")).ok()?,
-        stderr: fs::read(dir.path().join("stderr")).ok()?,
-    })
+    support::detached::finish(dir.path(), RUN_WAIT)
 }
 
 fn wait_until(f: impl FnMut() -> bool) -> bool {
@@ -262,6 +188,14 @@ fn answers(port: u16) -> bool {
     }
     let mut buf = [0u8; 12];
     s.read_exact(&mut buf).is_ok() && buf.starts_with(b"HTTP/1.")
+}
+
+/// The child of `inst` as the store recorded it.
+#[track_caller]
+fn recorded_child(inst: &Instance) -> TestResult<Seen> {
+    Ok(Seen::from_identity(
+        inst.child.clone().ok_or("a child is recorded")?,
+    ))
 }
 
 #[track_caller]
@@ -415,10 +349,7 @@ fn crash_is_reported_and_next_up_restarts_in_place() -> TestResult {
     let world = World::new()?;
     world.ok("sess-ab12", &["up", "api"])?;
     let before = world.api()?;
-    let killed = Command::new("kill")
-        .args(["-9", &child_pid(&before)?.to_string()])
-        .status()?;
-    assert!(killed.success());
+    assert!(recorded_child(&before)?.signal("KILL", false)?);
     assert!(
         try_wait_until(|| Ok(world.ls_state()? == "crashed"))?,
         "ls shows crashed"
@@ -470,17 +401,12 @@ fn early_sigusr1_does_not_kill_the_supervisor() -> TestResult {
     // Signal the supervisor as soon as `up` records it, before it can be ready.
     let mut supervisor = None;
     assert!(try_wait_for(RUN_WAIT, || {
-        supervisor = world
-            .instances()?
-            .iter()
-            .find_map(|i| i.supervisor.as_ref().map(|s| s.pid));
+        supervisor = world.instances()?.iter().find_map(|i| i.supervisor.clone());
         Ok(supervisor.is_some())
     })?);
-    let supervisor = supervisor.ok_or("no supervisor is recorded")?;
-    let sent = Command::new("kill")
-        .args(["-USR1", &supervisor.to_string()])
-        .status()?;
-    assert!(sent.success());
+    let seen = Seen::from_identity(supervisor.ok_or("no supervisor is recorded")?);
+    assert!(seen.signal("USR1", false)?);
+    let supervisor = seen.pid();
 
     let out = finish(&up).ok_or("up finishes")?;
     assert_eq!(
@@ -519,16 +445,10 @@ fn sigterm_to_supervisor_stops_the_instance() -> TestResult {
     let world = World::new()?;
     world.ok("sess-ab12", &["up", "api"])?;
     let api = world.api()?;
-    let supervisor = api
-        .supervisor
-        .as_ref()
-        .ok_or("no supervisor is recorded")?
-        .pid;
+    let seen = Seen::from_identity(api.supervisor.clone().ok_or("no supervisor is recorded")?);
+    let supervisor = seen.pid();
 
-    let sent = Command::new("kill")
-        .args(["-TERM", &supervisor.to_string()])
-        .status()?;
-    assert!(sent.success());
+    assert!(seen.signal("TERM", false)?);
     assert!(try_wait_until(|| Ok(world.instances()?.is_empty()))?);
     assert!(try_wait_until(|| Ok(!alive(child_pid(&api)?)))?);
     assert!(wait_until(|| !alive(supervisor)));
@@ -563,5 +483,97 @@ fn shim_guard_variable_does_not_reach_the_supervisor_or_service() -> TestResult 
             .any(|var| var.starts_with(b"TIMESHARE_SHIM_ACTIVE="));
         assert!(!has, "pid {pid} inherited TIMESHARE_SHIM_ACTIVE");
     }
+    Ok(())
+}
+
+/// The starter on its own: the test writes the record that `dev up` writes.
+#[test]
+fn dev_run_starter_runs_the_profile_and_the_human_holds_the_claim() -> TestResult {
+    let world = World::new()?;
+    let run = world.put_dev_run("run-1", world.repo.path())?;
+
+    let out = world.run_human(&["__dev-up", &run.project.0, &run.id.0])?;
+
+    assert_eq!(out.status.code(), Some(0), "{}", support::show(&out));
+    let record = world.dev_run(&run)?;
+    assert!(record.starter.is_some(), "{record:?}");
+    assert!(
+        matches!(record.end, Some((_, DevRunEnd::Succeeded))),
+        "{record:?}"
+    );
+    assert!(
+        record
+            .history
+            .iter()
+            .any(|line| matches!(line.step, DevRunStep::Ready { .. })),
+        "{record:?}"
+    );
+    let api = world.api()?;
+    assert!(
+        api.holders
+            .iter()
+            .any(|claim| matches!(claim.session, SessionKey::Human { .. })),
+        "{:?}",
+        api.holders
+    );
+    assert_eq!(world.ls_state()?, "ready");
+    Ok(())
+}
+
+#[test]
+fn dev_run_starter_in_an_agent_session_is_refused_and_leaves_the_record_alone() -> TestResult {
+    let world = World::new()?;
+    let run = world.put_dev_run("run-1", world.repo.path())?;
+    let before = world.dev_run(&run)?;
+    let dir = TempDir::new_in(world.home.path())?;
+    let launched = world
+        .cmd(
+            "sess-ab12",
+            &["__dev-up", &run.project.0, &run.id.0],
+            dir.path(),
+        )
+        .status()?;
+    assert!(launched.success());
+
+    let out = finish(&dir).ok_or("__dev-up did not finish")?;
+
+    assert_eq!(out.status.code(), Some(16), "{}", support::show(&out));
+    assert_eq!(world.dev_run(&run)?, before);
+    assert_eq!(world.instances()?.len(), 0, "no instance was started");
+    Ok(())
+}
+
+#[test]
+fn dev_run_starter_refuses_a_run_that_has_ended_and_leaves_the_record_alone() -> TestResult {
+    let world = World::new()?;
+    let mut run = world.put_dev_run("run-1", world.repo.path())?;
+    run.end = Some((Timestamp(2), DevRunEnd::Cancelled));
+    JsonDevRunStore::new(world.state.path().to_path_buf()).put(&run)?;
+
+    let out = world.run_human(&["__dev-up", &run.project.0, &run.id.0])?;
+
+    assert_eq!(out.status.code(), Some(2), "{}", support::show(&out));
+    assert_eq!(world.dev_run(&run)?, run);
+    assert_eq!(world.instances()?.len(), 0, "no instance was started");
+    Ok(())
+}
+
+#[test]
+fn dev_run_starter_without_a_config_fails_the_run_with_exit_3() -> TestResult {
+    let world = World::new()?;
+    let run = world.put_dev_run("run-1", world.repo.path())?;
+    fs::remove_file(world.repo.path().join("timeshare.toml"))?;
+
+    let out = world.run_human(&["__dev-up", &run.project.0, &run.id.0])?;
+
+    assert_eq!(out.status.code(), Some(3), "{}", support::show(&out));
+    let Some((_, DevRunEnd::Failed(failure))) = world.dev_run(&run)?.end else {
+        return Err("the run did not fail".into());
+    };
+    assert_eq!(
+        (failure.code.as_str(), failure.exit_code),
+        ("config_error", 3)
+    );
+    assert!(failure.message.contains("timeshare.toml"), "{failure:?}");
     Ok(())
 }

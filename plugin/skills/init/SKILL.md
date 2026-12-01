@@ -149,7 +149,7 @@ service's `env` with `{services.api.url}`. Make the change only if the user asks
 
 ## Profiles
 
-`[profiles.<name>]` lists services for the developer command `timeshare dev`. Add
+`[profiles.<name>]` lists services for the developer commands `timeshare dev up` and `timeshare dev down`. Add
 `[profiles.default]` with the services a developer usually runs together (often all of
 them) and `mode = "here"`. Add more profiles only when the user asks or the launch scripts
 show distinct sets (e.g. `front` for the frontend alone).

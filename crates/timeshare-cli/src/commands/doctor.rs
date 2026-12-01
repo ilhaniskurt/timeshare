@@ -1,8 +1,9 @@
 //! `timeshare doctor`.
 
-use super::{Call, Ctx, warning_lines};
+use super::{Call, Ctx, rich, warning_lines};
 use crate::compose::{EnvSnapshot, install_deps};
 use crate::output::Done;
+use crate::term::live::wait;
 use serde::Serialize;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::IdSourceKind;
@@ -11,40 +12,44 @@ use timeshare_app::usecases::doctor::{ConfigStatus, DoctorReport, doctor};
 /// `doctor` as JSON.
 #[derive(Serialize)]
 pub(crate) struct DoctorView {
-    identity: Option<IdentityView>,
-    identity_error: Option<String>,
-    state_dir: String,
-    config: Option<String>,
-    config_error: Option<String>,
-    ports: Vec<PortView>,
-    platform: String,
-    install: Option<String>,
-    install_error: Option<String>,
-    binary: String,
-    state_schema: u32,
+    pub(super) identity: Option<IdentityView>,
+    pub(super) identity_error: Option<String>,
+    pub(super) state_dir: String,
+    pub(super) config: Option<String>,
+    pub(super) config_error: Option<String>,
+    /// True when `config_error` is a `timeshare.toml` that does not load, not a missing one.
+    /// It is not in the JSON.
+    #[serde(skip)]
+    pub(super) config_invalid: bool,
+    pub(super) ports: Vec<PortView>,
+    pub(super) platform: String,
+    pub(super) install: Option<String>,
+    pub(super) install_error: Option<String>,
+    pub(super) binary: String,
+    pub(super) state_schema: u32,
     /// The global limit; `null` is no limit.
-    max_instances: Option<u32>,
-    telemetry: TelemetryView,
-    warnings: Vec<String>,
+    pub(super) max_instances: Option<u32>,
+    pub(super) telemetry: TelemetryView,
+    pub(super) warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct TelemetryView {
-    enabled: bool,
-    dir: Option<String>,
+pub(super) struct TelemetryView {
+    pub(super) enabled: bool,
+    pub(super) dir: Option<String>,
 }
 
 #[derive(Serialize)]
-struct IdentityView {
-    session_id: String,
-    source: &'static str,
+pub(super) struct IdentityView {
+    pub(super) session_id: String,
+    pub(super) source: &'static str,
 }
 
 #[derive(Serialize)]
-struct PortView {
-    service: String,
-    port: u16,
-    status: String,
+pub(super) struct PortView {
+    pub(super) service: String,
+    pub(super) port: u16,
+    pub(super) status: String,
 }
 
 /// How doctor names an id source.
@@ -72,6 +77,7 @@ impl From<DoctorReport> for DoctorView {
             ),
             Err(e) => (None, Some(e)),
         };
+        let config_invalid = matches!(r.config, ConfigStatus::Invalid(_));
         let (config, config_error) = match r.config {
             ConfigStatus::Loaded(summary) => (Some(summary), None),
             ConfigStatus::Missing(why) => (None, Some(why)),
@@ -87,6 +93,7 @@ impl From<DoctorReport> for DoctorView {
             state_dir: r.state_dir.display().to_string(),
             config,
             config_error,
+            config_invalid,
             ports: r
                 .ports
                 .into_iter()
@@ -114,9 +121,13 @@ impl From<DoctorReport> for DoctorView {
 /// Exits 3 (`config_error`) when a `timeshare.toml` exists but does not load. A missing
 /// file is not a failure: doctor also checks the identity outside a project.
 pub(crate) fn run(ctx: &Ctx) -> Done {
-    match view(&ctx.call()) {
-        (view, None) => ctx.emit(&Ok::<_, AppError>(view), human),
-        (view, Some(err)) => ctx.emit_failed_report(&view, &err, human),
+    match wait(&ctx.screen.err, "Checking", || view(&ctx.call())) {
+        (view, None) => ctx.emit_rich(&Ok::<_, AppError>(view), human, |v, look| {
+            rich::doctor::block(v, look.width).render(look)
+        }),
+        (view, Some(err)) => ctx.emit_failed_report_rich(&view, &err, human, |v, look| {
+            rich::doctor::block(v, look.width).render(look)
+        }),
     }
 }
 

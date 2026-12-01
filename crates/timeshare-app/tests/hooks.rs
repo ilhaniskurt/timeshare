@@ -3,13 +3,16 @@
 
 mod common;
 
-use common::{MAIN, identity, project, running, stored_opt, svc, world};
+use common::{MAIN, WT, identity, project, running, stored_opt, svc, world};
+use std::path::Path;
 use std::time::Duration;
 use timeshare_app::ports::config::ConfigError;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind, IdentityError};
 use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{self, TestResult, World};
-use timeshare_app::usecases::activity::{ActivityKind, record_activity};
+use timeshare_app::usecases::activity::{
+    ActivityKind, record_activity, record_work_dir, track_activity,
+};
 use timeshare_app::usecases::guard::guard_command;
 use timeshare_app::usecases::session_hooks::{EndReason, session_end, session_start};
 use timeshare_domain::claim::Claim;
@@ -98,7 +101,7 @@ fn activity_without_session_writes_nothing() -> TestResult {
     let _held = deps.lock.sessions()?;
 
     for kind in [ActivityKind::Active, ActivityKind::Idle] {
-        assert_eq!(record_activity(&deps, &hint(), kind), Ok(None));
+        assert_eq!(record_activity(&deps, &hint(), kind, None), Ok(None));
     }
 
     assert_eq!(world.store().sessions()?, Vec::<Session>::new());
@@ -125,20 +128,20 @@ fn stop_marks_idle_prompt_marks_active() -> TestResult {
     world.clock().advance(5 * MIN);
     let idle_at = deps.clock.now();
     assert_eq!(
-        record_activity(&deps, &hint(), ActivityKind::Idle),
+        record_activity(&deps, &hint(), ActivityKind::Idle, None),
         Ok(None)
     );
     assert_eq!(session(&world)?.activity, Activity::Idle { since: idle_at });
 
     // A second Stop keeps the first idle time.
     world.clock().advance(MIN);
-    record_activity(&deps, &hint(), ActivityKind::Idle)?;
+    record_activity(&deps, &hint(), ActivityKind::Idle, None)?;
     assert_eq!(session(&world)?.activity, Activity::Idle { since: idle_at });
 
     world.clock().advance(MIN);
     let active_at = deps.clock.now();
     assert_eq!(
-        record_activity(&deps, &hint(), ActivityKind::Active),
+        record_activity(&deps, &hint(), ActivityKind::Active, None),
         Ok(None),
         "a session that was not parked gets no message"
     );
@@ -160,7 +163,7 @@ fn activity_refreshes_the_session_id_of_an_anchor() -> TestResult {
     )?;
     set_caller(&world, "after-clear");
 
-    record_activity(&world.deps(), &hint(), ActivityKind::Active)?;
+    record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
 
     let after = session(&world)?;
     assert_eq!(after.session_id, SessionId("after-clear".into()));
@@ -180,7 +183,7 @@ fn parked_session_revived_message() -> TestResult {
     let before = world.store().instances()?;
     world.store().require_project_lock(world.lock());
 
-    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active)?;
+    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
 
     assert_eq!(
         message.as_deref(),
@@ -195,7 +198,7 @@ fn parked_session_revived_message() -> TestResult {
 
     // Now Live: the next prompt says nothing.
     assert_eq!(
-        record_activity(&world.deps(), &hint(), ActivityKind::Active),
+        record_activity(&world.deps(), &hint(), ActivityKind::Active, None),
         Ok(None)
     );
     Ok(())
@@ -213,7 +216,7 @@ fn parked_with_stopped_instance_tells_to_up() -> TestResult {
     let mut api = running(&world, "api", MAIN, 200)?;
     claim(&world, &mut api)?;
 
-    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active)?;
+    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
 
     assert_eq!(
         message.as_deref(),
@@ -230,7 +233,7 @@ fn parked_with_crashed_instance_says_crashed() -> TestResult {
     web.state = InstanceState::Crashed;
     claim(&world, &mut web)?;
 
-    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active)?;
+    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
 
     assert_eq!(
         message.as_deref(),
@@ -249,7 +252,7 @@ fn parked_with_stopping_instance_says_stopping() -> TestResult {
     };
     claim(&world, &mut web)?;
 
-    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active)?;
+    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
 
     assert_eq!(
         message.as_deref(),
@@ -269,7 +272,7 @@ fn parked_with_starting_or_restarting_instance_says_revived() -> TestResult {
     api.state = InstanceState::Restarting;
     claim(&world, &mut api)?;
 
-    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active)?;
+    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
 
     assert_eq!(
         message.as_deref(),
@@ -291,7 +294,7 @@ fn idle_after_idle_writes_nothing() -> TestResult {
     let puts = world.store().session_puts();
     world.clock().advance(MIN);
 
-    record_activity(&world.deps(), &hint(), ActivityKind::Idle)?;
+    record_activity(&world.deps(), &hint(), ActivityKind::Idle, None)?;
 
     assert_eq!(world.store().session_puts(), puts);
     Ok(())
@@ -314,7 +317,7 @@ fn parked_session_without_claims_gets_no_message() -> TestResult {
     world.store().put_instance(&web)?;
 
     assert_eq!(
-        record_activity(&world.deps(), &hint(), ActivityKind::Active),
+        record_activity(&world.deps(), &hint(), ActivityKind::Active, None),
         Ok(None)
     );
     Ok(())
@@ -453,6 +456,155 @@ fn session_start_registers_anchor_mapping() -> TestResult {
     assert_eq!(sessions[0].key, key());
     assert_eq!(sessions[0].session_id, SessionId("sess-b".into()));
     assert!(!world.lock().sessions_held());
+    Ok(())
+}
+
+#[test]
+fn session_start_records_cwd() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    set_caller(&world, "sess-a");
+    world.store().require_project_lock(world.lock());
+
+    session_start(&world.deps(), MAIN.as_ref(), &hint())?;
+
+    assert_eq!(session(&world)?.cwd.as_deref(), Some(Path::new(MAIN)));
+    Ok(())
+}
+
+#[test]
+fn a_changed_cwd_is_written_within_the_refresh_window() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let deps = world.deps();
+    let active = Activity::Active {
+        since: deps.clock.now(),
+    };
+    put_session(&world, "s-1", active)?;
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+    let puts = world.store().session_puts();
+
+    world.clock().advance(Duration::from_secs(1));
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+    assert_eq!(world.store().session_puts(), puts, "same cwd: no write");
+
+    world.clock().advance(Duration::from_secs(1));
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(WT.as_ref()))?;
+    assert_eq!(world.store().session_puts(), puts + 1, "new cwd: written");
+    assert_eq!(session(&world)?.cwd.as_deref(), Some(Path::new(WT)));
+    Ok(())
+}
+
+#[test]
+fn hook_without_cwd_keeps_the_dir() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let deps = world.deps();
+    let active = Activity::Active {
+        since: deps.clock.now(),
+    };
+    put_session(&world, "s-1", active)?;
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+
+    world.clock().advance(MIN);
+    track_activity(&deps, &hint(), ActivityKind::Active, None)?;
+    track_activity(&deps, &hint(), ActivityKind::Idle, None)?;
+
+    assert_eq!(session(&world)?.cwd.as_deref(), Some(Path::new(MAIN)));
+    Ok(())
+}
+
+#[test]
+fn record_work_dir_wins_over_the_hook_cwd() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let deps = world.deps();
+    let active = Activity::Active {
+        since: deps.clock.now(),
+    };
+    put_session(&world, "s-1", active)?;
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+
+    record_work_dir(&deps, &hint(), WT.as_ref())?;
+    world.clock().advance(MIN);
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+    assert_eq!(session(&world)?.working_dir(), Some(Path::new(WT)));
+
+    track_activity(
+        &deps,
+        &hint(),
+        ActivityKind::Active,
+        Some("/w/other".as_ref()),
+    )?;
+    assert_eq!(
+        session(&world)?.working_dir(),
+        Some(Path::new("/w/other")),
+        "another hook cwd ends the work dir"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_first_hook_cwd_keeps_the_work_dir_of_up() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let deps = world.deps();
+    let active = Activity::Active {
+        since: deps.clock.now(),
+    };
+    put_session(&world, "s-1", active)?;
+    assert_eq!(session(&world)?.cwd, None);
+
+    record_work_dir(&deps, &hint(), WT.as_ref())?;
+    world.clock().advance(MIN);
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+
+    let stored = session(&world)?;
+    assert_eq!(stored.cwd.as_deref(), Some(Path::new(MAIN)));
+    assert_eq!(stored.working_dir(), Some(Path::new(WT)));
+    Ok(())
+}
+
+#[test]
+fn record_work_dir_never_creates_a_session() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    set_caller(&world, "s-1");
+
+    record_work_dir(&world.deps(), &hint(), WT.as_ref())?;
+
+    assert_eq!(world.store().sessions()?, Vec::<Session>::new());
+    Ok(())
+}
+
+#[test]
+fn start_starts_the_dir_over_inside_the_refresh_window() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let deps = world.deps();
+    let active = Activity::Active {
+        since: deps.clock.now(),
+    };
+    put_session(&world, "s-1", active)?;
+    track_activity(&deps, &hint(), ActivityKind::Active, Some(MAIN.as_ref()))?;
+    record_work_dir(&deps, &hint(), WT.as_ref())?;
+    let puts = world.store().session_puts();
+
+    track_activity(&deps, &hint(), ActivityKind::Start, Some(MAIN.as_ref()))?;
+
+    let stored = session(&world)?;
+    assert_eq!(stored.working_dir(), Some(Path::new(MAIN)), "{stored:?}");
+    assert_eq!(world.store().session_puts(), puts + 1);
+    Ok(())
+}
+
+#[test]
+fn start_never_creates_a_session() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    set_caller(&world, "s-1");
+
+    let tracked = track_activity(
+        &world.deps(),
+        &hint(),
+        ActivityKind::Start,
+        Some(MAIN.as_ref()),
+    )?;
+
+    assert_eq!(tracked, None);
+    assert_eq!(world.store().sessions()?, Vec::<Session>::new());
     Ok(())
 }
 
@@ -641,11 +793,11 @@ fn hooks_without_identity_do_nothing_and_never_fail() -> TestResult {
     let deps = world.deps();
 
     assert_eq!(
-        record_activity(&deps, &hint(), ActivityKind::Active),
+        record_activity(&deps, &hint(), ActivityKind::Active, None),
         Ok(None)
     );
     assert_eq!(
-        record_activity(&deps, &hint(), ActivityKind::Idle),
+        record_activity(&deps, &hint(), ActivityKind::Idle, None),
         Ok(None)
     );
     assert_eq!(session_start(&deps, MAIN.as_ref(), &hint()), Ok(None));
@@ -670,24 +822,24 @@ fn active_within_5_s_of_the_last_touch_writes_nothing() -> TestResult {
     let puts = world.store().session_puts();
 
     world.clock().advance(Duration::from_secs(4));
-    record_activity(&deps, &hint(), ActivityKind::Active)?;
+    record_activity(&deps, &hint(), ActivityKind::Active, None)?;
     assert_eq!(world.store().session_puts(), puts, "fresh: no write");
 
     world.clock().advance(Duration::from_secs(1));
     let at = deps.clock.now();
-    record_activity(&deps, &hint(), ActivityKind::Active)?;
+    record_activity(&deps, &hint(), ActivityKind::Active, None)?;
     assert_eq!(world.store().session_puts(), puts + 1, "5 s old: renewed");
     assert_eq!(session(&world)?.last_command_at, at);
 
     // A new id from the hook is written at once.
     set_caller(&world, "s-2");
     world.clock().advance(Duration::from_secs(1));
-    record_activity(&deps, &hint(), ActivityKind::Active)?;
+    record_activity(&deps, &hint(), ActivityKind::Active, None)?;
     assert_eq!(world.store().session_puts(), puts + 2);
     assert_eq!(session(&world)?.session_id.0, "s-2");
 
     // Idle is always recorded.
-    record_activity(&deps, &hint(), ActivityKind::Idle)?;
+    record_activity(&deps, &hint(), ActivityKind::Idle, None)?;
     assert_eq!(world.store().session_puts(), puts + 3);
     Ok(())
 }

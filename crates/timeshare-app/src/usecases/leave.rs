@@ -18,6 +18,11 @@ pub enum Target {
     Services(Vec<ServiceName>),
     /// Every claim of the caller, in every project.
     All,
+    /// Every claim of the caller in the project with this id, also on a service that the
+    /// config no longer lists. The config is not loaded and `cwd` is not read, so a
+    /// `timeshare.toml` that has changed or broken since the caller read it does not change
+    /// the target.
+    ProjectId(ProjectId),
 }
 
 /// Removes the caller's claims and returns the instances it left. A service the caller
@@ -33,6 +38,10 @@ pub fn leave(
     touch_session(deps, &caller, now)?;
     match target {
         Target::All => leave_all(deps, &caller),
+        Target::ProjectId(project) => {
+            let _lock = deps.lock.project(&project)?;
+            leave_project(deps, &caller, &project, None)
+        }
         Target::Services(names) => {
             let (loaded, project) = load_project(deps, cwd)?;
             // A held service stays leavable after the config stops listing it.

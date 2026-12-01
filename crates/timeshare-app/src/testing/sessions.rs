@@ -43,8 +43,13 @@ impl Default for FakeSessions {
 }
 
 impl SessionResolver for FakeSessions {
-    fn resolve(&self, _: &CallerHint) -> Result<CallerIdentity, IdentityError> {
-        lock_of(&self.caller).clone()
+    /// The set caller, under the label of the hint when it has one, as the real resolver.
+    fn resolve(&self, hint: &CallerHint) -> Result<CallerIdentity, IdentityError> {
+        let mut caller = lock_of(&self.caller).clone()?;
+        if let Some(label) = &hint.label {
+            caller.label.clone_from(label);
+        }
+        Ok(caller)
     }
     fn agent_session_detected(&self) -> bool {
         self.agent_detected.load(Ordering::SeqCst)

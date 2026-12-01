@@ -1,13 +1,18 @@
 //! The Claude Code harness: the plugin is managed through the `claude plugin` commands.
 
-use crate::tool::run_tool;
+use crate::tool::{Tool, run_tool};
+use crate::tree::same_tree;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use timeshare_app::ports::harness::Harness;
-use timeshare_app::ports::install::InstallError;
+use timeshare_app::ports::install::{
+    InstallError, InstallObserver, InstallPhase, InstallProgress, Unobserved,
+};
 use timeshare_domain::install::{HarnessStatus, MarketplaceSource, PluginStep};
 
 const TOOL: &str = "claude";
+/// What Claude Code adds to its copy of a plugin.
+const MARKERS: [&str; 2] = [".in_use", ".orphaned_at"];
 
 /// Installs the plugin into Claude Code with `claude plugin ...`.
 pub struct ClaudeCodeHarness {
@@ -22,6 +27,8 @@ pub struct ClaudeCodeHarness {
 /// The plugin as `claude plugin list` shows it.
 struct InstalledPlugin {
     version: Option<String>,
+    /// Where Claude Code keeps its copy of the files.
+    path: Option<PathBuf>,
 }
 
 impl ClaudeCodeHarness {
@@ -30,9 +37,11 @@ impl ClaudeCodeHarness {
     }
 
     /// Runs `claude args...` and returns its stdout. A failure carries the last stderr lines.
-    fn run(&self, args: &[&str]) -> Result<Vec<u8>, InstallError> {
-        let label = format!("claude {}", args.join(" "));
-        run_tool(TOOL, &self.claude, args, &label, |e| {
+    /// The command line goes to `observer` first.
+    fn run(&self, args: &[&str], observer: &dyn InstallObserver) -> Result<Vec<u8>, InstallError> {
+        let label = format!("{TOOL} {}", args.join(" "));
+        observer.progress(InstallProgress::new(InstallPhase::Plugin).detail(label.clone()));
+        run_tool(&Tool::quiet(TOOL, &self.claude, &label), args, |e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 "claude is not on PATH; install Claude Code first".to_owned()
             } else {
@@ -42,7 +51,7 @@ impl ClaudeCodeHarness {
     }
 
     fn run_json(&self, args: &[&str]) -> Result<Vec<Value>, InstallError> {
-        let out = self.run(args)?;
+        let out = self.run(args, &Unobserved)?;
         let doc: Value = serde_json::from_slice(&out)
             .map_err(|e| InstallError::Parse(format!("claude {}: {e}", args.join(" "))))?;
         let Value::Array(items) = doc else {
@@ -100,6 +109,10 @@ impl ClaudeCodeHarness {
             .find(|p| p.get("id").and_then(Value::as_str) == Some(&id))
             .map(|p| InstalledPlugin {
                 version: p.get("version").and_then(Value::as_str).map(str::to_owned),
+                path: p
+                    .get("installPath")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
             }))
     }
 
@@ -108,45 +121,78 @@ impl ClaudeCodeHarness {
         vec!["plugin".to_owned(), "install".to_owned(), self.plugin_id()]
     }
 
-    fn run_args(&self, args: &[String]) -> Result<(), InstallError> {
+    fn run_args(
+        &self,
+        args: &[String],
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run(&args)?;
+        self.run(&args, observer)?;
         Ok(())
     }
 
-    fn marketplace_add(&self, m: &MarketplaceSource) -> Result<(), InstallError> {
-        self.run_args(&add_args(m))
+    /// The directory of the plugin in the marketplace directory `dir`.
+    fn source_dir(&self, dir: &Path) -> Option<PathBuf> {
+        let text = std::fs::read(dir.join(".claude-plugin/marketplace.json")).ok()?;
+        let doc: Value = serde_json::from_slice(&text).ok()?;
+        let plugins = doc.get("plugins")?.as_array()?;
+        let entry = plugins
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(&self.plugin))?;
+        Some(dir.join(entry.get("source")?.as_str()?))
     }
 
-    fn plugin_install(&self) -> Result<(), InstallError> {
-        self.run_args(&self.install_args())
+    fn marketplace_add(
+        &self,
+        m: &MarketplaceSource,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError> {
+        self.run_args(&add_args(m), observer)
     }
 
-    fn plugin_uninstall(&self) -> Result<(), InstallError> {
-        self.run(&["plugin", "uninstall", &self.plugin_id()])?;
+    fn plugin_install(&self, observer: &dyn InstallObserver) -> Result<(), InstallError> {
+        self.run_args(&self.install_args(), observer)
+    }
+
+    fn plugin_uninstall(&self, observer: &dyn InstallObserver) -> Result<(), InstallError> {
+        self.run(&["plugin", "uninstall", &self.plugin_id()], observer)?;
         Ok(())
     }
 
-    fn marketplace_remove(&self) -> Result<(), InstallError> {
-        self.run(&["plugin", "marketplace", "remove", &self.marketplace])?;
+    fn marketplace_remove(&self, observer: &dyn InstallObserver) -> Result<(), InstallError> {
+        self.run(
+            &["plugin", "marketplace", "remove", &self.marketplace],
+            observer,
+        )?;
         Ok(())
     }
 
-    fn marketplace_update(&self) -> Result<(), InstallError> {
-        self.run(&["plugin", "marketplace", "update", &self.marketplace])?;
+    fn marketplace_update(&self, observer: &dyn InstallObserver) -> Result<(), InstallError> {
+        self.run(
+            &["plugin", "marketplace", "update", &self.marketplace],
+            observer,
+        )?;
         Ok(())
     }
 
     /// The marketplace is pinned to a ref that cannot change in place: `claude` refuses to add
     /// the same marketplace with another ref, so the old one goes first.
-    fn repin(&self, repo: &str, git_ref: &str) -> Result<(), InstallError> {
-        self.plugin_uninstall()?;
-        self.marketplace_remove()?;
-        self.marketplace_add(&MarketplaceSource::GitHub {
-            repo: repo.to_owned(),
-            git_ref: Some(git_ref.to_owned()),
-        })?;
-        self.plugin_install()
+    fn repin(
+        &self,
+        repo: &str,
+        git_ref: &str,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError> {
+        self.plugin_uninstall(observer)?;
+        self.marketplace_remove(observer)?;
+        self.marketplace_add(
+            &MarketplaceSource::GitHub {
+                repo: repo.to_owned(),
+                git_ref: Some(git_ref.to_owned()),
+            },
+            observer,
+        )?;
+        self.plugin_install(observer)
     }
 
     /// The repo and ref to pin the marketplace to, unless it is pinned to that ref now.
@@ -214,47 +260,70 @@ impl Harness for ClaudeCodeHarness {
         })
     }
 
+    fn is_current(&self, m: &MarketplaceSource) -> bool {
+        let MarketplaceSource::Directory(dir) = m else {
+            return false;
+        };
+        let installed = self.plugin_entry().ok().flatten().and_then(|p| p.path);
+        match (self.source_dir(dir), installed) {
+            (Some(source), Some(installed)) => same_tree(&source, &installed, &MARKERS),
+            _ => false,
+        }
+    }
+
     fn install_commands(&self, m: &MarketplaceSource) -> Vec<Vec<String>> {
         vec![command_line(add_args(m)), command_line(self.install_args())]
     }
 
-    fn install(&self, m: &MarketplaceSource) -> Result<(), InstallError> {
-        self.marketplace_add(m)?;
-        self.plugin_install()
+    fn install(
+        &self,
+        m: &MarketplaceSource,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError> {
+        self.marketplace_add(m, observer)?;
+        self.plugin_install(observer)
     }
 
     fn finish_commands(&self) -> Vec<Vec<String>> {
         vec![command_line(self.install_args())]
     }
 
-    fn finish(&self) -> Result<(), InstallError> {
-        self.plugin_install()
+    fn finish(&self, observer: &dyn InstallObserver) -> Result<(), InstallError> {
+        self.plugin_install(observer)
     }
 
-    fn update(&self, m: &MarketplaceSource, step: &PluginStep) -> Result<(), InstallError> {
+    fn update(
+        &self,
+        m: &MarketplaceSource,
+        step: &PluginStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError> {
         match step {
-            PluginStep::Skip | PluginStep::NotSetUp | PluginStep::Unfinished => Ok(()),
+            PluginStep::Current
+            | PluginStep::Skip
+            | PluginStep::NotSetUp
+            | PluginStep::Unfinished => Ok(()),
             PluginStep::Reinstall => {
-                self.marketplace_update()?;
-                self.plugin_uninstall()?;
-                self.plugin_install()
+                self.marketplace_update(observer)?;
+                self.plugin_uninstall(observer)?;
+                self.plugin_install(observer)
             }
             PluginStep::Update { git_ref } => {
                 if let Some((repo, target)) = self.repin_target(m, git_ref.as_deref())? {
-                    return self.repin(repo, target);
+                    return self.repin(repo, target, observer);
                 }
-                self.marketplace_update()?;
-                self.run(&["plugin", "update", &self.plugin_id()])?;
+                self.marketplace_update(observer)?;
+                self.run(&["plugin", "update", &self.plugin_id()], observer)?;
                 Ok(())
             }
         }
     }
 
-    fn remove(&self) -> Result<(), InstallError> {
+    fn remove(&self, observer: &dyn InstallObserver) -> Result<(), InstallError> {
         // A half-finished setup has no plugin: `plugin uninstall` would fail on it.
         if self.plugin_entry()?.is_some() {
-            self.plugin_uninstall()?;
+            self.plugin_uninstall(observer)?;
         }
-        self.marketplace_remove()
+        self.marketplace_remove(observer)
     }
 }

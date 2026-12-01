@@ -3,6 +3,7 @@
 mod cargo;
 mod clock;
 mod config_toml;
+mod dev_runs_json;
 mod events_jsonl;
 mod files;
 mod fingerprint_git;
@@ -19,11 +20,13 @@ mod schema;
 mod store_json;
 mod telemetry_json;
 mod tool;
+mod tree;
 mod user_config;
 
 pub use cargo::{CargoGitUpdater, CargoPathUpdater, CargoProbe, CratesIoUpdater};
 pub use clock::SystemClock;
 pub use config_toml::{CONFIG_FILE, TomlConfigLoader};
+pub use dev_runs_json::JsonDevRunStore;
 pub use events_jsonl::JsonlEventLog;
 pub use files::StdFiles;
 pub use fingerprint_git::GitFingerprinter;

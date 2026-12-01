@@ -3,7 +3,7 @@
 #
 # Usage: loop.sh NAME COUNT TEST_BINARY [TEST_ARGS...]
 #   NAME         label for the logs
-#   TEST_BINARY  the test target name, e.g. cli_up, dev_viewer, e2e_sessions, ports
+#   TEST_BINARY  the test target name, e.g. cli_up, cli_dev, view_pty, e2e_sessions, ports
 #   TEST_ARGS    passed to the binary, e.g. a test name filter and --exact
 #
 # Build the binaries first: cargo build -j 3 --workspace --all-targets

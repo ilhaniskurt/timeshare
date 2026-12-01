@@ -10,13 +10,12 @@ use timeshare_app::ports::harness::HarnessRegistry;
 use timeshare_app::ports::install::{InstallProbe, SourceUpdater};
 use timeshare_app::ports::session::env;
 pub(crate) use timeshare_app::ports::session::{CallerMode, EnvSnapshot};
-use timeshare_app::ports::terminal::Terminal;
 use timeshare_app::telemetry::Telemetry;
 use timeshare_infra::{
     CargoGitUpdater, CargoPathUpdater, CargoProbe, ClaudeCodeHarness, CratesIoUpdater, FileLogSink,
-    GitCli, GitFingerprinter, HttpReadiness, JsonStateStore, JsonTelemetryStore, JsonlEventLog,
-    SchemaPolicy, SelectingFingerprinter, StdFiles, SystemClock, TomlConfigLoader, UuidIds,
-    WalkFingerprinter, load_settings,
+    GitCli, GitFingerprinter, HttpReadiness, JsonDevRunStore, JsonStateStore, JsonTelemetryStore,
+    JsonlEventLog, SchemaPolicy, SelectingFingerprinter, StdFiles, SystemClock, TomlConfigLoader,
+    UuidIds, WalkFingerprinter, load_settings,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -74,6 +73,7 @@ pub(crate) fn deps_with(env: &EnvSnapshot, mode: CallerMode, policy: SchemaPolic
         )),
         git,
         store,
+        dev_runs: Arc::new(JsonDevRunStore::new(root.clone())),
         events: Arc::new(JsonlEventLog::new(root.clone())),
         lock: platform.lock,
         spawner: platform.spawner,
@@ -161,11 +161,6 @@ pub(crate) fn state_dir(env: &EnvSnapshot) -> PathBuf {
     platform::user_paths(env).state_home.join("timeshare")
 }
 
-/// The terminal of this process, for the `dev` viewer.
-pub(crate) fn terminal() -> Box<dyn Terminal> {
-    platform::terminal()
-}
-
 #[cfg(target_os = "linux")]
 mod platform {
     use std::path::PathBuf;
@@ -177,7 +172,6 @@ mod platform {
     use timeshare_app::ports::session::{CallerMode, EnvSnapshot, SessionResolver};
     use timeshare_app::ports::store::StateStore;
     use timeshare_app::ports::telemetry::ResourceProbe;
-    use timeshare_app::ports::terminal::Terminal;
     use timeshare_platform_linux::identity::LinuxIdentityProbe;
     use timeshare_platform_linux::install::ProcSelfExe;
     use timeshare_platform_linux::lock::FlockLock;
@@ -186,13 +180,8 @@ mod platform {
     use timeshare_platform_linux::session::LinuxSessionResolver;
     use timeshare_platform_linux::signal::LinuxSignaller;
     use timeshare_platform_linux::spawn::LinuxSpawner;
-    use timeshare_platform_linux::terminal::LinuxTerminal;
 
     pub(super) const NAME: &str = "linux";
-
-    pub(super) fn terminal() -> Box<dyn Terminal> {
-        Box::new(LinuxTerminal::new())
-    }
 
     pub(super) fn current_exe() -> Arc<dyn CurrentExe> {
         Arc::new(ProcSelfExe)
@@ -257,6 +246,7 @@ mod tests {
     use super::*;
     use clap::Parser;
     use timeshare_app::testing::TestResult;
+    use timeshare_domain::time::Timestamp;
 
     fn env(vars: &[(&str, &str)]) -> EnvSnapshot {
         vars.iter().copied().collect()
@@ -292,6 +282,7 @@ mod tests {
             &["timeshare", "stop", "web"],
             &["timeshare", "sweep"],
             &["timeshare", "events"],
+            &["timeshare", "__dev-up", "demo-0123abcd", "run-1"],
         ] {
             assert_eq!(policy_of(argv)?, Some(SchemaPolicy::Refuse), "{argv:?}");
         }
@@ -408,6 +399,24 @@ mod tests {
         let refused = Err(timeshare_app::ports::store::StoreError::Schema { found: 2, ours: 1 });
         assert_eq!(deps(&e, CallerMode::Cli).store.instances(), refused);
         assert_eq!(deps(&e, CallerMode::Mcp).store.instances(), refused);
+        Ok(())
+    }
+
+    #[test]
+    fn dev_runs_live_in_the_state_dir() -> TestResult {
+        let dir = tempfile::TempDir::new()?;
+        let state_dir = dir.path().to_str().ok_or("the temp path is not UTF-8")?;
+        let e = env(&[("TIMESHARE_STATE_DIR", state_dir)]);
+        let run = timeshare_app::testing::dev_run("r1", "app-00000000", Timestamp(1));
+        for mode in [CallerMode::Cli, CallerMode::Mcp, CallerMode::Hook] {
+            deps(&e, mode).dev_runs.put(&run)?;
+            assert_eq!(deps(&e, mode).dev_runs.list_all(), Ok(vec![run.clone()]));
+        }
+        assert!(
+            dir.path()
+                .join("projects/app-00000000/dev-runs/r1.json")
+                .is_file()
+        );
         Ok(())
     }
 
