@@ -609,8 +609,10 @@ impl LogPane {
     pub(crate) fn extend_selection(&mut self, down: bool) -> Option<String> {
         let cursor = self.selection.as_ref()?.cursor;
         let Ok(index) = self.lines.binary_search_by_key(&cursor, |l| l.line.pos) else {
-            // The cursor is not loaded: show it first, and the next arrow moves it.
+            // The cursor is not loaded: show it first, and the next arrow moves it. Scrolls
+            // that waited for an earlier jump are for that jump.
             self.follow = false;
+            self.pending_rows = 0;
             self.top = Some(Top {
                 pos: cursor,
                 row: 0,
@@ -709,6 +711,7 @@ impl LogPane {
     fn reveal(&mut self, index: usize) {
         let (top, row) = self.top_cell(self.rows_high());
         if index < top {
+            self.pending_rows = 0;
             self.top = self.lines.get(index).map(|l| Top {
                 pos: l.line.pos,
                 row: 0,

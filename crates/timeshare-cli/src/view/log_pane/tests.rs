@@ -461,6 +461,34 @@ fn an_arrow_with_the_cursor_outside_the_window_reveals_the_cursor_first() -> Tes
 }
 
 #[test]
+fn an_arrow_that_reveals_the_cursor_drops_the_scrolls_that_waited_for_another_page() -> TestResult {
+    let log = FakeLog::numbered(200);
+    let mut pane = loaded(&log, 20, 5)?;
+    pane.scroll(-20);
+    assert!(pane.begin_selection());
+    let cursor = pane.selection().ok_or("no selection")?.0;
+    pane.jump_to_start();
+    let request = want(&mut pane, false)?;
+    pane.apply_page(log.serve(&request));
+    // A search jump far from the lines and the cursor, then a scroll that waits for its page.
+    let first = pane.start_search("line 100", Dir::Forward);
+    pane.apply_found(log.search(&first));
+    pane.scroll(3);
+    assert!(pane.lines().iter().all(|l| l.line.pos != cursor));
+
+    assert_eq!(pane.extend_selection(true), None);
+    let request = want(&mut pane, false)?;
+    pane.apply_page(log.serve(&request));
+
+    assert_eq!(
+        pane.top_pos(),
+        Some(cursor),
+        "the scroll of the old jump does not move the view to the cursor"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_failed_read_is_a_status_and_frees_the_slot() -> TestResult {
     let mut pane = LogPane::new(id());
     let request = want(&mut pane, true)?;
