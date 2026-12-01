@@ -150,6 +150,22 @@ fn wrapped_rows_lose_no_text_and_hang_by_the_indent() {
 }
 
 #[test]
+fn wrapped_rows_break_at_blanks_and_a_long_word_is_cut_inside() {
+    let look = Look {
+        width: 12,
+        ..NO_COLOR
+    };
+    let rows = Line::new()
+        .text(Tone::Plain, "the quick brown fox")
+        .render_wrapped(&look, 2);
+    assert_eq!(rows, ["the quick", "  brown fox"]);
+    let rows = Line::new()
+        .text(Tone::Plain, "see /very/long/path/to/a/file now")
+        .render_wrapped(&look, 2);
+    assert_eq!(rows, ["see", "  /very/long", "  /path/to/a", "  /file now"]);
+}
+
+#[test]
 fn a_wrapped_indent_wider_than_the_width_is_cut_down() {
     let look = Look {
         width: 4,

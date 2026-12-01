@@ -124,7 +124,7 @@ fn a_state_is_a_dot_and_its_word_in_the_color_of_the_viewer() {
         reason: StopReason::Requested,
     };
     let grey = state_line(stopped, None).render(&look);
-    assert!(grey.contains("\x1b[2m●"), "{grey:?}");
+    assert!(grey.contains("\x1b[38;5;8m●"), "{grey:?}");
     assert!(without_resets(&grey).starts_with("● stopped ("), "{grey:?}");
 }
 

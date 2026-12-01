@@ -1,7 +1,9 @@
 //! Which streams are rich: a terminal, not `--json`, not an agent, `TERM` not `dumb`. Color is
 //! rich and `NO_COLOR` unset or empty. The decision is pure; [`Screen::detect`] gathers the facts.
 
+use nix::libc::winsize;
 use std::io::{IsTerminal, stderr, stdout};
+use std::os::fd::{AsFd, AsRawFd};
 
 /// The width when the terminal gives none.
 const DEFAULT_WIDTH: usize = 80;
@@ -32,11 +34,17 @@ impl Look {
     };
 
     /// The look of a stream: rich when it is a terminal, `hints.json` is off, the caller is not
-    /// an `agent` and `TERM` is not `dumb`.
-    pub(crate) fn decide(is_tty: bool, agent: bool, hints: &Hints<'_>, width: usize) -> Self {
+    /// an `agent` and `TERM` is not `dumb`. `width` is asked only for a rich stream.
+    pub(crate) fn decide(
+        is_tty: bool,
+        agent: bool,
+        hints: &Hints<'_>,
+        width: impl FnOnce() -> usize,
+    ) -> Self {
         if !is_tty || agent || hints.json || hints.term == Some("dumb") {
             return Self::PLAIN;
         }
+        let width = width();
         Self {
             rich: true,
             color: hints.no_color.is_none_or(str::is_empty),
@@ -70,29 +78,68 @@ impl Screen {
             term: term.as_deref(),
             no_color: no_color.as_deref(),
         };
-        let width = crossterm::terminal::size().map_or(0, |(cols, _)| usize::from(cols));
         Self::from_parts(
             stdout().is_terminal(),
             stderr().is_terminal(),
             agent,
             &hints,
-            width,
+            |stream| match stream {
+                Stream::Out => columns_of(&stdout()),
+                Stream::Err => columns_of(&stderr()),
+            },
         )
     }
 
+    /// `width_of` is asked for a stream only when that stream is rich.
     fn from_parts(
         out_tty: bool,
         err_tty: bool,
         agent: impl FnOnce() -> bool,
         hints: &Hints<'_>,
-        width: usize,
+        width_of: impl Fn(Stream) -> usize,
     ) -> Self {
         let agent = !hints.json && (out_tty || err_tty) && agent();
         Self {
-            out: Look::decide(out_tty, agent, hints, width),
-            err: Look::decide(err_tty, agent, hints, width),
+            out: Look::decide(out_tty, agent, hints, || width_of(Stream::Out)),
+            err: Look::decide(err_tty, agent, hints, || width_of(Stream::Err)),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stream {
+    Out,
+    Err,
+}
+
+fn columns_of(stream: &impl AsFd) -> usize {
+    window_size(stream).map_or(0, |(cols, _)| cols)
+}
+
+mod ioctl {
+    use nix::libc::{TIOCGWINSZ, winsize};
+
+    nix::ioctl_read_bad!(
+        /// `TIOCGWINSZ`: the size of the terminal behind a file descriptor.
+        tiocgwinsz,
+        TIOCGWINSZ,
+        winsize
+    );
+}
+
+/// The columns and rows of the terminal behind `stream`; `None` when it is none or does not
+/// say. It asks that descriptor and nothing else: no `/dev/tty`, no `tput` child.
+pub(crate) fn window_size(stream: &impl AsFd) -> Option<(usize, usize)> {
+    let mut size = winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the descriptor is open for the call, and `size` is the `winsize` that the
+    // request fills in.
+    unsafe { ioctl::tiocgwinsz(stream.as_fd().as_raw_fd(), &raw mut size) }.ok()?;
+    Some((usize::from(size.ws_col), usize::from(size.ws_row)))
 }
 
 #[cfg(test)]

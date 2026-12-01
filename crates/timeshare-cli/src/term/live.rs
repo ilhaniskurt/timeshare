@@ -3,15 +3,17 @@
 //! ends in a newline and the next frame moves up and rewrites. Raw mode and a hidden cursor
 //! are never used: Ctrl+C leaves the prompt under the last frame.
 
-use super::look::Look;
+use super::look::{Look, window_size};
 use super::table::mark;
 use super::{Line, Tone};
 use crossterm::cursor::MoveUp;
 use crossterm::terminal::{Clear, ClearType};
+use std::cell::Cell;
 use std::io::{self, Write};
+use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,17 @@ const INTERVAL: Duration = Duration::from_millis(100);
 const WAIT_DELAY: Duration = Duration::from_millis(300);
 /// The height of a terminal that does not say.
 const DEFAULT_ROWS: usize = 24;
+
+thread_local! {
+    /// The live areas that the thread has started and not yet dropped.
+    static ACTIVE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether a live area of this thread is drawn. A write to the terminal by this thread while
+/// one is drawn breaks the picture; `output` asserts it in debug builds.
+pub(crate) fn drawing() -> bool {
+    ACTIVE.with(|n| n.get() > 0)
+}
 
 /// What a frame is drawn for.
 #[derive(Clone, Copy, Debug)]
@@ -43,39 +56,54 @@ pub(crate) struct Tick {
     pub width: usize,
 }
 
-/// A live area. It owns the bottom of stderr until it is dropped: any other write to the
-/// terminal while it runs breaks the picture.
+/// A live area. It owns the bottom of stderr from its start until it is dropped: no other
+/// write to the terminal may happen on the thread that started it (debug builds assert this
+/// for everything written through `output`). It stays on its own thread, so that the check
+/// knows when the area ends.
 pub(crate) struct Live {
     stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
+    on_one_thread: PhantomData<Rc<()>>,
 }
 
-/// The stop flag of the thread, which a wait on a condition variable watches, so a drop does
-/// not wait for the next tick. A poisoned lock is still a usable flag.
+/// How the area ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// The rows are erased.
+    Erase,
+    /// The picture stays: something else has written below it (a panic message).
+    Leave,
+}
+
+/// The end of the thread, which a wait on a condition variable watches, so a drop does not
+/// wait for the next tick. A poisoned lock is still a usable flag.
 struct Stop {
-    stopped: Mutex<bool>,
+    ended: Mutex<Option<End>>,
     wake: Condvar,
 }
 
 impl Stop {
     fn new() -> Self {
         Self {
-            stopped: Mutex::new(false),
+            ended: Mutex::new(None),
             wake: Condvar::new(),
         }
     }
 
-    fn stop(&self) {
-        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    fn stop(&self, end: End) {
+        self.ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(end);
         self.wake.notify_all();
     }
 
-    /// Waits up to `time`; true when stopped.
-    fn wait(&self, time: Duration) -> bool {
-        let guard = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Waits up to `time`; the end when there is one.
+    fn wait(&self, time: Duration) -> Option<End> {
+        let guard = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
         let (guard, _) = self
             .wake
-            .wait_timeout_while(guard, time, |stopped| !*stopped)
+            .wait_timeout_while(guard, time, |ended| ended.is_none())
             .unwrap_or_else(PoisonError::into_inner);
         *guard
     }
@@ -83,7 +111,12 @@ impl Stop {
 
 impl Live {
     /// Draws `frame` on stderr every 100 ms once `delay` has passed; before that, nothing is
-    /// drawn. With a look that is not rich there is no thread and nothing is ever written.
+    /// drawn. With a look that is not rich, or when no thread can start, there is no area and
+    /// nothing is ever written.
+    #[expect(
+        dead_code,
+        reason = "the live steps of up and update start areas, in the next commit"
+    )]
     pub(crate) fn start(
         look: Look,
         delay: Duration,
@@ -99,22 +132,38 @@ impl Live {
         surface: impl Surface,
     ) -> Self {
         let stop = Arc::new(Stop::new());
-        if !look.rich {
-            return Self { stop, thread: None };
-        }
         let watch = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || draw_loop(look, delay, &frame, surface, &watch));
+        let thread = look
+            .rich
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("live".into())
+                    .spawn(move || draw_loop(look, delay, &frame, surface, &watch))
+                    .ok()
+            })
+            .flatten();
+        if thread.is_some() {
+            ACTIVE.with(|n| n.set(n.get() + 1));
+        }
         Self {
             stop,
-            thread: Some(thread),
+            thread,
+            on_one_thread: PhantomData,
         }
     }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        self.stop.stop();
+        // The panic message is on the screen below the area and must stay whole.
+        let end = if std::thread::panicking() {
+            End::Leave
+        } else {
+            End::Erase
+        };
+        self.stop.stop(end);
         if let Some(thread) = self.thread.take() {
+            ACTIVE.with(|n| n.set(n.get().saturating_sub(1)));
             // The thread ends by itself after a panic of its own: nothing to report here.
             drop(thread.join());
         }
@@ -139,8 +188,18 @@ impl Surface for Stderr {
     }
 
     fn size(&self) -> (usize, usize) {
-        crossterm::terminal::size().map_or((0, 0), |(c, r)| (usize::from(c), usize::from(r)))
+        window_size(&io::stderr()).unwrap_or((0, 0))
     }
+}
+
+/// The look with the size that the surface has now.
+fn sized(look: Look, surface: &impl Surface) -> (Look, usize) {
+    let (cols, rows) = surface.size();
+    let look = Look {
+        width: if cols == 0 { look.width } else { cols },
+        ..look
+    };
+    (look, if rows == 0 { DEFAULT_ROWS } else { rows })
 }
 
 fn draw_loop(
@@ -151,89 +210,107 @@ fn draw_loop(
     stop: &Stop,
 ) {
     let started = Instant::now();
-    let mut drawn = 0;
+    let mut drawn: Vec<usize> = Vec::new();
     let mut count = 0;
     loop {
         let elapsed = started.elapsed();
         if elapsed >= delay {
-            let (cols, rows) = surface.size();
-            let look = Look {
-                width: if cols == 0 { look.width } else { cols },
-                ..look
-            };
+            let (look, rows) = sized(look, &surface);
             let tick = Tick {
                 frame: count,
                 elapsed,
                 width: look.width,
             };
-            // A frame that panics ends the area; the panic hook has said why.
+            // A frame that panics ends the area where it is: the panic hook has written
+            // below it, and the message must stay whole.
             let Ok(lines) = catch_unwind(AssertUnwindSafe(|| frame(tick))) else {
-                break;
+                return;
             };
-            let rows = if rows == 0 { DEFAULT_ROWS } else { rows };
-            let painted = paint(drawn, &lines, &look, rows);
+            let painted = paint(&drawn, &lines, &look, rows);
             if !painted.bytes.is_empty() && surface.put(&painted.bytes).is_err() {
+                // The stream is probably gone; this is the best that can be done for a
+                // terminal that is still there.
+                drop(surface.put(&format!("\x1b[0m{}", erase(&drawn, &look))));
                 return;
             }
-            drawn = painted.rows;
+            drawn = painted.widths;
         }
         count += 1;
-        if stop.wait(INTERVAL) {
-            break;
+        match stop.wait(INTERVAL) {
+            None => {}
+            Some(End::Leave) => return,
+            Some(End::Erase) => break,
         }
     }
-    // A write error here has nowhere to go.
-    let erase = paint(drawn, &[], &look, DEFAULT_ROWS).bytes;
-    if !erase.is_empty() {
-        drop(surface.put(&erase));
+    let (look, _) = sized(look, &surface);
+    let bytes = erase(&drawn, &look);
+    if !bytes.is_empty() {
+        // A write error here has nowhere to go.
+        drop(surface.put(&bytes));
     }
 }
 
-/// What to write to turn the `prev_rows` rows of the last frame into `lines`, and how many
-/// rows that leaves on the screen.
-pub(crate) struct Painted {
-    pub bytes: String,
-    pub rows: usize,
+fn erase(drawn: &[usize], look: &Look) -> String {
+    paint(drawn, &[], look, DEFAULT_ROWS).bytes
 }
 
-/// The frame of `lines` over `prev_rows` rows that were drawn before: up to their first row,
-/// each line cleared to its end and ended by a newline, then the rest of the old frame
-/// cleared. `look.width` is the width of the terminal and `term_rows` its height; a line is
-/// clipped one column short of the width and the area to one row short of the height, so
-/// nothing wraps or scrolls. Without lines and rows, the frame is the erase.
-pub(crate) fn paint(prev_rows: usize, lines: &[Line], look: &Look, term_rows: usize) -> Painted {
+/// What to write to turn the rows of the last frame into `lines`, and the width of each row
+/// that this leaves on the screen.
+pub(crate) struct Painted {
+    pub bytes: String,
+    pub widths: Vec<usize>,
+}
+
+/// The rows that the last frame takes now that the terminal is `width` columns wide: a
+/// terminal that is narrower than before has wrapped the longer rows.
+fn rows_up(prev: &[usize], width: usize) -> usize {
+    prev.iter().map(|w| w.div_ceil(width.max(1)).max(1)).sum()
+}
+
+/// The frame of `lines` over the rows of the last one, whose widths are `prev`: up to their
+/// first row, each line cleared to its end and ended by a newline, then the rest of the old
+/// frame cleared. `look.width` is the width of the terminal and `term_rows` its height; a
+/// line is clipped one column short of the width and the area to one row short of the height,
+/// so nothing wraps or scrolls. Without lines, the frame is the erase.
+pub(crate) fn paint(prev: &[usize], lines: &[Line], look: &Look, term_rows: usize) -> Painted {
     let inner = Look {
         width: look.width.saturating_sub(1).max(1),
         ..*look
     };
-    let shown: Vec<&Line> = lines.iter().take(term_rows.saturating_sub(1)).collect();
     let mut bytes = String::new();
-    if prev_rows > 0 {
-        let up = u16::try_from(prev_rows).unwrap_or(u16::MAX);
+    let up = rows_up(prev, look.width);
+    if up > 0 {
         bytes.push('\r');
-        bytes.push_str(&MoveUp(up).to_string());
+        bytes.push_str(&MoveUp(u16::try_from(up).unwrap_or(u16::MAX)).to_string());
     }
-    for line in &shown {
-        bytes.push_str(&line.render(&inner));
+    let mut widths = Vec::new();
+    for line in lines.iter().take(term_rows.saturating_sub(1)) {
+        let (text, width) = line.render_measured(&inner);
+        bytes.push_str(&text);
         bytes.push_str(&Clear(ClearType::UntilNewLine).to_string());
         bytes.push_str("\r\n");
+        widths.push(width);
     }
-    if prev_rows > shown.len() {
+    if up > widths.len() {
         bytes.push_str(&Clear(ClearType::FromCursorDown).to_string());
     }
-    Painted {
-        bytes,
-        rows: shown.len(),
-    }
+    Painted { bytes, widths }
 }
 
 /// Runs `f`; with a rich `look`, a spinner and `label` show under the cursor once it takes
 /// more than 300 ms.
 pub(crate) fn wait<T>(look: &Look, label: &str, f: impl FnOnce() -> T) -> T {
+    wait_on(look, label, f, Stderr)
+}
+
+fn wait_on<T>(look: &Look, label: &str, f: impl FnOnce() -> T, surface: impl Surface) -> T {
     let label = format!(" {label}");
-    let _live = Live::start(*look, WAIT_DELAY, move |tick| {
-        vec![mark::spinner(tick.frame).text(Tone::Plain, label.as_str())]
-    });
+    let _live = Live::start_on(
+        *look,
+        WAIT_DELAY,
+        move |tick| vec![mark::spinner(tick.frame).text(Tone::Plain, label.as_str())],
+        surface,
+    );
     f()
 }
 

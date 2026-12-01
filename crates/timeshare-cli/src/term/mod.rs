@@ -8,8 +8,7 @@ pub(crate) mod look;
 pub(crate) mod table;
 
 use crate::view::ansi::Piece;
-use crate::view::log_pane::wrap_hanging;
-use crate::view::ui::text::{bold, cells, clip, colored, dim, piece};
+use crate::view::ui::text::{bold, cells, clip, colored, dim, piece, wrap_words};
 use crossterm::style::{Attribute, Color as Ink, SetAttribute, SetForegroundColor};
 use look::Look;
 use ratatui::style::{Color, Style};
@@ -20,6 +19,8 @@ pub(crate) enum Tone {
     Plain,
     Bold,
     Dim,
+    /// The grey of a stopped state, as the viewer draws it.
+    Grey,
     Good,
     Warn,
     Bad,
@@ -27,10 +28,11 @@ pub(crate) enum Tone {
 }
 
 impl Tone {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Plain,
         Self::Bold,
         Self::Dim,
+        Self::Grey,
         Self::Good,
         Self::Warn,
         Self::Bad,
@@ -43,6 +45,7 @@ impl Tone {
             Self::Plain => Style::default(),
             Self::Bold => bold(),
             Self::Dim => dim(),
+            Self::Grey => colored(Color::DarkGray),
             Self::Good => colored(Color::Green),
             Self::Warn => colored(Color::Yellow),
             Self::Bad => colored(Color::Red),
@@ -64,6 +67,7 @@ impl Tone {
             Self::Plain => return String::new(),
             Self::Bold => return SetAttribute(Attribute::Bold).to_string(),
             Self::Dim => return SetAttribute(Attribute::Dim).to_string(),
+            Self::Grey => Ink::DarkGrey,
             Self::Good => Ink::DarkGreen,
             Self::Warn => Ink::DarkYellow,
             Self::Bad => Ink::DarkRed,
@@ -115,15 +119,26 @@ impl Line {
 
     /// The line in at most `look.width` columns: a longer text is cut and ends with `…`. The
     /// SGR is there only with color.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the commands use it, in the next commit")
+    )]
     pub(crate) fn render(&self, look: &Look) -> String {
-        let clipped = clip(self.pieces.clone(), columns(look.width));
-        sgr(
-            clipped.spans.iter().map(|s| (s.content.as_ref(), s.style)),
-            look.color,
-        )
+        self.render_measured(look).0
     }
 
-    /// The line in rows of at most `look.width` columns, for text that must not be lost. A row
+    /// [`Line::render`] and the columns that the text takes, without the SGR.
+    pub(crate) fn render_measured(&self, look: &Look) -> (String, usize) {
+        let clipped = clip(self.pieces.clone(), columns(look.width));
+        let text = sgr(
+            clipped.spans.iter().map(|s| (s.content.as_ref(), s.style)),
+            look.color,
+        );
+        (text, clipped.width())
+    }
+
+    /// The line in rows of at most `look.width` columns, broken at blanks (a word longer than a
+    /// row is cut), for text that must not be lost. A row
     /// after the first starts with `indent` blanks (at most the width less two). Only a wide
     /// character in a row of one column is wider than the width.
     #[cfg_attr(
@@ -133,7 +148,7 @@ impl Line {
     pub(crate) fn render_wrapped(&self, look: &Look, indent: usize) -> Vec<String> {
         let width = look.width.max(1);
         let indent = indent.min(width.saturating_sub(2));
-        let rows = wrap_hanging(&self.pieces, columns(width), columns(width - indent));
+        let rows = wrap_words(&self.pieces, columns(width), columns(width - indent));
         rows.iter()
             .enumerate()
             .map(|(n, row)| {

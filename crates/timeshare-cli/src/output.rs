@@ -4,6 +4,7 @@
 //! (a closed pipe) is not a panic, and the command keeps its own exit code. Any other
 //! write error fails the command.
 
+use crate::term::live::drawing;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -202,12 +203,14 @@ pub(crate) fn finish(written: io::Result<()>, done: Done) -> Done {
 
 /// Writes and flushes `bytes` on stdout. `Err` with `BrokenPipe` means the reader is gone.
 pub(crate) fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+    debug_assert!(!drawing(), "a write while a live area is drawn breaks it");
     let mut out = io::stdout().lock();
     out.write_all(bytes).and_then(|()| out.flush())
 }
 
 /// Writes `bytes` on stderr.
 pub(crate) fn write_stderr(bytes: &[u8]) -> io::Result<()> {
+    debug_assert!(!drawing(), "a write while a live area is drawn breaks it");
     io::stderr().lock().write_all(bytes)
 }
 

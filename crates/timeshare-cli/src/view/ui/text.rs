@@ -295,7 +295,7 @@ pub(crate) fn hanging(prefix: &[Piece], rest: &[Piece], limit: u16) -> Vec<Line<
             .collect();
     }
     let inner = u16::try_from(limit_cells - indent).unwrap_or(0);
-    wrap_words(rest, inner)
+    wrap_words(rest, inner, inner)
         .into_iter()
         .enumerate()
         .map(|(n, row)| {
@@ -309,10 +309,11 @@ pub(crate) fn hanging(prefix: &[Piece], rest: &[Piece], limit: u16) -> Vec<Line<
         .collect()
 }
 
-/// `rest` in rows of `limit` columns, broken at blanks; a word that is longer than a row is
-/// cut inside. A row that continues the text has no blank at its start.
-fn wrap_words(rest: &[Piece], limit: u16) -> Vec<Vec<Piece>> {
-    let width = usize::from(limit).max(1);
+/// `rest` in rows of `first` columns for the first row and `next` for the others, broken at
+/// blanks; a word that is longer than a row is cut inside. A row that continues the text has
+/// no blank at its start.
+pub(crate) fn wrap_words(rest: &[Piece], first: u16, next: u16) -> Vec<Vec<Piece>> {
+    let (first, next) = (usize::from(first).max(1), usize::from(next).max(1));
     let clusters: Vec<(String, Style, usize)> = rest
         .iter()
         .flat_map(|p| {
@@ -334,6 +335,7 @@ fn wrap_words(rest: &[Piece], limit: u16) -> Vec<Vec<Piece>> {
     let mut at = 0;
     let mut broken = false;
     while at < clusters.len() {
+        let width = if rows.len() == 1 { first } else { next };
         let blank = clusters[at].0 == " ";
         let run = clusters[at..]
             .iter()
@@ -348,7 +350,7 @@ fn wrap_words(rest: &[Piece], limit: u16) -> Vec<Vec<Piece>> {
             if column + word_width > width {
                 broken = column > 0;
             } else if column > 0 || rows.len() == 1 {
-                push_word(&mut rows, word, &mut column, width);
+                push_word(&mut rows, word, &mut column, (first, next));
             }
             continue;
         }
@@ -356,7 +358,7 @@ fn wrap_words(rest: &[Piece], limit: u16) -> Vec<Vec<Piece>> {
             next_row(&mut rows, &mut column);
         }
         broken = false;
-        push_word(&mut rows, word, &mut column, width);
+        push_word(&mut rows, word, &mut column, (first, next));
     }
     rows
 }
@@ -366,9 +368,10 @@ fn push_word(
     rows: &mut Vec<Vec<Piece>>,
     word: &[(String, Style, usize)],
     column: &mut usize,
-    width: usize,
+    (first, next): (usize, usize),
 ) {
     for (symbol, style, w) in word {
+        let width = if rows.len() == 1 { first } else { next };
         if *column > 0 && *column + w > width {
             next_row(rows, column);
         }

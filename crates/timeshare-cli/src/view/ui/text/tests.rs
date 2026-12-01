@@ -119,7 +119,7 @@ fn control_characters_become_spaces() {
 fn a_blank_run_that_does_not_fit_makes_no_row() {
     let rows = |text: &str, limit| {
         rows_of(
-            &wrap_words(&[plain(text)], limit)
+            &wrap_words(&[plain(text)], limit, limit)
                 .into_iter()
                 .map(line_of)
                 .collect::<Vec<_>>(),
@@ -138,7 +138,7 @@ fn a_blank_run_that_does_not_fit_makes_no_row() {
     for text in ["", " ", "   ", "a ", " a"] {
         for limit in 1..6 {
             assert!(
-                wrap_words(&[plain(text)], limit)
+                wrap_words(&[plain(text)], limit, limit)
                     .iter()
                     .all(|r| !r.is_empty() || text.trim().is_empty()),
                 "{text:?} {limit}"
@@ -151,7 +151,7 @@ fn a_blank_run_that_does_not_fit_makes_no_row() {
 fn no_wrapped_row_is_empty_unless_the_text_is() {
     for limit in 1..14_u16 {
         for text in ["ab cd ef gh ", "abcdefghijklm ", "a  b   c    d", " x y z "] {
-            let rows = wrap_words(&[plain(text)], limit);
+            let rows = wrap_words(&[plain(text)], limit, limit);
             assert!(
                 rows.iter().all(|r| !r.is_empty()),
                 "{text:?} at {limit}: {rows:?}"
@@ -162,4 +162,14 @@ fn no_wrapped_row_is_empty_unless_the_text_is() {
             );
         }
     }
+}
+
+#[test]
+fn the_first_row_of_a_word_wrap_can_be_wider_than_the_others() {
+    let rows = wrap_words(&[plain("one two three four five")], 13, 8);
+    let text: Vec<String> = rows
+        .iter()
+        .map(|r| r.iter().map(|p| p.text.as_str()).collect())
+        .collect();
+    assert_eq!(text, ["one two three", "four", "five"]);
 }

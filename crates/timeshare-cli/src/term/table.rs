@@ -112,7 +112,7 @@ pub(crate) mod mark {
 }
 
 /// `● ready`, in the color that the viewer gives the state: green ready, yellow starting or
-/// restarting, red crashed, grey (dim) stopping or stopped.
+/// restarting, red crashed, grey stopping or stopped.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "ls and up use it, in the next commit")
@@ -122,7 +122,7 @@ pub(crate) fn state_line(state: InstanceState, exit_code: Option<i32>) -> Line {
         InstanceState::Ready => Tone::Good,
         InstanceState::Starting | InstanceState::Restarting => Tone::Warn,
         InstanceState::Crashed => Tone::Bad,
-        InstanceState::Stopping { .. } | InstanceState::Stopped { .. } => Tone::Dim,
+        InstanceState::Stopping { .. } | InstanceState::Stopped { .. } => Tone::Grey,
     };
     Line::new()
         .text(tone, "●")

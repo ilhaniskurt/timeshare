@@ -34,7 +34,7 @@ strip-ansi-escapes = { workspace = true }
 crossterm = { workspace = true, features = ["events", "osc52"] }
 ratatui = { workspace = true }
 vte = { workspace = true }
-nix = { workspace = true, features = ["poll"] }
+nix = { workspace = true, features = ["poll", "ioctl"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "time", "sync"] }
 rmcp = { workspace = true }
 schemars = { workspace = true }
