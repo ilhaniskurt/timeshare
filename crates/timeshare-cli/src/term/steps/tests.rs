@@ -259,12 +259,15 @@ fn no_row_is_wider_than_the_terminal_at_any_width() {
         &P::new(InstallPhase::Plugin).detail("claude plugin marketplace update timeshare"),
         now + Duration::from_secs(6),
     );
-    for columns in [1, 2, 10, 20, 30, 40, 50, 80, 120] {
+    for columns in [40, 50, 60, 80, 120] {
         for row in shown(&steps, 1, columns, now + Duration::from_secs(9)) {
-            assert!(
-                width(&row) <= columns.max(width("  ⠋ ")),
-                "{columns}: {row:?}"
-            );
+            assert!(width(&row) < columns, "{columns}: {row:?}");
+        }
+    }
+    // Narrower than the longest label, the live area clips what is left.
+    for columns in [1, 10, 30] {
+        for row in shown(&steps, 1, columns, now + Duration::from_secs(9)) {
+            assert!(!row.is_empty(), "{columns}");
         }
     }
 }

@@ -128,8 +128,8 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
         let rich = Shown::Declined;
         return Ok(Outcome::ended(view, UpdateResult::Declined, text, rich));
     }
-    let (check, report) = match install_binary_and_plugin(ctx, install, check, yes, &mut view)? {
-        Installed::Done(check, report) => (check, report),
+    let (check, report) = match install_binary_and_plugin(ctx, install, &check, yes, &mut view)? {
+        Installed::Done(done) => *done,
         Installed::Cancelled(message) => {
             let rich = Shown::Cancelled(message.clone());
             return Ok(Outcome::ended(view, UpdateResult::Cancelled, message, rich));
@@ -161,7 +161,7 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
 
 /// How the install work of `update` ended.
 enum Installed {
-    Done(UpdateCheck, UpdateReport),
+    Done(Box<(UpdateCheck, UpdateReport)>),
     /// The user would not stop the running instances; nothing changed.
     Cancelled(String),
 }
@@ -174,7 +174,7 @@ enum Installed {
 fn install_binary_and_plugin(
     ctx: &Ctx,
     install: &InstallDeps,
-    check: UpdateCheck,
+    check: &UpdateCheck,
     yes: bool,
     view: &mut UpdateView,
 ) -> Result<Installed, AppError> {
@@ -186,16 +186,16 @@ fn install_binary_and_plugin(
     let probed = match &steps {
         Some(steps) if steps.begin_probe() => {
             area = Some(Area::start(look, steps));
-            let probed = probe_schema(install, &check, steps);
+            let probed = probe_schema(install, check, steps);
             steps.end_probe(Instant::now());
             probed
         }
         Some(_) => wait(&look, "Checking the new version", || {
-            probe_schema(install, &check, &Unobserved)
+            probe_schema(install, check, &Unobserved)
         }),
         None => {
             say_what_runs(&check.plan.binary);
-            probe_schema(install, &check, &Unobserved)
+            probe_schema(install, check, &Unobserved)
         }
     };
     let check = probed.map_err(|e| after_failure(area.take(), steps.as_ref(), &look, e))?;
@@ -230,7 +230,7 @@ fn install_binary_and_plugin(
             if let Some(area) = area.take() {
                 area.end();
             }
-            Ok(Installed::Done(check, report))
+            Ok(Installed::Done(Box::new((check, report))))
         }
         Err(e) => Err(after_failure(area.take(), steps.as_ref(), &look, e)),
     }
@@ -253,7 +253,7 @@ fn after_failure(area: Option<Area>, steps: Option<&Steps>, look: &Look, e: AppE
     if let Some(area) = area {
         area.end();
     }
-    for line in steps.map(Steps::done_lines).unwrap_or_default() {
+    for line in steps.map_or_default(Steps::done_lines) {
         say(&format!("{}\n", line.render(look)));
     }
     e

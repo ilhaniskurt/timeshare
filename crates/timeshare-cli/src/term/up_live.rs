@@ -359,7 +359,7 @@ fn cells_of(row: &Row, frame: usize, now: Instant) -> Cells {
                 state: Line::new().text(tone, outcome.word()),
                 url: Line::new().text(Tone::Info, url.as_str()),
                 action: Line::new().text(Tone::Plain, *action),
-                time: Line::new().text(Tone::Dim, took.map(took_text).unwrap_or_default()),
+                time: Line::new().text(Tone::Dim, took.map_or_default(took_text)),
             }
         }
     }

@@ -111,7 +111,15 @@ fn rows_at_40_columns_drop_the_action_then_the_state_word_then_the_time() {
 
 #[test]
 fn no_row_is_wider_than_the_terminal_at_any_width() {
-    for columns in [1, 2, 8, 20, 30, 40, 50, 80, 120] {
+    // The area clips a row one column short of the terminal: a row that fits there loses
+    // nothing.
+    for columns in [40, 50, 80, 120] {
+        let (rows, _) = mid_run(columns);
+        for row in &rows {
+            assert!(width(row) < columns, "{columns}: {row:?}");
+        }
+    }
+    for columns in [1, 2, 8, 20, 30] {
         let (rows, _) = mid_run(columns);
         for row in &rows {
             assert!(width(row) <= columns, "{columns}: {row:?}");

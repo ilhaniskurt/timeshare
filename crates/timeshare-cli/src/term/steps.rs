@@ -58,6 +58,8 @@ struct Row {
     kind: Kind,
     /// What the row says while it waits and when it is done.
     name: String,
+    /// The row keeps its name while it runs, whatever phase the work is in.
+    fixed: bool,
     step: Step,
 }
 
@@ -119,7 +121,10 @@ impl Steps {
             rows.push(row(Kind::Probe, "Building the new version"));
         }
         if let Some(name) = binary_name(binary) {
-            rows.push(row(Kind::Binary, name));
+            let mut install = row(Kind::Binary, name);
+            // After a probe build the phases of the install repeat it: the row is the install.
+            install.fixed = !rows.is_empty();
+            rows.push(install);
         }
         if let Some(name) = plugin_name(plugin) {
             rows.push(row(Kind::Plugin, name));
@@ -260,6 +265,7 @@ fn row(kind: Kind, name: &str) -> Row {
     Row {
         kind,
         name: name.to_owned(),
+        fixed: kind != Kind::Binary,
         step: Step::Pending,
     }
 }
@@ -276,9 +282,9 @@ fn close(row: &mut Row, now: Instant) {
 
 /// The label of a row in its current step.
 fn label_of(row: &Row) -> String {
-    match (&row.step, row.kind) {
-        (Step::Active { phase, .. }, Kind::Binary) => phase_word(*phase).to_owned(),
-        _ => row.name.clone(),
+    match &row.step {
+        Step::Active { phase, .. } if !row.fixed => phase_word(*phase).to_owned(),
+        Step::Active { .. } | Step::Pending | Step::Done { .. } => row.name.clone(),
     }
 }
 
@@ -286,10 +292,10 @@ fn label_of(row: &Row) -> String {
 /// longest word, so the columns do not jump when a phase changes.
 fn label_width(row: &Row) -> usize {
     let own = row.name.chars().count();
-    if row.kind == Kind::Binary {
-        own.max("Downloading".len())
-    } else {
+    if row.fixed {
         own
+    } else {
+        own.max("Downloading".len())
     }
 }
 
@@ -365,22 +371,33 @@ fn row_line(row: &Row, label_w: usize, frame: usize, width: usize, now: Instant)
             let line = head(mark::spinner(frame), Tone::Plain, &label_of(row));
             let time = clock_text(now.saturating_duration_since(*since));
             let used = INDENT + 2 + label_w;
-            active_tail(line, used, width, amount.as_ref(), detail.as_deref(), &time)
+            let tail = Tail {
+                amount: amount.as_ref(),
+                detail: detail.as_deref(),
+                time: &time,
+            };
+            active_tail(line, used, width, &tail)
         }
     }
+}
+
+/// What an active row says after its label.
+#[derive(Clone, Copy)]
+struct Tail<'a> {
+    amount: Option<&'a Amount>,
+    detail: Option<&'a str>,
+    time: &'a str,
 }
 
 /// The rest of an active row after its label: the bar, the amount, the detail and the time.
 /// In a narrow terminal the detail is cut first, then the bar shrinks and goes. The time and
 /// the amount stay.
-fn active_tail(
-    mut line: Line,
-    used: usize,
-    width: usize,
-    amount: Option<&Amount>,
-    detail: Option<&str>,
-    time: &str,
-) -> Line {
+fn active_tail(mut line: Line, used: usize, width: usize, tail: &Tail<'_>) -> Line {
+    let Tail {
+        amount,
+        detail,
+        time,
+    } = *tail;
     let room = width.saturating_sub(1);
     let text = amount.map(amount_text);
     let fixed = used
@@ -405,7 +422,7 @@ fn active_tail(
             let look = Look {
                 rich: true,
                 color: false,
-                width: space + 1,
+                width: space,
             };
             let cut = Line::new().text(Tone::Plain, detail.trim()).render(&look);
             line = line.text(Tone::Plain, GAP).text(Tone::Dim, cut);

@@ -111,12 +111,7 @@ fn columns(services: &[ServiceView], took: &Took, with_url: bool) -> Vec<Column>
         columns.push(Column::new(
             "TOOK",
             KEEP_TOOK,
-            each(&|s| {
-                dim(took
-                    .get(&s.service)
-                    .map(|t| took_text(*t))
-                    .unwrap_or_default())
-            }),
+            each(&|s| dim(took.get(&s.service).map_or_default(|t| took_text(*t)))),
         ));
     }
     columns

@@ -70,7 +70,7 @@ fn up_live(ctx: &Ctx, run: &DevRun) -> Done {
     );
     let board = area.board().clone();
     let followed = follow_dev_run(&ctx.deps, run, &mut |line| {
-        board.apply(line, Instant::now())
+        board.apply(line, Instant::now());
     });
     let rows = area.finish();
     match followed {
