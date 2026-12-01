@@ -1248,3 +1248,28 @@ fn the_holders_of_the_side_panel_use_the_value_column() -> TestResult {
     assert!(shot.has("differs: api"), "{}", shot.text());
     Ok(())
 }
+
+#[test]
+fn a_holder_label_with_control_characters_is_cleaned_before_it_is_padded() -> TestResult {
+    let v = api_with(|r| {
+        r.holders[1].line.label = "s-ab\ncd\x1b[0m".into();
+        r.holders[1].line.note = Some("n".into());
+    });
+    let model = opened(v, (124, 40), &FakeLog::numbered(5));
+    let shot = render(&model, 124, 40)?;
+    let (value, _) = shot.find("ready").ok_or("no state value")?;
+    let row = shot.row_of("s-ab cd")?;
+    let (status, _) = shot
+        .find_all("live · hold 22m")
+        .into_iter()
+        .find(|(_, y)| *y == row)
+        .ok_or("no status on the row of the holder")?;
+    assert_eq!(status, value, "{}", shot.text());
+    let (note, _) = shot
+        .find_all("\"n\"")
+        .into_iter()
+        .find(|(_, y)| *y == row + 1)
+        .ok_or("the note is not below")?;
+    assert_eq!(note, value, "{}", shot.text());
+    Ok(())
+}

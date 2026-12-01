@@ -272,9 +272,10 @@ pub(crate) fn clip_line(line: Line<'static>, limit: u16) -> Line<'static> {
     clip(pieces, limit)
 }
 
-/// `rest` cut to `limit` columns, with `prefix` before the first row and as many spaces
-/// before the others. When the prefix leaves less than ten columns, the prefix and the rest
-/// wrap together and the later rows have a small indent.
+/// `rest` in rows of `limit` columns after `prefix`, broken at blanks (a word longer than a
+/// row is cut inside); the later rows start with as many spaces as the prefix is wide. When the
+/// prefix leaves less than ten columns, the prefix and the rest wrap together, cut hard at the
+/// column and not at blanks, and the later rows have a small indent.
 pub(crate) fn hanging(prefix: &[Piece], rest: &[Piece], limit: u16) -> Vec<Line<'static>> {
     let indent = cells(prefix);
     let limit_cells = usize::from(limit);
@@ -331,6 +332,7 @@ fn wrap_words(rest: &[Piece], limit: u16) -> Vec<Vec<Piece>> {
     let mut rows: Vec<Vec<Piece>> = vec![Vec::new()];
     let mut column = 0;
     let mut at = 0;
+    let mut broken = false;
     while at < clusters.len() {
         let blank = clusters[at].0 == " ";
         let run = clusters[at..]
@@ -340,34 +342,59 @@ fn wrap_words(rest: &[Piece], limit: u16) -> Vec<Vec<Piece>> {
         let word = &clusters[at..at + run];
         at += run;
         let word_width: usize = word.iter().map(|c| c.2).sum();
-        if column > 0 && column + word_width > width {
-            if let Some(row) = rows.last_mut() {
-                end_trim(row);
+        if blank {
+            // A blank run never makes a row: it is dropped where it does not fit or where a
+            // row continues, and then still ends the word before it.
+            if column + word_width > width {
+                broken = column > 0;
+            } else if column > 0 || rows.len() == 1 {
+                push_word(&mut rows, word, &mut column, width);
             }
-            rows.push(Vec::new());
-            column = 0;
-        }
-        if blank && rows.len() > 1 && column == 0 {
             continue;
         }
-        for (symbol, style, w) in word {
-            if column > 0 && column + w > width {
-                rows.push(Vec::new());
-                column = 0;
-            }
-            if let Some(row) = rows.last_mut() {
-                match row.last_mut() {
-                    Some(last) if last.style == *style => last.text.push_str(symbol),
-                    _ => row.push(Piece {
-                        text: symbol.clone(),
-                        style: *style,
-                    }),
-                }
-            }
-            column += w;
+        if column > 0 && (broken || column + word_width > width) {
+            next_row(&mut rows, &mut column);
         }
+        broken = false;
+        push_word(&mut rows, word, &mut column, width);
     }
     rows
+}
+
+/// Puts the clusters of `word` in the last row, cutting inside when they do not fit.
+fn push_word(
+    rows: &mut Vec<Vec<Piece>>,
+    word: &[(String, Style, usize)],
+    column: &mut usize,
+    width: usize,
+) {
+    for (symbol, style, w) in word {
+        if *column > 0 && *column + w > width {
+            next_row(rows, column);
+        }
+        if let Some(row) = rows.last_mut() {
+            match row.last_mut() {
+                Some(last) if last.style == *style => last.text.push_str(symbol),
+                _ => row.push(Piece {
+                    text: symbol.clone(),
+                    style: *style,
+                }),
+            }
+        }
+        *column += w;
+    }
+}
+
+/// Ends the last row, without its trailing blanks, and starts the next one; a row that is
+/// empty after that is reused.
+fn next_row(rows: &mut Vec<Vec<Piece>>, column: &mut usize) {
+    if let Some(row) = rows.last_mut() {
+        end_trim(row);
+        if !row.is_empty() {
+            rows.push(Vec::new());
+        }
+    }
+    *column = 0;
 }
 
 /// `row` without the blanks at its end.

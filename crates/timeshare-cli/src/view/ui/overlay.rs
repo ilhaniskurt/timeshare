@@ -2,10 +2,12 @@
 //! search box (which takes the footer row). A box that is higher than the body cuts its
 //! rows and keeps its last lines (the keys that close it).
 
+use crate::view::ansi::Piece;
 use crate::view::keys::HELP;
 use crate::view::model::{Confirm, Model, Overlay};
 use crate::view::ui::text::{
-    bold, colored, dim, hanging, line_of, pad, piece, plain, put, put_right, tail, width, wrapped,
+    bold, cells, colored, dim, hanging, line_of, pad, piece, plain, put, put_right, tail, width,
+    wrapped,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -91,6 +93,7 @@ fn boxed(frame: &mut Frame<'_>, body: Rect, spec: &BoxSpec<'_>) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim())
+        .title_style(Style::new().remove_modifier(Modifier::DIM))
         .title(format!(" {title} "));
     let inner = block.inner(area);
     Clear.render(area, frame.buffer_mut());
@@ -204,7 +207,29 @@ fn profile_rows(p: &ProfileView, name_w: usize, selected: bool, limit: u16) -> V
         format!("{}  ({}) ", services.join(", "), mode_word(p.mode)),
         style,
     )];
-    hanging(&prefix, &rest, limit)
+    let rows = hanging(&prefix, &rest, limit);
+    if selected {
+        rows.into_iter()
+            .map(|row| marked(row, style, limit))
+            .collect()
+    } else {
+        rows
+    }
+}
+
+/// `row` in `style` from its first to its last of `limit` columns, indent included.
+fn marked(row: Line<'static>, style: Style, limit: u16) -> Line<'static> {
+    let mut pieces: Vec<Piece> = row
+        .spans
+        .into_iter()
+        .map(|s| piece(s.content.into_owned(), style))
+        .collect();
+    let used = cells(&pieces);
+    pieces.push(piece(
+        " ".repeat(usize::from(limit).saturating_sub(used)),
+        style,
+    ));
+    line_of(pieces)
 }
 
 fn profiles(frame: &mut Frame<'_>, body: Rect, model: &Model, selected: &str) {

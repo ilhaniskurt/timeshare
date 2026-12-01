@@ -114,3 +114,52 @@ fn control_characters_become_spaces() {
     assert_eq!(clean("a\nb\tc\x1b[0m"), "a b c [0m");
     assert_eq!(plain("x\ny").text, "x y");
 }
+
+#[test]
+fn a_blank_run_that_does_not_fit_makes_no_row() {
+    let rows = |text: &str, limit| {
+        rows_of(
+            &wrap_words(&[plain(text)], limit)
+                .into_iter()
+                .map(line_of)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(rows("abcde fghij ", 11), ["abcde fghij"]);
+    assert_eq!(rows("abcde fghij      ", 11), ["abcde fghij"]);
+    // A long run of blanks at the start is dropped, not cut into rows of blanks.
+    assert_eq!(rows(&format!("{}x", " ".repeat(30)), 11), ["x"]);
+    assert_eq!(rows("abcde  fghij", 11), ["abcde", "fghij"]);
+    assert_eq!(rows("abcde fghijk lmn ", 11), ["abcde", "fghijk lmn "]);
+    // A blank run that does not fit still separates the words.
+    assert_eq!(rows("a  b", 2), ["a", "b"]);
+    // Blanks that fit stay: a text that fills the row with its last blank is one row.
+    assert_eq!(rows("abcde fghi ", 11), ["abcde fghi "]);
+    for text in ["", " ", "   ", "a ", " a"] {
+        for limit in 1..6 {
+            assert!(
+                wrap_words(&[plain(text)], limit)
+                    .iter()
+                    .all(|r| !r.is_empty() || text.trim().is_empty()),
+                "{text:?} {limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_wrapped_row_is_empty_unless_the_text_is() {
+    for limit in 1..14_u16 {
+        for text in ["ab cd ef gh ", "abcdefghijklm ", "a  b   c    d", " x y z "] {
+            let rows = wrap_words(&[plain(text)], limit);
+            assert!(
+                rows.iter().all(|r| !r.is_empty()),
+                "{text:?} at {limit}: {rows:?}"
+            );
+            assert!(
+                rows.iter().all(|r| cells(r) <= usize::from(limit).max(1)),
+                "{text:?} at {limit}"
+            );
+        }
+    }
+}

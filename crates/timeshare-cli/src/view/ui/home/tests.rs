@@ -814,7 +814,16 @@ fn every_box_has_the_same_columns_at_every_width() -> TestResult {
         if width >= 110 {
             let c = column(&shot, &["url", "activity"])?;
             assert_eq!(c, spans, "{width}");
-            assert!(shot.has("https://localhost:7078"));
+            // The cells of C start there in every box.
+            let cells = [
+                "https://localhost:7078",
+                "https://localhost:7079",
+                "http://localhost:5173",
+                "http://localhost:7180",
+                "active",
+                "idle 12m",
+            ];
+            assert_eq!(column(&shot, &cells)?, c, "{width}");
         } else {
             assert!(!shot.has("url") && !shot.has("activity"), "{width}");
             assert!(shot.has("agent · "), "{width}");
@@ -826,6 +835,12 @@ fn every_box_has_the_same_columns_at_every_width() -> TestResult {
                 assert_eq!(d, spans, "{width}");
             }
             assert!(d > b, "{width}");
+            // And the cells of D.
+            assert_eq!(
+                column(&shot, &["11h 58m", "hold 22m", "parks 18m"])?,
+                d,
+                "{width}"
+            );
         } else {
             assert!(
                 !shot.has("started by  ") && !shot.has("time left"),
@@ -838,6 +853,12 @@ fn every_box_has_the_same_columns_at_every_width() -> TestResult {
             assert_eq!(e, spans, "{width}");
         }
         assert!(e >= b, "{width}");
+        // And the cells of E.
+        assert_eq!(
+            column(&shot, &["you, s-c", "s-cb87, ", "no holders"])?,
+            e,
+            "{width}"
+        );
         for row in shot.rows() {
             assert!(row.chars().count() <= usize::from(width), "{width}: {row}");
         }
@@ -943,6 +964,15 @@ fn the_sections_are_rounded_dim_boxes_with_the_title_in_the_border() -> TestResu
                 .nth(usize::from(x) + 2 + title.len() + 1),
             Some('─')
         );
+        // The title is not dim like the border that it sits on.
+        for dx in 0..u16::try_from(title.len())? {
+            assert!(
+                !shot
+                    .style_at(x + 2 + dx, y)
+                    .add_modifier
+                    .contains(Modifier::DIM)
+            );
+        }
     }
     let (x, y) = shot.find("main").ok_or("no main")?;
     assert!(shot.style_at(x, y).add_modifier.contains(Modifier::BOLD));
@@ -1228,5 +1258,82 @@ fn the_state_column_is_14_cells_at_most_from_110_columns_and_16_below() -> TestR
     let shot = render(&model, 124, 60)?;
     let b = column(&shot, &["state", "kind"])?;
     assert_eq!(column(&shot, &["url", "activity"])? - b, 13 + 3);
+    Ok(())
+}
+
+/// The column where `needle` starts on row `y`.
+fn x_on(shot: &Shot, y: u16, needle: &str) -> TestResult<u16> {
+    shot.find_all(needle)
+        .into_iter()
+        .find(|(_, row)| *row == y)
+        .map(|(x, _)| x)
+        .ok_or_else(|| format!("`{needle}` is not on row {y}:\n{}", shot.text()).into())
+}
+
+#[test]
+fn wide_characters_cut_in_the_middle_of_a_cell_keep_every_column() -> TestResult {
+    let wide = "漢字".repeat(20);
+    for width in [190_u16, 124, 110, 100, 80] {
+        let mut v = busy_view();
+        // A: a service of 40 wide characters. C: an url of wide characters. D: a starter.
+        // B: the service of an event. The words after each cut must stay where they are.
+        v.worktrees[0].instances[0].instance.key.service = svc(&wide);
+        v.worktrees[0].instances[1].instance.url = format!("http://{wide}");
+        v.worktrees[1].instances[0].started_by = Some("字漢".repeat(20));
+        v.events[0].service = svc(&wide);
+        v.worktrees[0].sessions[0].label = wide.clone();
+        let mut model = model_of(v, (width, 80));
+        model.update(Msg::Tick(Timestamp(1_000_000 + 12 * 60_000)));
+        let shot = render(&model, width, 80)?;
+        let state = column(&shot, &["state", "kind"])?;
+        let held = column(&shot, &["held by", "holds"])?;
+        // A is cut: the state of that row is still in B.
+        let name_row = body_row(&shot, "漢")?;
+        assert_eq!(
+            x_on(&shot, name_row, "ready")?,
+            state,
+            "{width}\n{}",
+            shot.text()
+        );
+        // C is cut (from 110 columns): the next column is still in D, or in E.
+        if width >= 110 {
+            let url_row = shot
+                .rows()
+                .iter()
+                .position(|r| r.contains("http://漢"))
+                .ok_or("no wide url")?;
+            let started = column(&shot, &["started by  ", "time left"])?;
+            assert_eq!(
+                x_on(&shot, u16::try_from(url_row)?, "s-cb87")?,
+                started,
+                "{width}"
+            );
+        }
+        // D is cut: the holder after it is in E.
+        let starter_row = shot
+            .rows()
+            .iter()
+            .position(|r| r.contains("│ ") && r.contains("○ api") && r.contains("字漢"))
+            .map(u16::try_from)
+            .transpose()?;
+        if let Some(y) = starter_row {
+            assert_eq!(x_on(&shot, y, "s-44ae")?, held, "{width}\n{}", shot.text());
+        }
+        // B is cut (the event): its message is still at the start of the next column.
+        let event_row = shot
+            .rows()
+            .iter()
+            .position(|r| r.contains("ago") && r.contains("started") && r.contains("漢"))
+            .map(u16::try_from)
+            .transpose()?
+            .ok_or("no wide event")?;
+        let spans = column(&shot, &["api queued"])?;
+        assert_eq!(x_on(&shot, event_row, "started")?, spans, "{width}");
+        // Every row fits, and a cut ends with the sign.
+        for row in shot.rows() {
+            assert!(row.chars().count() <= usize::from(width), "{width}: {row}");
+        }
+        assert!(shot.has("…"));
+    }
     Ok(())
 }

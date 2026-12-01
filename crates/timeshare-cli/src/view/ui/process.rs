@@ -465,11 +465,11 @@ fn status_pieces(holder: &HolderRow) -> Vec<Piece> {
 /// fields when the label fits there; then the note and the mismatch below, at that column.
 fn holder_lines(holder: &HolderRow, limit: u16) -> Vec<Line<'static>> {
     let line = &holder.line;
-    let fits = width(&line.label) < LABEL;
-    let prefix = if fits {
-        vec![label_piece(&pad(&line.label, LABEL), line.is_caller)]
+    let label = text::clean(&line.label);
+    let prefix = if width(&label) < LABEL {
+        vec![label_piece(&pad(&label, LABEL), line.is_caller)]
     } else {
-        vec![label_piece(&line.label, line.is_caller), plain("  ")]
+        vec![label_piece(&label, line.is_caller), plain("  ")]
     };
     let mut lines = hanging(&prefix, &status_pieces(holder), limit);
     let indent = [plain(" ".repeat(LABEL))];

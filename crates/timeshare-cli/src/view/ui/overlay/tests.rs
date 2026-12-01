@@ -1,4 +1,5 @@
 use super::super::support::*;
+use super::profile_rows;
 use crate::view::fixtures::*;
 use crate::view::keys::HELP;
 use crossterm::event::KeyCode;
@@ -248,5 +249,133 @@ fn the_boxes_have_rounded_dim_borders_like_the_boxes_of_home() -> TestResult {
         shot.style_at(x, y).add_modifier.contains(Modifier::DIM),
         "the border is dim"
     );
+    Ok(())
+}
+
+#[test]
+fn the_title_of_a_box_is_not_dim_under_the_dim_border() -> TestResult {
+    let log = FakeLog::numbered(3);
+    let mut keys = model_of(spec_view(), (100, 30));
+    press(&mut keys, KeyCode::Char('?'));
+    let mut profiles = model_of(with_profiles(), (100, 30));
+    press(&mut profiles, KeyCode::Char('u'));
+    let mut restart = model_of(spec_view(), (100, 30));
+    open(&mut restart, 1, &log);
+    press(&mut restart, KeyCode::Char('r'));
+    for (model, title) in [
+        (&keys, "Keys"),
+        (&profiles, "Launch a profile"),
+        (&restart, "Restart"),
+    ] {
+        let shot = render(model, 100, 30)?;
+        let corners = shot.find_all(&format!("╭ {title} "));
+        let (x, y) = *corners.first().ok_or_else(|| format!("no `{title}` box"))?;
+        // Every cell of the title is free of DIM; the cells of the border around it keep it.
+        for dx in 2..2 + u16::try_from(title.len())? {
+            assert!(
+                !shot
+                    .style_at(x + dx, y)
+                    .add_modifier
+                    .contains(Modifier::DIM),
+                "`{title}` cell {dx} is dim\n{}",
+                shot.text()
+            );
+        }
+        assert!(shot.style_at(x, y).add_modifier.contains(Modifier::DIM));
+    }
+    Ok(())
+}
+
+/// The selected profile of the list at `limit` columns, as drawn.
+fn selected_rows(p: &ProfileView, limit: u16) -> Vec<ratatui::text::Line<'static>> {
+    profile_rows(p, p.name.chars().count().min(20), true, limit)
+}
+
+#[test]
+fn a_selected_profile_that_wraps_is_one_uniform_block() {
+    let p = ProfileView {
+        name: "p".repeat(60),
+        services: vec![svc("api"), svc("web"), svc("worker")],
+        mode: ResolveMode::Shared,
+    };
+    let rows = selected_rows(&p, 68);
+    assert!(rows.len() >= 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row.width(), 68, "{row}");
+        for span in &row.spans {
+            assert!(
+                span.style.add_modifier.contains(Modifier::REVERSED),
+                "`{}` is not marked in {row}",
+                span.content
+            );
+        }
+    }
+    // A profile that is not selected has no mark in any row.
+    let rows = profile_rows(&p, 20, false, 68);
+    assert!(
+        rows.iter()
+            .flat_map(|r| &r.spans)
+            .all(|s| !s.style.add_modifier.contains(Modifier::REVERSED))
+    );
+}
+
+#[test]
+fn a_profile_that_fills_the_row_exactly_is_one_row() {
+    // The prefix is ` p  ` (4 cells), the rest `<services>  (auto) `: with 56 characters of
+    // services the text fills the 64 cells, and its last blank does not fit.
+    for services in [55, 56, 57] {
+        let p = ProfileView {
+            name: "p".into(),
+            services: vec![svc(&"s".repeat(services))],
+            mode: ResolveMode::Auto,
+        };
+        for selected in [true, false] {
+            let rows = profile_rows(&p, 1, selected, 68);
+            let expect = if services == 57 { 2 } else { 1 };
+            assert_eq!(
+                rows.len(),
+                expect,
+                "{services} selected={selected}: {rows:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wide_profile_is_marked_through_the_whole_box_in_the_frame() -> TestResult {
+    let mut v = spec_view();
+    v.profiles = vec![ProfileView {
+        name: "p".repeat(60),
+        services: vec![svc("api"), svc("web")],
+        mode: ResolveMode::Shared,
+    }];
+    let mut model = model_of(v, (100, 30));
+    press(&mut model, KeyCode::Char('u'));
+    let shot = render(&model, 100, 30)?;
+    let (left, top) = shot.find("╭ Launch").ok_or("no box")?;
+    let (_, bottom) = shot
+        .find_all("╰")
+        .into_iter()
+        .find(|(x, y)| *x == left && *y > top)
+        .ok_or("no box end")?;
+    let marked: Vec<u16> = (top + 1..bottom)
+        .filter(|y| {
+            shot.style_at(left + 1, *y)
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        })
+        .collect();
+    assert!(marked.len() >= 2, "{}", shot.text());
+    for y in marked {
+        for x in left + 1..left + 69 {
+            assert!(
+                shot.style_at(x, y)
+                    .add_modifier
+                    .contains(Modifier::REVERSED),
+                "cell {x},{y}\n{}",
+                shot.text()
+            );
+        }
+    }
     Ok(())
 }
