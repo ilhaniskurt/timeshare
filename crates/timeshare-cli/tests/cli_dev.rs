@@ -55,6 +55,16 @@ cmd = ["sh", "-c", "echo boom-from-api; exit 3"]
 ready = { http = "/" }
 "#;
 
+/// `api` lingers for a minute after its last holder leaves.
+const LINGER: &str = r#"name = "demo"
+
+[services.api]
+runtime = "command"
+cmd = ["python3", "-I", "-m", "http.server", "{port}", "--bind", "127.0.0.1"]
+ready = { http = "/" }
+linger = "1m"
+"#;
+
 const WAIT: Duration = Duration::from_secs(20);
 /// The argv words of the servers of these tests, besides their port.
 const NEEDLES: &[&str] = &["http.server", "sleep 25"];
@@ -489,6 +499,115 @@ fn dev_down_json_keeps_its_shape() -> TestResult {
     assert_code(&world.run(None, &["dev", "up"])?, 0);
 
     let out = world.run(None, &["--json", "dev", "down"])?;
+
+    assert_code(&out, 0);
+    let env: Value = serde_json::from_str(&text(&out.stdout))?;
+    assert_eq!(env["data"]["stopped"][0]["service"], "api");
+    assert!(env["data"]["kept"].is_array());
+    assert!(env["data"]["warnings"].is_array());
+    Ok(())
+}
+
+/// A world whose `api` runs and lingers: `dev up`, then the human leaves it.
+fn lingering_api() -> TestResult<Detached> {
+    let world = world(LINGER)?;
+    assert_code(&world.run(None, &["dev", "up"])?, 0);
+    assert_code(&world.run(None, &["leave", "api"])?, 0);
+    Ok(world)
+}
+
+/// Whether every instance of `world` is gone within `WAIT`.
+#[track_caller]
+fn all_gone(world: &Detached) -> TestResult<bool> {
+    try_wait_for(WAIT, || Ok(world.instances()?.is_empty()))
+}
+
+#[test]
+fn stop_linger_stops_what_leave_left() -> TestResult {
+    let world = lingering_api()?;
+
+    let out = world.run(None, &["stop", "--linger"])?;
+
+    assert_code(&out, 0);
+    assert_eq!(text(&out.stdout), "api  stopped\n");
+    assert!(all_gone(&world)?, "{:?}", world.instances()?);
+    Ok(())
+}
+
+#[test]
+fn stop_linger_with_nothing_lingering_says_so() -> TestResult {
+    let world = world(FAST)?;
+
+    let out = world.run(None, &["stop", "--linger"])?;
+
+    assert_code(&out, 0);
+    assert_eq!(text(&out.stdout), "nothing to stop\n");
+    Ok(())
+}
+
+#[test]
+fn stop_linger_refused_in_agent_session_exit_16() -> TestResult {
+    let world = world(FAST)?;
+
+    let out = world.run(Some("sess-ab12"), &["stop", "--linger"])?;
+    assert_code(&out, 16);
+    assert!(
+        text(&out.stderr).contains("timeshare stop <service>"),
+        "{}",
+        support::show(&out)
+    );
+
+    let out = world.run(Some("sess-ab12"), &["--json", "stop", "--linger"])?;
+    assert_refusal_envelope(&out, "timeshare stop <service>")?;
+    assert_nothing_written(&world);
+    Ok(())
+}
+
+#[test]
+fn stop_every_without_a_terminal_needs_yes() -> TestResult {
+    let world = world(FAST)?;
+    assert_code(&world.run(None, &["dev", "up"])?, 0);
+
+    let out = world.run(None, &["--json", "stop", "--every"])?;
+
+    assert_code(&out, 22);
+    let env: Value = serde_json::from_str(&text(&out.stdout))?;
+    assert_eq!(env["code"], "needs_yes");
+    let api = world.instances()?;
+    assert_eq!(api.len(), 1, "{api:?}");
+    assert!(!api[0].state.is_leaving(), "{api:?}");
+    Ok(())
+}
+
+#[test]
+fn stop_every_with_nothing_running_asks_nothing() -> TestResult {
+    let world = world(FAST)?;
+
+    let out = world.run(None, &["stop", "--every"])?;
+
+    assert_code(&out, 0);
+    assert_eq!(text(&out.stdout), "nothing to stop\n");
+    Ok(())
+}
+
+#[test]
+fn stop_every_yes_stops_held_instances() -> TestResult {
+    let world = world(FAST)?;
+    assert_code(&world.run(None, &["dev", "up"])?, 0);
+
+    let out = world.run(None, &["stop", "--every", "-y"])?;
+
+    assert_code(&out, 0);
+    assert_eq!(text(&out.stdout), "api  stopped\n");
+    assert!(all_gone(&world)?, "{:?}", world.instances()?);
+    Ok(())
+}
+
+#[test]
+fn stop_linger_json_has_the_dev_down_shape() -> TestResult {
+    let world = lingering_api()?;
+
+    let out = world.run(None, &["--json", "stop", "--linger"])?;
 
     assert_code(&out, 0);
     let env: Value = serde_json::from_str(&text(&out.stdout))?;

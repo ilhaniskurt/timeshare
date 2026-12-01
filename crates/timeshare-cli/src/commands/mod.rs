@@ -180,7 +180,17 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
             follow,
             raw,
         } => logs::run(&ctx, &service, lines, follow, raw),
-        UserCommand::Stop { service, force } => stop::run(&ctx, &service, force),
+        UserCommand::Stop {
+            service,
+            force,
+            linger,
+            every,
+            owned,
+            yes,
+        } => {
+            let bulk = stop::pick(linger, every).map(|pick| stop::Bulk { pick, owned, yes });
+            stop::run(&ctx, service.as_deref(), force, bulk.as_ref())
+        }
         UserCommand::Sweep { quiet } => sweep::run(&ctx, quiet),
         UserCommand::Doctor => doctor::run(&ctx),
         UserCommand::Events { unseen, context } => events::run(&ctx, unseen, context),

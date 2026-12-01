@@ -146,10 +146,23 @@ pub(crate) enum UserCommand {
     },
     /// Leave a service and stop it when no live holder is left.
     Stop {
-        service: String,
+        #[arg(required_unless_present_any = ["linger", "every"])]
+        service: Option<String>,
         /// Stop it now, even with other holders.
         #[arg(long)]
         force: bool,
+        /// Stop every instance in this project that no live holder uses (humans only).
+        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force"])]
+        linger: bool,
+        /// Stop every instance in this project, held or not; asks first (humans only).
+        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force"])]
+        every: bool,
+        /// Only instances a human started.
+        #[arg(long, requires = "bulk")]
+        owned: bool,
+        /// Do not ask.
+        #[arg(short = 'y', long, requires = "every", conflicts_with_all = ["linger", "service"])]
+        yes: bool,
     },
     /// Release dead sessions, reap dead supervisors and delete old files.
     Sweep {
