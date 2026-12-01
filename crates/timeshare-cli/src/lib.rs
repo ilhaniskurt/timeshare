@@ -18,8 +18,10 @@ mod view;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use timeshare_app::error::AppError;
+use timeshare_app::ports::session::CallerHint;
 use timeshare_domain::install::{BuildInfo, BuildKind};
 
 /// The version and build identity compiled into this binary.
@@ -35,7 +37,9 @@ pub fn build_info() -> BuildInfo {
 
 /// The whole command line: parses argv, runs the command and returns its exit code.
 pub fn run() -> ExitCode {
-    let command = args::Cli::command().version(build_info().version_line());
+    let command = args::Cli::command()
+        .version(build_info().version_line())
+        .color(help_color());
     let parsed = command
         .try_get_matches()
         .and_then(|m| args::Cli::from_arg_matches(&m));
@@ -54,6 +58,25 @@ pub fn run() -> ExitCode {
     };
     let deps = compose::deps_for(compose::CallerMode::Cli, Some(&command));
     commands::run(command, &cli.global, deps)
+}
+
+/// Whether clap may color its help and its usage errors: only when every stream that is a
+/// terminal is rich with color (not `NO_COLOR`, not `TERM=dumb`, not `--json`, not an agent).
+/// Clap itself writes no color to a pipe. The caller is asked about only on a terminal.
+fn help_color() -> clap::ColorChoice {
+    let json = std::env::args_os().skip(1).any(|a| a == "--json");
+    let screen = term::look::Screen::detect(json, || {
+        let deps = compose::deps_for(compose::CallerMode::Cli, None);
+        commands::is_agent(&deps, &CallerHint::default())
+    });
+    let fine = |stream_is_tty: bool, look: term::look::Look| !stream_is_tty || look.color;
+    if fine(std::io::stdout().is_terminal(), screen.out)
+        && fine(std::io::stderr().is_terminal(), screen.err)
+    {
+        clap::ColorChoice::Auto
+    } else {
+        clap::ColorChoice::Never
+    }
 }
 
 /// Help and version print as clap prints them. Other parse errors exit 2: as a `usage`

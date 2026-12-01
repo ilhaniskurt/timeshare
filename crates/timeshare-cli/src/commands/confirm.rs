@@ -1,6 +1,7 @@
 //! The confirmation prompt of the commands that change the user's setup.
 
 use crate::term::block::{Block, INDENT};
+use crate::term::live::drawing;
 use crate::term::look::Look;
 use crate::term::{Line, Tone};
 use std::io::{BufRead, IsTerminal, Write};
@@ -72,6 +73,10 @@ fn confirm_styled(
     if !is_terminal {
         return Err(AppError::NeedsYes("rerun with --yes".into()));
     }
+    debug_assert!(
+        !drawing(),
+        "a question while a live area is drawn breaks it"
+    );
     let text = question_text(what, look);
     let asked = prompt
         .write_all(text.as_bytes())

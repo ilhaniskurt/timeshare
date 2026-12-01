@@ -58,7 +58,9 @@ pub(crate) fn down(v: &DownView) -> Block {
             ),
             2,
         );
-        block.line(try_row("timeshare dev down --all"));
+    }
+    if !v.still_held.is_empty() {
+        block.long(2, try_row("timeshare dev down --all"));
     }
     warn_rows(&mut block, &v.warnings);
     block

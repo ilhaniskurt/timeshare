@@ -63,11 +63,39 @@ pub(crate) fn done_row(block: &mut Block, text: Line) {
     block.wrapped(marked(mark::ok(), text), 2);
 }
 
-/// One `! text` row for each warning, wrapped.
+/// One `! text` row for each warning, wrapped. A warning of several lines keeps them.
 pub(crate) fn warn_rows(block: &mut Block, warnings: &[String]) {
     for warning in warnings {
-        block.wrapped(marked(mark::warn(), plain(warning)), 2);
+        text_rows(block, 0, marked(mark::warn(), Line::new()), 2, warning);
     }
+}
+
+/// The lines of `text` as wrapped rows: the first after `prefix` (a mark and a blank, say), the
+/// others `hang` blanks further in than `lead`, each with the blanks it has of its own, so that
+/// the lines of a snippet with a caret stay under each other. Text from outside (an error of a
+/// tool, a config error) goes through here and not through one flattened row.
+pub(crate) fn text_rows(block: &mut Block, lead: usize, prefix: Line, hang: usize, text: &str) {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    block.wrapped_in(lead, prefix.append(plain(first.trim_end())), hang);
+    continuation_rows(block, lead + hang, lines);
+}
+
+/// The lines of `text` after its first, `lead` blanks in, as [`text_rows`] writes them.
+pub(crate) fn rest_rows(block: &mut Block, lead: usize, text: &str) {
+    continuation_rows(block, lead, text.lines().skip(1));
+}
+
+fn continuation_rows<'a>(block: &mut Block, lead: usize, lines: impl Iterator<Item = &'a str>) {
+    for line in lines.filter(|l| !l.trim().is_empty()) {
+        let own = line.len() - line.trim_start().len();
+        block.wrapped_in(lead + own, plain(line.trim()), 0);
+    }
+}
+
+/// The first line of `text`.
+pub(crate) fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default().trim_end()
 }
 
 /// A line of detail under a row, dim, wrapped: it starts `under` blanks in.
@@ -97,7 +125,8 @@ pub(crate) fn holder_names(holders: &[HolderView], max: usize) -> String {
 }
 
 /// A holder as a sentence: the name, `(human)` for a human who is not the caller, `(parked)`
-/// and the like for a session that is not live, and the note in quotes.
+/// and the like for a session that is not live, the note in quotes and the groups of a
+/// mismatch.
 fn holder_text(h: &HolderView) -> (String, bool) {
     let mut parts = vec![if h.you {
         "you".to_owned()
@@ -113,6 +142,9 @@ fn holder_text(h: &HolderView) -> (String, bool) {
     if let Some(note) = &h.note {
         parts.push(format!("\"{note}\""));
     }
+    if let Some(groups) = &h.mismatch {
+        parts.push(format!("(mismatch: {})", groups.join(", ")));
+    }
     let more = parts.len() > 1;
     (parts.join(" "), more)
 }
@@ -123,18 +155,13 @@ pub(crate) fn holders_line(holders: &[HolderView]) -> String {
     each.join(", ")
 }
 
-/// The holders that have more than a name, as [`holders_line`] writes them, with the groups of
-/// a mismatch. A holder with only a name is not listed.
+/// The holders that have more than a name, as [`holders_line`] writes them. A holder with
+/// only a name is not listed.
 pub(crate) fn holder_details(holders: &[HolderView]) -> Vec<String> {
     holders
         .iter()
-        .filter_map(|h| {
-            let (text, more) = holder_text(h);
-            match &h.mismatch {
-                Some(groups) => Some(format!("{text} (mismatch: {})", groups.join(", "))),
-                None => more.then_some(text),
-            }
-        })
+        .map(holder_text)
+        .filter_map(|(text, more)| more.then_some(text))
         .collect()
 }
 

@@ -107,8 +107,13 @@ pub(crate) fn run(ctx: &Ctx, mine: bool, all_projects: bool, context: bool) -> D
         return ctx.emit(&view, |v| v.context.clone().unwrap_or_default());
     }
     let report = wait(&ctx.screen.err, "Listing", || list(&ctx.deps, &req));
+    let scope = rich::ls::Scope {
+        all_projects,
+        mine,
+        in_project: crate::project_dir::has_config(&ctx.cwd),
+    };
     ctx.emit_rich(&report.map(ListView::from), human, |v, look| {
-        rich::ls::block(v, all_projects, look).render(look)
+        rich::ls::block(v, scope, look).render(look)
     })
 }
 

@@ -1,11 +1,11 @@
 //! `timeshare update`: replace the binary and the plugin from the install source.
 
 use super::confirm::confirm;
-use super::{Ctx, id_strings, plural, rich};
+use super::rich::update::Shown;
+use super::{Ctx, id_strings, plural};
 use crate::args::UpdateArgs;
 use crate::compose::{EnvSnapshot, install_deps};
 use crate::output::{Done, say};
-use crate::term::block::Block;
 use crate::term::look::Look;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -63,12 +63,12 @@ struct Outcome {
     view: UpdateView,
     text: String,
     /// The same, for a terminal.
-    rich: Block,
+    rich: Shown,
     error: Option<AppError>,
 }
 
 impl Outcome {
-    fn ended(mut view: UpdateView, result: UpdateResult, text: String, rich: Block) -> Self {
+    fn ended(mut view: UpdateView, result: UpdateResult, text: String, rich: Shown) -> Self {
         view.result = result;
         Self {
             view,
@@ -105,7 +105,7 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
     let block = check_block(&check).join("\n");
     let mut view = view_of(&check);
     if args.check {
-        let rich = rich::update::check_block(&check);
+        let rich = Shown::Check(check);
         return Ok(Outcome::ended(view, UpdateResult::Checked, block, rich));
     }
     if let BinaryStep::Refuse(msg) = &check.plan.binary {
@@ -114,13 +114,13 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
     let changes = changes(&check);
     if changes.is_empty() {
         let text = format!("{block}\nnothing to update");
-        let rich = rich::update::nothing_to_do(&check);
+        let rich = Shown::NothingToDo(check);
         return Ok(Outcome::ended(view, UpdateResult::NothingToDo, text, rich));
     }
     show_check(ctx, &check, &block);
     if !confirm(&changes, yes, &ctx.screen.err)? {
         let text = "nothing changed".to_owned();
-        let rich = rich::update::declined();
+        let rich = Shown::Declined;
         return Ok(Outcome::ended(view, UpdateResult::Declined, text, rich));
     }
     match &check.plan.binary {
@@ -138,14 +138,18 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
         StopFirst::Stop => true,
         StopFirst::NotNeeded => false,
         StopFirst::Cancel(message) => {
-            let rich = rich::update::cancelled(&message);
+            let rich = Shown::Cancelled(message.clone());
             return Ok(Outcome::ended(view, UpdateResult::Cancelled, message, rich));
         }
     };
     let report = update_apply(&ctx.deps, install, &check, stop_running, &Unobserved)?;
     let summary = summarize(&check, &report);
     let error = plugin_failure(&summary)?;
-    let rich = rich::update::summary(&check, &report, &summary);
+    let rich = Shown::Summary {
+        check,
+        report: report.clone(),
+        summary: summary.clone(),
+    };
     view.result = if summary.failed_after_binary {
         UpdateResult::Partial
     } else {
@@ -171,10 +175,7 @@ fn show_check(ctx: &Ctx, check: &UpdateCheck, block: &str) {
     }
     let err = &ctx.screen.err;
     if err.rich {
-        say(&format!(
-            "{}\n\n",
-            rich::update::check_block(check).render(err)
-        ));
+        say(&format!("{}\n\n", Shown::Check(check.clone()).render(err)));
     } else {
         say(&format!("{block}\n"));
     }
@@ -201,7 +202,7 @@ fn plugin_failure(summary: &Summary) -> Result<Option<AppError>, AppError> {
 }
 
 /// The lines `update` prints after it ran, and what they rest on.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Summary {
     lines: Vec<String>,
     pub(super) restart: bool,
@@ -414,6 +415,17 @@ fn check_block(check: &UpdateCheck) -> Vec<String> {
         ));
         lines.push(format!("         update: {}", schema_text(&check.schema)));
     }
+    let running = running_parts(check);
+    lines.push(if running.is_empty() {
+        "running  none".into()
+    } else {
+        format!("running  {}", running.join(", "))
+    });
+    lines
+}
+
+/// What runs now: the instances that keep the old binary, and the files of another schema.
+pub(super) fn running_parts(check: &UpdateCheck) -> Vec<String> {
     let n = check.running.len();
     let mut running = Vec::new();
     if n > 0 {
@@ -428,12 +440,7 @@ fn check_block(check: &UpdateCheck) -> Vec<String> {
             .iter()
             .map(|(schema, k)| format!("{k} unreadable, schema {schema}")),
     );
-    lines.push(if running.is_empty() {
-        "running  none".into()
-    } else {
-        format!("running  {}", running.join(", "))
-    });
-    lines
+    running
 }
 
 /// What the prompt lists: the parts that change.

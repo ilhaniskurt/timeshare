@@ -18,7 +18,7 @@ fn event(ago_secs: u64, service: &str, kind: EventKind) -> Event {
 }
 
 fn text(events: &[Event], columns: usize) -> String {
-    block(events, NOW).render(&look(columns))
+    block(events, NOW, &BTreeMap::new(), &look(columns)).render(&look(columns))
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn a_row_has_the_time_the_service_and_the_words() {
         100,
     );
     let rows: Vec<&str> = out.lines().collect();
-    assert_eq!(rows.len(), 2, "{out}");
+    assert_eq!(rows.len(), 3, "{out}");
     assert!(rows[0].starts_with("  4m ago"), "{out}");
     assert!(
         rows[0].contains("api") && rows[0].ends_with("started"),
@@ -164,4 +164,68 @@ fn no_events_is_a_friendly_line_and_a_long_row_wraps_without_losing_words() {
             "{out}"
         );
     }
+}
+
+fn urls() -> BTreeMap<InstanceId, String> {
+    BTreeMap::from([
+        (
+            InstanceId("demo.api.1.0".into()),
+            "http://localhost:5000".into(),
+        ),
+        (
+            InstanceId("demo.web.1.0".into()),
+            "http://localhost:5001".into(),
+        ),
+    ])
+}
+
+fn text_with_urls(events: &[Event], columns: usize) -> String {
+    block(events, NOW, &urls(), &look(columns)).render(&look(columns))
+}
+
+#[test]
+fn the_url_tells_two_instances_of_one_service_apart_and_the_columns_line_up() {
+    let mut other = event(30, "api", EventKind::Started);
+    other.instance = InstanceId("demo.api.2.0".into());
+    let out = text_with_urls(&[event(60, "api", EventKind::Started), other], 100);
+    let rows: Vec<&str> = out.lines().collect();
+    assert!(rows[0].contains("http://localhost:5000"), "{out}");
+    assert!(!rows[1].contains("http://"), "{out}");
+    assert_eq!(rows.len(), 2, "{out}");
+}
+
+#[test]
+fn a_crash_has_its_log_command_and_a_restart_the_advice_of_the_plain_text() {
+    let out = text_with_urls(
+        &[
+            event(10, "api", EventKind::Crashed { code: Some(2) }),
+            event(5, "web", EventKind::Restarted { note: None }),
+        ],
+        100,
+    );
+    assert!(out.contains("try  timeshare logs api -n 50"), "{out}");
+    assert!(
+        out.contains("wait for ready before treating failed requests as bugs"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_narrow_terminal_moves_the_url_after_the_words_and_every_row_fits() {
+    let events = [event(60, "api", EventKind::Started)];
+    for columns in WIDTHS {
+        let out = text_with_urls(&events, columns);
+        assert!(out.contains("http://localhost:5000"), "{columns}: {out}");
+        assert_fits(&out, columns);
+    }
+    let narrow = text_with_urls(&events, 40);
+    assert!(!narrow.contains("SERVICE"), "{narrow}");
+    assert!(
+        narrow
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .ends_with("started"),
+        "{narrow}"
+    );
 }

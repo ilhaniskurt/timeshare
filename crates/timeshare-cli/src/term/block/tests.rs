@@ -80,3 +80,64 @@ fn a_lead_stays_when_a_word_is_cut_at_the_start_of_a_row() {
         .collect();
     assert_eq!(letters, "abcdefghijklmnopqrstuvwxyz");
 }
+
+fn dim_row(text: &str) -> Line {
+    Line::new().text(Tone::Dim, text)
+}
+
+#[test]
+fn facts_break_between_facts_and_never_start_or_end_a_row_with_the_separator() {
+    let facts = vec![
+        dim_row("held by you, alice"),
+        dim_row("human hold, 11h 58m left"),
+        dim_row("/tmp/tslook/world/repo"),
+    ];
+    for columns in [30usize, 40, 50, 60, 120] {
+        let mut block = Block::new();
+        block.facts(2, facts.clone());
+        let out = block.render(&look(columns));
+        for row in out.lines() {
+            assert!(
+                !row.trim().starts_with('·') && !row.trim().ends_with('·'),
+                "{columns}: {out}"
+            );
+            assert!(width(row) <= columns, "{columns}: {out}");
+        }
+        let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        for fact in [
+            "held by you, alice",
+            "human hold, 11h 58m left",
+            "/tmp/tslook/world/repo",
+        ] {
+            assert!(flat.contains(fact), "{columns}: {fact}: {out}");
+        }
+    }
+    let mut block = Block::new();
+    block.facts(2, facts);
+    assert_eq!(
+        block.render(&look(120)),
+        "    held by you, alice · human hold, 11h 58m left · /tmp/tslook/world/repo"
+    );
+}
+
+#[test]
+fn a_gutter_is_on_every_row_of_wrapped_text() {
+    let mut block = Block::new();
+    block.guttered(
+        2,
+        dim_row("│ "),
+        row("one two three four five six seven eight"),
+    );
+    let out = block.render(&look(24));
+    assert!(out.lines().count() > 1, "{out}");
+    assert!(out.lines().all(|r| r.starts_with("    │ ")), "{out}");
+    assert!(out.lines().all(|r| width(r) <= 24), "{out}");
+}
+
+#[test]
+fn a_long_row_is_never_broken() {
+    let command = "timeshare up frontend-service --shared-deps --here";
+    let mut block = Block::new();
+    block.long(2, row(command));
+    assert_eq!(block.render(&look(20)), format!("    {command}"));
+}

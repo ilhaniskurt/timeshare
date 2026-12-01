@@ -29,7 +29,13 @@ impl From<SweepReport> for SweepView {
 
 /// `quiet` drops the text of a successful sweep; errors still go to stderr.
 pub(super) fn run(ctx: &Ctx, quiet: bool) -> Done {
-    let result = wait(&ctx.screen.err, "Sweeping", || sweep(&ctx.deps)).map(SweepView::from);
+    let run = || sweep(&ctx.deps);
+    let swept = if quiet {
+        run()
+    } else {
+        wait(&ctx.screen.err, "Sweeping", run)
+    };
+    let result = swept.map(SweepView::from);
     ctx.emit_rich(
         &result,
         |v| if quiet { String::new() } else { human(v) },

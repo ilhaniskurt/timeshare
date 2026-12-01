@@ -26,7 +26,7 @@ mod view;
 use crate::args::{Global, UserCommand};
 use crate::output::{Done, emit_failed_report, emit_with, error_text};
 use crate::term::look::{Look, Screen};
-use rich::error::rich_error;
+use rich::error::error_for;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -118,13 +118,7 @@ impl Ctx {
                     human(data)
                 }
             },
-            |e| {
-                if err.rich {
-                    rich_error(e, &err)
-                } else {
-                    error_human(e)
-                }
-            },
+            |e| error_for(&err, e, &error_human),
         )
     }
 
@@ -213,13 +207,7 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
                 global.json,
                 &Err::<(), _>(err),
                 |()| String::new(),
-                |e| {
-                    if screen.err.rich {
-                        rich_error(e, &screen.err)
-                    } else {
-                        error_text(e)
-                    }
-                },
+                |e| error_for(&screen.err, e, error_text),
             );
         }
     };

@@ -9,7 +9,7 @@
 //!     ! listening but not answering yet
 //! ```
 
-use super::{bold, holders_line, link, marked, note_row, plain, tone};
+use super::{bold, dim, holders_line, link, marked, plain, text_rows, tone};
 use crate::commands::up::{ServiceView, UpView};
 use crate::term::block::{Block, INDENT};
 use crate::term::look::Look;
@@ -24,41 +24,62 @@ pub(crate) fn summary(v: &UpView, look: &Look) -> String {
     block(&v.services, look).render(look)
 }
 
-/// The rows of the services.
+/// The rows of the services. What a narrow terminal drops (the state word, the action, a URL
+/// that does not fit beside the name) moves to the dim row under the service.
 pub(crate) fn block(services: &[ServiceView], look: &Look) -> Block {
     let mut block = Block::new();
     let room = look.width.saturating_sub(INDENT);
-    let fitted = fit(columns(services), false, room);
-    let kept_state = fitted.kept.contains(&"STATE");
-    for (service, row) in services.iter().zip(fitted.lines) {
-        block.line(row);
-        let mut notes = Vec::new();
-        if !kept_state {
-            notes.push(readiness(service).to_owned());
+    let mut fitted = fit(columns(services, true), false, room);
+    let url_moved = fitted.lines.iter().any(|l| l.width() > room);
+    if url_moved {
+        fitted = fit(columns(services, false), false, room);
+    }
+    let kept = |header: &str| fitted.kept.contains(&header);
+    let (state, action) = (kept("STATE"), kept("ACTION"));
+    for (service, row) in services.iter().zip(fitted.lines.iter()) {
+        block.line(row.clone());
+        let mut facts = Vec::new();
+        if url_moved {
+            facts.push(link(&service.url));
+        }
+        let mut texts = Vec::new();
+        if !state {
+            texts.push(readiness(service).to_owned());
+        }
+        if !action {
+            texts.push(action_text(service));
         }
         if !service.holders.is_empty() {
-            notes.push(format!("held by {}", holders_line(&service.holders)));
+            texts.push(format!("held by {}", holders_line(&service.holders)));
         }
-        notes.extend(
+        texts.extend(
             service
                 .capabilities
                 .iter()
                 .map(|(cap, on)| format!("{cap}: {}", if *on { "on" } else { "off" })),
         );
-        if !notes.is_empty() {
-            note_row(&mut block, 2, &notes.join(" · "));
-        }
+        facts.extend(texts.into_iter().map(dim));
+        block.facts(2, facts);
         for text in problems(service) {
-            block.wrapped_in(2, marked(mark::warn(), plain(text)), 2);
+            text_rows(&mut block, 2, marked(mark::warn(), Line::new()), 2, &text);
         }
     }
     block
 }
 
-fn columns(services: &[ServiceView]) -> Vec<Column> {
+/// What was done; a join despite a mismatch is a join here, the warning row says the rest.
+fn action_text(s: &ServiceView) -> String {
+    if s.mismatch.is_some() {
+        "joined".to_owned()
+    } else {
+        s.action.replace('_', " ")
+    }
+}
+
+fn columns(services: &[ServiceView], with_url: bool) -> Vec<Column> {
     let each =
         |cell: &dyn Fn(&ServiceView) -> Line| -> Vec<Line> { services.iter().map(cell).collect() };
-    vec![
+    let mut columns = vec![
         Column::new(
             "SERVICE",
             ALWAYS,
@@ -69,13 +90,16 @@ fn columns(services: &[ServiceView]) -> Vec<Column> {
             KEEP_STATE,
             each(&|s| tone(word_tone(s), readiness(s))),
         ),
-        Column::new("URL", ALWAYS, each(&|s| link(&s.url))),
-        Column::new(
-            "ACTION",
-            KEEP_ACTION,
-            each(&|s| plain(s.action.replace('_', " "))),
-        ),
-    ]
+    ];
+    if with_url {
+        columns.push(Column::new("URL", ALWAYS, each(&|s| link(&s.url))));
+    }
+    columns.push(Column::new(
+        "ACTION",
+        KEEP_ACTION,
+        each(&|s| plain(action_text(s))),
+    ));
+    columns
 }
 
 /// What the instance said when `up` returned: `ready`, `listening`, or `starting` when `up`

@@ -4,10 +4,11 @@
 //! dropped column move to that row, so no fact is lost and the URL stays whole.
 
 use super::{
-    bold, dim, holder_details, holder_names, holders_line, indented, link, note_row, plain,
-    try_row, warn_rows,
+    bold, dim, holder_details, holder_names, holders_line, indented, link, plain, try_row,
+    warn_rows,
 };
 use crate::commands::ls::{ForeignLine, InstanceLine, ListView, time_left};
+use crate::term::Line;
 use crate::term::block::{Block, INDENT};
 use crate::term::look::Look;
 use crate::term::table::{ALWAYS, Column, fit, home_path, state_dot, state_word_line};
@@ -21,18 +22,32 @@ const KEEP_CHECKOUT: u8 = 1;
 const KEEP_HELD_BY: u8 = 2;
 const KEEP_STATE: u8 = 3;
 
+/// How many holders the column names; the note row lists the others.
+const NAMED: usize = 2;
+
+/// What `ls` was asked for, and where: it decides what an empty list says.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scope {
+    pub all_projects: bool,
+    pub mine: bool,
+    pub in_project: bool,
+}
+
 /// The rows of `ls`. With `all_projects` the instances are grouped under the name of their
 /// project.
-pub(crate) fn block(v: &ListView, all_projects: bool, look: &Look) -> Block {
+pub(crate) fn block(v: &ListView, scope: Scope, look: &Look) -> Block {
     let mut block = Block::new();
     let room = look.width.saturating_sub(INDENT);
     if v.instances.is_empty() {
-        empty(&mut block, all_projects);
-    } else if all_projects {
-        grouped(&mut block, &v.instances, room);
+        empty(&mut block, scope);
     } else {
-        let all: Vec<&InstanceLine> = v.instances.iter().collect();
-        table(&mut block, &all, room, 0);
+        let under = if scope.all_projects { 2 } else { 0 };
+        let layout = Layout::of(&v.instances, room.saturating_sub(under));
+        if scope.all_projects {
+            grouped(&mut block, &v.instances, &layout);
+        } else {
+            group(&mut block, &v.instances, &layout, 0, 0..v.instances.len());
+        }
     }
     let foreign: Vec<String> = v.foreign.iter().map(foreign_text).collect();
     if !foreign.is_empty() || !v.warnings.is_empty() {
@@ -43,9 +58,18 @@ pub(crate) fn block(v: &ListView, all_projects: bool, look: &Look) -> Block {
     block
 }
 
-fn empty(block: &mut Block, all_projects: bool) {
-    if all_projects {
+/// Nothing listed: say why, and what helps. Outside a project `up` cannot help.
+fn empty(block: &mut Block, scope: Scope) {
+    if scope.all_projects {
         block.line(plain("No services are running in any project."));
+    } else if !scope.in_project {
+        block.line(plain(
+            "This directory has no timeshare.toml, so there is no project to list.",
+        ));
+        block.line(try_row("timeshare ls --all-projects"));
+    } else if scope.mine {
+        block.line(plain("You hold no running services here."));
+        block.line(try_row("timeshare ls"));
     } else {
         block.line(plain("No shared services are running here yet."));
         block.line(try_row("timeshare up"));
@@ -60,9 +84,10 @@ fn foreign_text(f: &ForeignLine) -> String {
     foreign_listener_text(f.port, &info)
 }
 
-/// One heading and one table for each project, in the order the projects first appear. A
-/// project whose name another project shares is told apart by its id.
-fn grouped(block: &mut Block, instances: &[InstanceLine], room: usize) {
+/// One heading and one table for each project, in the order the projects first appear, all
+/// with the columns of one layout so that they do not jump. A project whose name another
+/// project shares is told apart by its id.
+fn grouped(block: &mut Block, instances: &[InstanceLine], layout: &Layout) {
     let mut projects: Vec<&str> = Vec::new();
     for i in instances {
         if !projects.contains(&i.project.as_str()) {
@@ -76,51 +101,129 @@ fn grouped(block: &mut Block, instances: &[InstanceLine], room: usize) {
         }
         let shared = projects.iter().filter(|o| named(o) == named(id)).count() > 1;
         block.line(bold(if shared { (*id).to_owned() } else { named(id) }));
-        let of: Vec<&InstanceLine> = instances.iter().filter(|i| i.project == *id).collect();
-        table(block, &of, room, 2);
+        let of = (0..instances.len()).filter(|n| instances[*n].project == *id);
+        group(block, instances, layout, 2, of);
     }
 }
 
-/// The table of `instances` indented by `under`, each row followed by its notes.
-fn table(block: &mut Block, instances: &[&InstanceLine], room: usize, under: usize) {
-    let fitted = fit(columns(instances), true, room.saturating_sub(under));
-    let kept = |header: &str| fitted.kept.contains(&header);
-    let (state, held, place) = (kept("STATE"), kept("HELD BY"), kept("CHECKOUT"));
-    let mut lines = fitted.lines.into_iter();
-    if let Some(header) = lines.next() {
-        block.line(indented(under, header));
+/// The header of the layout, then each of the instances `of` with its notes, `under` blanks in.
+fn group(
+    block: &mut Block,
+    instances: &[InstanceLine],
+    layout: &Layout,
+    under: usize,
+    of: impl Iterator<Item = usize>,
+) {
+    block.line(indented(under, layout.header.clone()));
+    for n in of {
+        let (Some(instance), Some(row)) = (instances.get(n), layout.rows.get(n)) else {
+            continue;
+        };
+        block.line(indented(under, row.clone()));
+        block.facts(under + 2, layout.notes(instance));
     }
-    for (instance, row) in instances.iter().zip(lines) {
-        block.line(indented(under, row));
-        let notes = notes(instance, state, held, place);
-        if !notes.is_empty() {
-            note_row(block, under + 2, &notes.join(" · "));
+}
+
+/// The table of all instances, made once: the columns that fit, and what moved to the notes.
+struct Layout {
+    header: Line,
+    rows: Vec<Line>,
+    /// The headers of the columns that are there.
+    kept: Vec<&'static str>,
+    /// The URL did not fit beside the name: it leads the notes.
+    url_moved: bool,
+}
+
+impl Layout {
+    fn of(instances: &[InstanceLine], room: usize) -> Self {
+        let all: Vec<&InstanceLine> = instances.iter().collect();
+        let mut fitted = fit(columns(&all, true), true, room);
+        let url_moved = fitted.lines.iter().any(|l| l.width() > room);
+        if url_moved {
+            fitted = fit(columns(&all, false), true, room);
+        }
+        let mut lines = fitted.lines.into_iter();
+        Self {
+            header: lines.next().unwrap_or_default(),
+            rows: lines.collect(),
+            kept: fitted.kept,
+            url_moved,
         }
     }
+
+    fn has(&self, header: &str) -> bool {
+        self.kept.contains(&header)
+    }
+
+    /// What the columns do not show: the URL when it did not fit, the facts of a column that
+    /// went (all the holders when the column of holders went), holder details, the holders
+    /// that the column does not name, the time left of a linger or a human hold, and stale
+    /// groups.
+    fn notes(&self, i: &InstanceLine) -> Vec<Line> {
+        let mut facts = Vec::new();
+        if self.url_moved {
+            facts.push(link(&i.url));
+        }
+        let mut texts = Vec::new();
+        if !self.has("STATE") {
+            texts.push(i.state.to_owned());
+        }
+        if self.has("HELD BY") {
+            texts.extend(holder_details(i.holders.get(..NAMED).unwrap_or(&i.holders)));
+            if let Some(rest) = i.holders.get(NAMED..).filter(|r| !r.is_empty()) {
+                texts.push(format!("also held by {}", holders_line(rest)));
+            }
+        } else if i.holders.is_empty() {
+            texts.push("no holders".to_owned());
+        } else {
+            texts.push(format!("held by {}", holders_line(&i.holders)));
+        }
+        if let Some(left) = i.lingering_left_ms {
+            texts.push(format!("lingering, {} left", time_left(left)));
+        }
+        if let Some(left) = i.human_time_left_ms {
+            texts.push(format!("human hold, {} left", time_left(left)));
+        }
+        if let Some(groups) = &i.stale {
+            texts.push(format!("stale: {}", groups.join(", ")));
+        }
+        if !self.has("CHECKOUT") {
+            texts.push(place(i));
+        }
+        facts.extend(texts.into_iter().map(dim));
+        facts
+    }
 }
 
-fn columns(instances: &[&InstanceLine]) -> Vec<Column> {
-    let each = |cell: &dyn Fn(&InstanceLine) -> crate::term::Line| -> Vec<_> {
+fn columns(instances: &[&InstanceLine], with_url: bool) -> Vec<Column> {
+    let each = |cell: &dyn Fn(&InstanceLine) -> Line| -> Vec<Line> {
         instances.iter().map(|i| cell(i)).collect()
     };
-    vec![
+    let mut columns = vec![
         Column::new("SERVICE", ALWAYS, each(&|i| bold(&i.service))),
         Column::new("STATE", KEEP_STATE, each(&|i| state_word_line(i.state)))
             .compact("", each(&|i| state_dot(i.state))),
-        Column::new("URL", ALWAYS, each(&|i| link(&i.url))),
-        Column::new(
-            "HELD BY",
-            KEEP_HELD_BY,
-            each(&|i| {
-                if i.holders.is_empty() {
-                    dim("none")
-                } else {
-                    plain(holder_names(&i.holders, 2))
-                }
-            }),
-        ),
-        Column::new("CHECKOUT", KEEP_CHECKOUT, each(&|i| dim(place(i)))),
-    ]
+    ];
+    if with_url {
+        columns.push(Column::new("URL", ALWAYS, each(&|i| link(&i.url))));
+    }
+    columns.push(Column::new(
+        "HELD BY",
+        KEEP_HELD_BY,
+        each(&|i| {
+            if i.holders.is_empty() {
+                dim("none")
+            } else {
+                plain(holder_names(&i.holders, NAMED))
+            }
+        }),
+    ));
+    columns.push(Column::new(
+        "CHECKOUT",
+        KEEP_CHECKOUT,
+        each(&|i| dim(place(i))),
+    ));
+    columns
 }
 
 /// The worktree branch, or the path of the checkout with the home directory as `~`.
@@ -129,35 +232,6 @@ fn place(i: &InstanceLine) -> String {
         (Some(branch), true) => format!("worktree {branch}"),
         _ => home_path(Path::new(&i.checkout)),
     }
-}
-
-/// What the columns do not show: the facts of a column that went (the holders with their notes
-/// when the column of holders went), then holder details, the time left of a linger or a human hold, and stale groups.
-fn notes(i: &InstanceLine, state: bool, held: bool, place_kept: bool) -> Vec<String> {
-    let mut parts = Vec::new();
-    if !state {
-        parts.push(i.state.to_owned());
-    }
-    if held {
-        parts.extend(holder_details(&i.holders));
-    } else if i.holders.is_empty() {
-        parts.push("no holders".to_owned());
-    } else {
-        parts.push(format!("held by {}", holders_line(&i.holders)));
-    }
-    if let Some(left) = i.lingering_left_ms {
-        parts.push(format!("lingering, {} left", time_left(left)));
-    }
-    if let Some(left) = i.human_time_left_ms {
-        parts.push(format!("human hold, {} left", time_left(left)));
-    }
-    if let Some(groups) = &i.stale {
-        parts.push(format!("stale: {}", groups.join(", ")));
-    }
-    if !place_kept {
-        parts.push(place(i));
-    }
-    parts
 }
 
 #[cfg(test)]

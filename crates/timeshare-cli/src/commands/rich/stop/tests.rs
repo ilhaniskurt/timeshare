@@ -76,3 +76,14 @@ fn nothing_to_stop_and_cancelled_launches() {
     };
     assert_eq!(text(&down(&down_view(&one)), 80), "  ✔ cancelled 1 launch");
 }
+
+#[test]
+fn the_hint_for_what_is_still_held_is_given_once_and_indented() {
+    let report = DownReport {
+        still_held: vec![ServiceName("db".into()), ServiceName("cache".into())],
+        ..DownReport::default()
+    };
+    let out = text(&down(&down_view(&report)), 100);
+    assert_eq!(out.matches("try  timeshare dev down --all").count(), 1, "{out}");
+    assert!(out.ends_with("\n    try  timeshare dev down --all"), "{out}");
+}

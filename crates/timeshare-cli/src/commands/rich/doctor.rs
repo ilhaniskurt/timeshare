@@ -9,7 +9,7 @@
 //!     ✔ port 5000    api, free
 //! ```
 
-use super::{dim, indented, plain};
+use super::{dim, first_line, indented, plain, rest_rows};
 use crate::commands::doctor::DoctorView;
 use crate::term::block::{Block, INDENT};
 use crate::term::table::{home_path, mark, section};
@@ -21,6 +21,8 @@ struct Check {
     mark: Option<Line>,
     key: String,
     value: Line,
+    /// The text that `value` starts: its lines after the first go under it.
+    text: String,
 }
 
 fn check(mark: Line, key: impl Into<String>, value: Line) -> Check {
@@ -28,6 +30,17 @@ fn check(mark: Line, key: impl Into<String>, value: Line) -> Check {
         mark: Some(mark),
         key: key.into(),
         value,
+        text: String::new(),
+    }
+}
+
+/// A check whose value is outside text, which can have several lines (a config error shows
+/// the line of the file and a caret under it).
+fn check_text(mark: Line, key: impl Into<String>, text: &str) -> Check {
+    Check {
+        value: plain(first_line(text)),
+        text: text.to_owned(),
+        ..check(mark, key, Line::new())
     }
 }
 
@@ -36,6 +49,7 @@ fn fact(key: impl Into<String>, value: Line) -> Check {
         mark: None,
         key: key.into(),
         value,
+        text: String::new(),
     }
 }
 
@@ -57,6 +71,7 @@ pub(crate) fn block(v: &DoctorView, width: usize) -> Block {
         .map(|c| c.key.chars().count())
         .max()
         .unwrap_or(0);
+    let room = width.saturating_sub(INDENT);
     let stacked = width.saturating_sub(INDENT + 2 + 2 + keys + 2) < VALUE_MIN;
     let mut block = Block::new();
     for (title, rows) in sections {
@@ -65,9 +80,20 @@ pub(crate) fn block(v: &DoctorView, width: usize) -> Block {
         for row in rows {
             let mark = row.mark.unwrap_or_else(|| plain(" "));
             let head = mark.text(Tone::Plain, " ");
+            let own = 2 + 2 + row.key.chars().count() + 2 + row.value.width();
+            if stacked && row.text.is_empty() && own <= room {
+                // A short value stays beside its label, which takes the room it needs.
+                let line = head
+                    .text(Tone::Dim, row.key)
+                    .text(Tone::Plain, "  ")
+                    .append(row.value);
+                block.wrapped_in(2, line, 0);
+                continue;
+            }
             if stacked {
                 block.line(indented(2, head.text(Tone::Dim, row.key)));
                 block.wrapped_in(4, row.value, 0);
+                rest_rows(&mut block, 4, &row.text);
                 continue;
             }
             let key = format!("{:<keys$}", row.key);
@@ -76,6 +102,7 @@ pub(crate) fn block(v: &DoctorView, width: usize) -> Block {
                 .text(Tone::Plain, "  ")
                 .append(row.value);
             block.wrapped_in(2, line, keys + 4);
+            rest_rows(&mut block, keys + 6, &row.text);
         }
     }
     if !v.warnings.is_empty() {
@@ -92,10 +119,10 @@ fn session(v: &DoctorView) -> Vec<Check> {
             "identity",
             plain(&id.session_id).append(dim(format!(" (source: {})", id.source))),
         ),
-        (None, e) => check(
+        (None, e) => check_text(
             mark::warn(),
             "identity",
-            plain(format!("none ({})", e.as_deref().unwrap_or("unknown"))),
+            &format!("none ({})", e.as_deref().unwrap_or("unknown")),
         ),
     }]
 }
@@ -104,13 +131,12 @@ fn project(v: &DoctorView) -> Vec<Check> {
     let mut rows = vec![match (&v.config, &v.config_error) {
         (Some(summary), _) => check(mark::ok(), "config", plain(summary)),
         (None, e) => {
-            let why = plain(e.as_deref().unwrap_or("unknown"));
             let mark = if v.config_invalid {
                 mark::fail()
             } else {
                 mark::warn()
             };
-            check(mark, "config", why)
+            check_text(mark, "config", e.as_deref().unwrap_or("unknown"))
         }
     }];
     rows.extend(v.ports.iter().map(|p| {
@@ -127,11 +153,15 @@ fn project(v: &DoctorView) -> Vec<Check> {
 
 fn install(v: &DoctorView) -> Vec<Check> {
     let installed = match (&v.install, &v.install_error) {
+        // `install_line` writes `unknown (<path>)` for a binary whose install is not known.
+        (Some(line), _) if line.starts_with("unknown (") => {
+            check(mark::warn(), "install", plain(line))
+        }
         (Some(line), _) => check(mark::ok(), "install", plain(line)),
-        (None, e) => check(
+        (None, e) => check_text(
             mark::warn(),
             "install",
-            plain(format!("unknown ({})", e.as_deref().unwrap_or("unknown"))),
+            &format!("unknown ({})", e.as_deref().unwrap_or("unknown")),
         ),
     };
     vec![

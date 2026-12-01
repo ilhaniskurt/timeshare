@@ -147,3 +147,48 @@ fn every_row_fits_at_40_80_and_120_and_a_dropped_column_moves_its_fact_down() {
     let narrow = text(&services, 40);
     assert!(narrow.contains("listening"), "{narrow}");
 }
+
+#[test]
+fn a_dropped_action_moves_to_the_row_under_the_service() {
+    let out = text(
+        &[service(
+            "frontend",
+            UpAction::Started,
+            Some(ReadinessOutcome::Answered),
+        )],
+        40,
+    );
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("started"), "{out}");
+    assert!(flat.contains("http://localhost:508"), "{out}");
+    assert_fits(&out, 40);
+}
+
+#[test]
+fn a_url_that_does_not_fit_beside_a_long_name_moves_under_it_whole() {
+    let mut s = service(
+        "a-service-with-a-very-long-name",
+        UpAction::Joined,
+        Some(ReadinessOutcome::Answered),
+    );
+    s.url = "http://localhost:50123/with/a/path".into();
+    for columns in [40, 50] {
+        let out = text(std::slice::from_ref(&s), columns);
+        assert!(
+            out.contains("http://localhost:50123/with/a/path"),
+            "{columns}: {out}"
+        );
+        assert!(!out.contains('…'), "{columns}: {out}");
+        assert_fits(&out, columns);
+    }
+}
+
+#[test]
+fn a_warning_of_several_lines_keeps_its_lines() {
+    let mut s = service("api", UpAction::Started, Some(ReadinessOutcome::Answered));
+    s.warnings = vec!["first line\n  second line\n    ^ caret".into()];
+    let out = text(&[s], 100);
+    assert!(out.contains("    ! first line\n"), "{out}");
+    assert!(out.contains("\n        second line\n"), "{out}");
+    assert!(out.contains("\n          ^ caret"), "{out}");
+}

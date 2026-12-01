@@ -132,7 +132,8 @@ pub(crate) fn fit(mut columns: Vec<Column>, headed: bool, width: usize) -> Fitte
 }
 
 fn aligned(row: Vec<Line>, widths: &[usize]) -> Line {
-    let last = row.len().saturating_sub(1);
+    // A cell with no text at the end (a header of a compact column) pads nothing before it.
+    let last = row.iter().rposition(|c| c.width() > 0).unwrap_or(0);
     let mut line = Line::new();
     for (c, cell) in row.into_iter().enumerate() {
         let room = widths
@@ -189,12 +190,7 @@ pub(crate) mod mark {
     expect(dead_code, reason = "the live rows of up use it, in the next commit")
 )]
 pub(crate) fn state_line(state: InstanceState, exit_code: Option<i32>) -> Line {
-    let tone = match state {
-        InstanceState::Ready => Tone::Good,
-        InstanceState::Starting | InstanceState::Restarting => Tone::Warn,
-        InstanceState::Crashed => Tone::Bad,
-        InstanceState::Stopping { .. } | InstanceState::Stopped { .. } => Tone::Grey,
-    };
+    let tone = word_tone(state.as_str());
     Line::new()
         .text(tone, "●")
         .text(Tone::Plain, " ")

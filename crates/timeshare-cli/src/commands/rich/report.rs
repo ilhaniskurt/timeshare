@@ -16,6 +16,9 @@ use timeshare_app::usecases::report::{ProjectSummary, Report, ReportRequest, Rep
 use timeshare_domain::telemetry::{Day, Since};
 use timeshare_domain::time::Timestamp;
 
+/// A value needs this many columns beside the labels, or the report uses the narrow layout.
+const NARROW_VALUE: usize = 24;
+
 /// A value in a section: its label and the line that shows it.
 type Fact = (&'static str, Line);
 
@@ -62,13 +65,9 @@ pub(crate) fn block(view: &ReportView, req: &ReportRequest, look: &Look) -> Bloc
 
 fn footer(block: &mut Block, data_dir: &Path) {
     block.wrapped(dim(LOCAL_ONLY), 0);
-    block.wrapped(
-        dim(format!(
-            "Data: {}   Turn off: [telemetry] enabled = false",
-            home_path(data_dir)
-        )),
-        6,
-    );
+    // The path is not cut: a person copies it.
+    block.long(0, dim(format!("Data: {}", home_path(data_dir))));
+    block.wrapped(dim("Turn off: [telemetry] enabled = false"), 10);
 }
 
 fn report(block: &mut Block, r: &Report, req: &ReportRequest, room: usize) {
@@ -80,21 +79,34 @@ fn report(block: &mut Block, r: &Report, req: &ReportRequest, room: usize) {
         ("Agent behaviour", agents(&r.total, req.project.is_some())),
         ("Housekeeping", housekeeping(&r.total)),
     ];
-    let keys = sections
-        .iter()
-        .flat_map(|(_, facts)| facts)
-        .map(|(label, _)| label.chars().count())
-        .max()
-        .unwrap_or(0);
     for (title, facts) in sections {
         block.gap();
         block.line(section(title));
+        let keys = facts
+            .iter()
+            .map(|(label, _)| label.chars().count())
+            .max()
+            .unwrap_or(0);
+        // In a narrow terminal the labels would leave no room for a value: a row that fits
+        // stays on one line with its own label, and one that does not puts the value under.
+        let narrow = room.saturating_sub(2 + keys + 2) < NARROW_VALUE;
         for (label, line) in facts {
-            let row = Line::new()
-                .text(Tone::Dim, format!("{label:<keys$}"))
-                .text(Tone::Plain, "  ")
-                .append(line);
-            block.wrapped_in(2, row, keys + 2);
+            if !narrow {
+                let row = Line::new()
+                    .text(Tone::Dim, format!("{label:<keys$}"))
+                    .text(Tone::Plain, "  ")
+                    .append(line);
+                block.wrapped_in(2, row, keys + 2);
+                continue;
+            }
+            let own = label.chars().count() + 2 + line.width();
+            if own + 2 <= room {
+                let row = dim(label).text(Tone::Plain, "  ").append(line);
+                block.wrapped_in(2, row, 0);
+            } else {
+                block.line(indented(2, dim(label)));
+                block.wrapped_in(4, line, 0);
+            }
         }
     }
     block.gap();
@@ -169,7 +181,7 @@ fn processes(t: &Summary) -> Vec<Fact> {
             pair(approx(t.uptime_p50_ms), approx(t.uptime_p90_ms)),
         ),
         (
-            "peak memory p50 / p90",
+            "peak process memory p50 / p90",
             pair(
                 megabytes(t.peak_process_rss_p50_mb),
                 megabytes(t.peak_process_rss_p90_mb),
@@ -238,8 +250,29 @@ fn projects(block: &mut Block, r: &Report, room: usize) {
         Column::new("FIRST SEEN", 2, each(&|p| dim(day(p.first_seen)))),
         Column::new("LAST SEEN", 1, each(&|p| dim(day(p.last_seen)))),
     ];
-    let table = fit(columns, true, room.saturating_sub(2)).lines;
-    block.lines(table.into_iter().map(|row| indented(2, row)));
+    let fitted = fit(columns, true, room.saturating_sub(2));
+    let mut lines = fitted.lines.into_iter();
+    if let Some(header) = lines.next() {
+        block.line(indented(2, header));
+    }
+    for (project, row) in r.projects.iter().zip(lines) {
+        block.line(indented(2, row));
+        let left_out = |header: &str| !fitted.kept.contains(&header);
+        let mut facts = Vec::new();
+        if left_out("UP") {
+            facts.push(format!("up {}", project.summary.resolutions));
+        }
+        if left_out("JOINED") {
+            facts.push(format!("joined {}", percent(project.summary.share_rate)));
+        }
+        if left_out("FIRST SEEN") {
+            facts.push(format!("first seen {}", day(project.first_seen)));
+        }
+        if left_out("LAST SEEN") {
+            facts.push(format!("last seen {}", day(project.last_seen)));
+        }
+        block.facts(4, facts.into_iter().map(dim).collect());
+    }
 }
 
 #[cfg(test)]

@@ -151,7 +151,35 @@ fn a_narrow_terminal_puts_the_value_under_its_label() {
     assert_eq!(rows[at], "    ✔ identity");
     assert_eq!(rows[at + 1], "      s-ab12 (source: env");
     assert!(out.contains("/usr/bin/timeshare"), "{out}");
+    assert!(rows.contains(&"      platform  linux"), "{out}");
     for columns in WIDTHS {
         assert_fits(&text(&view(), columns), columns);
     }
+}
+
+#[test]
+fn a_config_error_of_several_lines_keeps_its_caret_under_its_line() {
+    let mut v = view();
+    v.config = None;
+    v.config_invalid = true;
+    v.config_error = Some("timeshare.toml: bad value\n  |\n3 | port = x\n  |        ^".into());
+    let out = text(&v, 100);
+    let rows: Vec<&str> = out.lines().collect();
+    let at = rows
+        .iter()
+        .position(|r| r.contains("✖ config"))
+        .unwrap_or(0);
+    let bar = |row: &str| column_of(row, "|");
+    assert_eq!(bar(rows[at + 1]), bar(rows[at + 3]), "{out}");
+    assert!(rows[at + 3].contains('^'), "{out}");
+    assert!(rows[at + 2].contains("3 | port = x"), "{out}");
+}
+
+#[test]
+fn an_install_that_is_not_known_is_a_warning_and_a_known_one_is_fine() {
+    let mut v = view();
+    v.install = Some("unknown (/usr/bin/timeshare)".into());
+    assert!(row(&text(&v, 100), "install").contains('!'));
+    v.install = Some("release 0.2.0 (receipt /r)".into());
+    assert!(row(&text(&v, 100), "install").contains('✔'));
 }

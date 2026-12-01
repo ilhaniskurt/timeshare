@@ -157,3 +157,76 @@ fn a_recorded_failure_of_an_unknown_text_keeps_its_lines() {
     let text = rich_recorded(&recorded, &look(80, false));
     assert_eq!(text, "  ✖ the message\n    more\n");
 }
+
+#[test]
+fn a_not_found_error_is_a_sentence_and_says_where_to_look() {
+    let text = rich_error(
+        &AppError::NotFound("service 'nope'".into()),
+        &look(100, false),
+    );
+    assert_eq!(
+        text,
+        "  ✖ service 'nope' was not found\n    try  timeshare ls\n"
+    );
+    let sentence = rich_error(
+        &AppError::NotFound("no instance of api to stop".into()),
+        &look(100, false),
+    );
+    assert_eq!(
+        sentence,
+        "  ✖ no instance of api to stop\n    try  timeshare ls\n"
+    );
+    let other = rich_error(
+        &AppError::NotFound("no claim to annotate".into()),
+        &look(100, false),
+    );
+    assert_eq!(other, "  ✖ no claim to annotate\n");
+}
+
+#[test]
+fn a_not_found_error_keeps_its_plain_text_and_hints() {
+    let e = AppError::NotFound("service 'nope'".into());
+    assert_eq!(crate::output::error_text(&e), "timeshare: service 'nope'\n");
+    assert_eq!(e.hint_commands(), Vec::<String>::new());
+    assert_eq!(e.to_string(), "service 'nope'");
+}
+
+#[test]
+fn a_message_of_several_lines_keeps_them_and_the_blanks_of_each() {
+    let e = AppError::Internal("bad toml at line 3\n  x = \n      ^ expected a value".into());
+    let text = rich_error(&e, &look(100, false));
+    assert_eq!(
+        text,
+        "  ✖ bad toml at line 3\n      x =\n          ^ expected a value\n"
+    );
+}
+
+#[test]
+fn a_long_row_of_the_log_has_the_gutter_on_every_row_and_a_command_is_never_broken() {
+    let tail = "word ".repeat(30);
+    let text = rich_error(&not_ready(&[tail.trim()]), &look(40, false));
+    let gutter: Vec<&str> = text.lines().filter(|r| r.contains('│')).collect();
+    assert!(gutter.len() > 2, "{text}");
+    let after: Vec<&str> = text
+        .lines()
+        .skip_while(|r| !r.contains('│'))
+        .take_while(|r| r.contains('│'))
+        .collect();
+    assert_eq!(after.len(), gutter.len(), "{text}");
+    let long = AppError::AgentSession {
+        instead: "a-very-long-command-name-that-passes-forty-columns",
+    };
+    let text = rich_error(&long, &look(40, false));
+    assert!(
+        text.contains("    try  timeshare a-very-long-command-name-that-passes-forty-columns\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn error_for_picks_the_text_by_the_look() {
+    let e = AppError::NotFound("service 'x'".into());
+    let plain = |e: &AppError| format!("plain {e}");
+    assert_eq!(error_for(&Look::PLAIN, &e, plain), "plain service 'x'");
+    assert!(error_for(&look(80, false), &e, plain).starts_with("  ✖ "));
+}

@@ -237,3 +237,40 @@ fn savings_are_green() {
         .unwrap_or_default();
     assert!(row.contains("\x1b[38;5;2m73"), "{row:?}");
 }
+
+#[test]
+fn a_narrow_terminal_keeps_the_facts_of_a_dropped_project_column_under_the_project() {
+    let out = text(&ReportView::Report(report()), &request(), 40);
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in ["120", "61%", "2023-11-14", "2027-01-15"] {
+        assert!(flat.contains(fact), "{fact}: {out}");
+    }
+    assert_fits(&out, 40);
+}
+
+#[test]
+fn the_process_memory_has_the_label_of_the_plain_text() {
+    let out = text(&ReportView::Report(report()), &request(), 120);
+    assert!(out.contains("peak process memory p50 / p90"), "{out}");
+}
+
+#[test]
+fn a_narrow_terminal_keeps_a_label_with_its_value_and_wide_values_under_their_label() {
+    let out = text(&ReportView::Report(report()), &request(), 40);
+    let rows: Vec<&str> = out.lines().collect();
+    assert!(rows.contains(&"    up resolutions  120"), "{out}");
+    assert!(rows.contains(&"    joined  61%"), "{out}");
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("no instance 24 fingerprint differed 6 (deps 3) capacity 2"),
+        "{out}"
+    );
+    // No value is cut into pieces of a few letters.
+    assert!(
+        !rows.iter().any(|r| !r.trim().is_empty()
+            && r.trim().len() < 4
+            && r.trim().chars().all(char::is_alphabetic)),
+        "{out}"
+    );
+    assert_fits(&out, 40);
+}

@@ -56,9 +56,17 @@ fn list(instances: Vec<InstanceView>) -> ListView {
     })
 }
 
+fn scope(all_projects: bool) -> Scope {
+    Scope {
+        all_projects,
+        mine: false,
+        in_project: true,
+    }
+}
+
 fn text(v: &ListView, all: bool, columns: usize) -> String {
     let look = look(columns);
-    block(v, all, &look).render(&look)
+    block(v, scope(all), &look).render(&look)
 }
 
 fn two() -> ListView {
@@ -289,4 +297,147 @@ fn when_the_holders_column_goes_their_notes_come_with_their_names_once() {
         joined.contains("held by you, alice (human) \"on it\""),
         "{out}"
     );
+}
+
+fn holder_with(label: &str, mismatch: Option<Vec<String>>) -> HolderLine {
+    HolderLine {
+        mismatch,
+        ..holder(label, HolderKind::Agent, None, false)
+    }
+}
+
+fn with_scope(v: &ListView, scope: Scope, columns: usize) -> String {
+    let look = look(columns);
+    block(v, scope, &look).render(&look)
+}
+
+#[test]
+fn an_empty_list_says_why_by_what_was_asked_and_where() {
+    let empty = list(Vec::new());
+    let ask = |all_projects, mine, in_project| {
+        let scope = Scope {
+            all_projects,
+            mine,
+            in_project,
+        };
+        with_scope(&empty, scope, 100)
+    };
+    let mine = ask(false, true, true);
+    assert!(
+        mine.starts_with("  You hold no running services here."),
+        "{mine}"
+    );
+    assert!(!mine.contains("timeshare up"), "{mine}");
+    let outside = ask(false, false, false);
+    assert!(outside.contains("no timeshare.toml"), "{outside}");
+    assert!(!outside.contains("timeshare up"), "{outside}");
+    assert!(
+        outside.ends_with("try  timeshare ls --all-projects"),
+        "{outside}"
+    );
+    assert!(ask(false, false, true).ends_with("try  timeshare up"));
+}
+
+#[test]
+fn a_third_holder_and_one_with_a_mismatch_are_never_lost_in_a_wide_terminal() {
+    let holders = vec![
+        holder("me", HolderKind::Agent, None, true),
+        holder("alice", HolderKind::Agent, None, false),
+        holder("bob", HolderKind::Agent, None, false),
+        holder_with("carol", Some(vec!["deps".into()])),
+    ];
+    let v = list(vec![shown(
+        "rota-1a2b3c4d",
+        "api",
+        InstanceState::Ready,
+        holders,
+    )]);
+    let out = text(&v, false, 160);
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("you, alice +2"), "{out}");
+    assert!(
+        flat.contains("also held by bob, carol (mismatch: deps)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_groups_of_a_mismatch_stay_when_the_holders_column_goes() {
+    let holders = vec![holder_with("carol", Some(vec!["deps".into()]))];
+    let v = list(vec![shown(
+        "rota-1a2b3c4d",
+        "api",
+        InstanceState::Ready,
+        holders,
+    )]);
+    let out = text(&v, false, 40);
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("held by carol (mismatch: deps)"), "{out}");
+}
+
+#[test]
+fn a_url_that_does_not_fit_beside_a_long_name_moves_under_it_whole() {
+    let v = list(vec![shown(
+        "rota-1a2b3c4d",
+        "a-service-with-a-very-long-name",
+        InstanceState::Ready,
+        Vec::new(),
+    )]);
+    let url = &v.instances[0].url.clone();
+    for columns in [40, 50] {
+        let out = text(&v, false, columns);
+        assert!(out.contains(url.as_str()), "{columns}: {out}");
+        assert!(!out.contains('…'), "{columns}: {out}");
+        assert_fits(&out, columns);
+    }
+}
+
+#[test]
+fn the_columns_of_every_project_have_the_same_widths() {
+    let v = list(vec![
+        shown("rota-1a2b3c4d", "api", InstanceState::Ready, Vec::new()),
+        shown(
+            "blog-00000000",
+            "a-longer-service",
+            InstanceState::Starting,
+            Vec::new(),
+        ),
+    ]);
+    let out = text(&v, true, 120);
+    let urls: Vec<Option<usize>> = out
+        .lines()
+        .filter(|r| r.contains("http://"))
+        .map(|r| column_of(r, "http://"))
+        .collect();
+    assert_eq!(urls.len(), 2, "{out}");
+    assert_eq!(urls[0], urls[1], "{out}");
+}
+
+#[test]
+fn the_notes_never_start_or_end_with_a_separator_at_any_width() {
+    let mut a = shown(
+        "rota-1a2b3c4d",
+        "api",
+        InstanceState::Ready,
+        vec![holder(
+            "me",
+            HolderKind::Agent,
+            Some("a note about it"),
+            true,
+        )],
+    );
+    a.lingering_left = Some(Duration::from_mins(5));
+    a.human_time_left = Some(Duration::from_hours(2));
+    a.stale = Some(vec!["deps".into()]);
+    let v = list(vec![a]);
+    for columns in [34, 40, 50, 60, 80, 120] {
+        let out = text(&v, false, columns);
+        for row in out.lines() {
+            assert!(
+                !row.trim().starts_with('·') && !row.trim().ends_with('·'),
+                "{columns}: {out}"
+            );
+        }
+        assert_fits(&out, columns);
+    }
 }
