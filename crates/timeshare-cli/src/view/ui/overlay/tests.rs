@@ -301,7 +301,11 @@ fn a_selected_profile_that_wraps_is_one_uniform_block() {
     let rows = selected_rows(&p, 68);
     assert!(rows.len() >= 2, "{rows:?}");
     for row in &rows {
-        assert_eq!(row.width(), 68, "{row}");
+        assert_eq!(
+            row.width(),
+            70,
+            "the 68 of the text and a blank on each side: {row}"
+        );
         for span in &row.spans {
             assert!(
                 span.style.add_modifier.contains(Modifier::REVERSED),
@@ -321,9 +325,10 @@ fn a_selected_profile_that_wraps_is_one_uniform_block() {
 
 #[test]
 fn a_profile_that_fills_the_row_exactly_is_one_row() {
-    // The prefix is ` p  ` (4 cells), the rest `<services>  (auto) `: with 56 characters of
-    // services the text fills the 64 cells, and its last blank does not fit.
-    for services in [55, 56, 57] {
+    // The prefix is `p  ` (3 cells) in 68 columns of text, the rest `<services>  (auto) `
+    // has 65: with 56 characters of services it fills them with its last blank, with 57 the
+    // last blank does not fit.
+    for services in [56, 57, 58] {
         let p = ProfileView {
             name: "p".into(),
             services: vec![svc(&"s".repeat(services))],
@@ -331,7 +336,7 @@ fn a_profile_that_fills_the_row_exactly_is_one_row() {
         };
         for selected in [true, false] {
             let rows = profile_rows(&p, 1, selected, 68);
-            let expect = if services == 57 { 2 } else { 1 };
+            let expect = if services == 58 { 2 } else { 1 };
             assert_eq!(
                 rows.len(),
                 expect,
@@ -367,7 +372,7 @@ fn a_wide_profile_is_marked_through_the_whole_box_in_the_frame() -> TestResult {
         .collect();
     assert!(marked.len() >= 2, "{}", shot.text());
     for y in marked {
-        for x in left + 1..left + 69 {
+        for x in left + 1..left + 71 {
             assert!(
                 shot.style_at(x, y)
                     .add_modifier
@@ -377,5 +382,93 @@ fn a_wide_profile_is_marked_through_the_whole_box_in_the_frame() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+/// The column of the corner of the box titled `title`, and its row.
+fn corner(shot: &Shot, title: &str) -> TestResult<(u16, u16)> {
+    shot.find(&format!("╭ {title} "))
+        .ok_or_else(|| format!("no `{title}` box:\n{}", shot.text()).into())
+}
+
+/// Whether some `needle` of `shot` starts at column `x`.
+fn starts_at(shot: &Shot, needle: &str, x: u16) -> bool {
+    shot.find_all(needle).iter().any(|(at, _)| *at == x)
+}
+
+#[test]
+fn the_text_of_every_overlay_starts_one_blank_cell_inside_the_border() -> TestResult {
+    let log = FakeLog::numbered(3);
+    // Help: the first key and the closing hint.
+    let mut model = model_of(spec_view(), (124, 40));
+    press(&mut model, KeyCode::Char('?'));
+    let shot = render(&model, 124, 40)?;
+    let (left, top) = corner(&shot, "Keys")?;
+    let first = HELP.first().ok_or("no help rows")?;
+    assert!(starts_at(&shot, first.keys, left + 2), "{}", shot.text());
+    assert!(
+        starts_at(&shot, "Esc or ? closes this", left + 2),
+        "{}",
+        shot.text()
+    );
+    for y in top + 1..top + 5 {
+        assert_eq!(
+            shot.row(y).chars().nth(usize::from(left) + 1),
+            Some(' '),
+            "{}",
+            shot.text()
+        );
+    }
+    // The box is two columns wider than before where there is room.
+    let right = shot
+        .find_all("╮")
+        .into_iter()
+        .find(|(_, y)| *y == top)
+        .ok_or("no corner")?
+        .0;
+    assert_eq!(right - left + 1, 102);
+    // The restart question.
+    let mut model = model_of(spec_view(), (100, 30));
+    open(&mut model, 1, &log);
+    press(&mut model, KeyCode::Char('r'));
+    let shot = render(&model, 100, 30)?;
+    let (left, _) = corner(&shot, "Restart")?;
+    assert!(
+        starts_at(&shot, "Restart api?", left + 2),
+        "{}",
+        shot.text()
+    );
+    assert!(starts_at(&shot, "y restart", left + 2), "{}", shot.text());
+    // The profile list: the selected block spans the inside, its text starts at the same
+    // column as the hint and as the other rows.
+    let mut model = model_of(with_profiles(), (100, 30));
+    press(&mut model, KeyCode::Char('u'));
+    let shot = render(&model, 100, 30)?;
+    let (left, _) = corner(&shot, "Launch a profile")?;
+    for needle in ["default", "web-only", "↑↓ choose"] {
+        assert!(
+            starts_at(&shot, needle, left + 2),
+            "{needle}\n{}",
+            shot.text()
+        );
+    }
+    let (_, y) = shot.find("default").ok_or("no default")?;
+    let box_width = 72;
+    for x in left + 1..left + box_width - 1 {
+        assert!(
+            shot.style_at(x, y)
+                .add_modifier
+                .contains(Modifier::REVERSED),
+            "cell {x} of the selected row\n{}",
+            shot.text()
+        );
+    }
+    let (_, other) = shot.find("web-only").ok_or("no web-only")?;
+    assert!(
+        !shot
+            .style_at(left + 1, other)
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
     Ok(())
 }

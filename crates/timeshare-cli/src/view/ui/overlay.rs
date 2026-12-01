@@ -18,7 +18,9 @@ use timeshare_app::usecases::dev_run::ProfileView;
 use timeshare_domain::resolution::Mode;
 
 /// The widest box.
-const BOX_MAX: u16 = 100;
+const BOX_MAX: u16 = 102;
+/// The blank cells between a border and the text, at each side.
+const PAD: u16 = 1;
 /// The hint of the search box.
 const SEARCH_HINT: &str = "Enter search · Esc cancel";
 
@@ -55,6 +57,18 @@ fn search_box(frame: &mut Frame<'_>, footer: Rect, text: &str) {
     if with_hint {
         put_right(frame.buffer_mut(), area, &hint);
     }
+}
+
+/// The columns of text in a box `box_width` wide: the border and the padding are not text.
+fn text_width(box_width: u16) -> u16 {
+    box_width.saturating_sub(2 + 2 * PAD)
+}
+
+/// `line` after the padding of the box.
+fn padded(line: Line<'static>) -> Line<'static> {
+    let mut spans = vec![ratatui::text::Span::raw(" ".repeat(usize::from(PAD)))];
+    spans.extend(line.spans);
+    Line::from(spans)
 }
 
 /// The rows of a box of `body` that its content can use, with `footer_rows` below.
@@ -115,7 +129,8 @@ fn boxed(frame: &mut Frame<'_>, body: Rect, spec: &BoxSpec<'_>) {
 
 fn help(frame: &mut Frame<'_>, body: Rect) {
     let box_width = body.width.min(BOX_MAX);
-    let inner = usize::from(box_width.saturating_sub(2));
+    let text = text_width(box_width);
+    let inner = usize::from(text);
     let keys_w = HELP
         .iter()
         .map(|r| width(r.keys))
@@ -126,13 +141,13 @@ fn help(frame: &mut Frame<'_>, body: Rect) {
     for row in HELP {
         let keys: String = head_fit(row.keys, keys_w);
         let prefix = vec![piece(pad(&keys, keys_w), bold()), plain("  ")];
-        lines.extend(hanging(
-            &prefix,
-            &[plain(row.action)],
-            box_width.saturating_sub(2),
-        ));
+        lines.extend(
+            hanging(&prefix, &[plain(row.action)], text)
+                .into_iter()
+                .map(padded),
+        );
     }
-    let footer = vec![line_of(vec![piece("Esc or ? closes this", dim())])];
+    let footer = vec![padded(line_of(vec![piece("Esc or ? closes this", dim())]))];
     let spec = BoxSpec {
         title: "Keys",
         width: box_width,
@@ -155,8 +170,8 @@ fn head_fit(s: &str, limit: usize) -> String {
 }
 
 fn confirm_box(frame: &mut Frame<'_>, body: Rect, confirm: &Confirm) {
-    let box_width = body.width.min(60);
-    let inner = box_width.saturating_sub(2);
+    let box_width = body.width.min(62);
+    let inner = text_width(box_width);
     let others = confirm.holders.join(", ");
     let verb = if confirm.holders.len() == 1 {
         "holds"
@@ -169,10 +184,11 @@ fn confirm_box(frame: &mut Frame<'_>, body: Rect, confirm: &Confirm) {
         Style::default(),
         inner,
     ));
-    let footer = vec![line_of(vec![
+    let lines: Vec<Line<'static>> = lines.into_iter().map(padded).collect();
+    let footer = vec![padded(line_of(vec![
         piece("y restart", colored(Color::Yellow)),
         piece(" · Esc cancel", dim()),
-    ])];
+    ]))];
     let spec = BoxSpec {
         title: "Restart",
         width: box_width,
@@ -198,11 +214,7 @@ fn profile_rows(p: &ProfileView, name_w: usize, selected: bool, limit: u16) -> V
         Style::default()
     };
     let services: Vec<&str> = p.services.iter().map(|s| s.0.as_str()).collect();
-    let prefix = vec![
-        piece(" ", style),
-        piece(pad(&p.name, name_w), style),
-        piece("  ", style),
-    ];
+    let prefix = vec![piece(pad(&p.name, name_w), style), piece("  ", style)];
     let rest = vec![piece(
         format!("{}  ({}) ", services.join(", "), mode_word(p.mode)),
         style,
@@ -213,29 +225,33 @@ fn profile_rows(p: &ProfileView, name_w: usize, selected: bool, limit: u16) -> V
             .map(|row| marked(row, style, limit))
             .collect()
     } else {
-        rows
+        rows.into_iter().map(padded).collect()
     }
 }
 
-/// `row` in `style` from its first to its last of `limit` columns, indent included.
+/// `row` in `style` from the first to the last cell inside the border: the padding, the text
+/// of `limit` columns with its indent, and the padding.
 fn marked(row: Line<'static>, style: Style, limit: u16) -> Line<'static> {
+    let side = || piece(" ".repeat(usize::from(PAD)), style);
     let mut pieces: Vec<Piece> = row
         .spans
         .into_iter()
         .map(|s| piece(s.content.into_owned(), style))
         .collect();
     let used = cells(&pieces);
+    pieces.insert(0, side());
     pieces.push(piece(
         " ".repeat(usize::from(limit).saturating_sub(used)),
         style,
     ));
+    pieces.push(side());
     line_of(pieces)
 }
 
 fn profiles(frame: &mut Frame<'_>, body: Rect, model: &Model, selected: &str) {
     let list: &[ProfileView] = model.view().map_or(&[], |v| v.profiles.as_slice());
-    let box_width = body.width.min(70);
-    let limit = box_width.saturating_sub(2);
+    let box_width = body.width.min(72);
+    let limit = text_width(box_width);
     let name_w = list
         .iter()
         .map(|p| width(&p.name))
@@ -246,10 +262,10 @@ fn profiles(frame: &mut Frame<'_>, body: Rect, model: &Model, selected: &str) {
         .iter()
         .map(|p| profile_rows(p, name_w, p.name == selected, limit))
         .collect();
-    let footer = vec![line_of(vec![piece(
+    let footer = vec![padded(line_of(vec![piece(
         "↑↓ choose · Enter launch · Esc cancel",
         dim(),
-    )])];
+    )]))];
     let avail = room(body, footer.len());
     let at = list.iter().position(|p| p.name == selected).unwrap_or(0);
     // The first group from which the selected one still fits in the box.
