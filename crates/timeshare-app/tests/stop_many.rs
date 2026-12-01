@@ -4,19 +4,21 @@
 mod common;
 
 use common::{
-    MAIN, as_human, hold, human_claims, human_key, project, running, running_elsewhere, svc, world,
+    MAIN, as_human, hold, human_claims, human_key, identity, project, running, running_elsewhere,
+    svc, world,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::process::SignalError;
 use timeshare_app::ports::store::{StateStore, StoreError, SupervisorRequest};
-use timeshare_app::testing::{TestResult, World, expect_err};
+use timeshare_app::testing::{self, TestResult, World, expect_err};
 use timeshare_app::usecases::dev::DownReport;
 use timeshare_app::usecases::stop_many::{Pick, StopMany, stop_many, stop_many_preview};
+use timeshare_domain::claim::Claim;
 use timeshare_domain::ids::{InstanceId, ServiceName, SessionId};
 use timeshare_domain::instance::{Instance, InstanceState, StopReason};
-use timeshare_domain::session::{HolderKind, SessionKey};
+use timeshare_domain::session::{HolderKind, Session, SessionKey};
 
 fn req(pick: Pick, owned: bool) -> StopMany {
     StopMany {
@@ -447,5 +449,43 @@ fn returns_the_error_when_nothing_could_be_processed() -> TestResult {
     let err = expect_err(run(&world, &req(Pick::Lingering, false)))?;
 
     assert!(err.to_string().contains("disk"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn lingering_stops_an_instance_whose_only_holder_is_dead() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let now = world.deps().clock.now();
+    let mut web = running(&world, "web", MAIN, 1000)?;
+    // The anchor process of the agent is not live, so its session is dead.
+    let anchor = identity(2000);
+    let agent_key = SessionKey::Anchor {
+        pid: anchor.pid,
+        start_ticks: anchor.start_ticks,
+        boot_id: anchor.boot_id.clone(),
+    };
+    world.store().put_session(&Session {
+        session_id: SessionId("sess-dead".into()),
+        anchor: Some(anchor),
+        ..testing::session(agent_key.clone(), now)
+    })?;
+    web.holders.push(Claim {
+        session: agent_key.clone(),
+        since: now,
+        note: None,
+        mismatch: None,
+        event_cursor: 0,
+        rss_at_join: None,
+    });
+    world.store().put_instance(&web)?;
+
+    let report = run(&world, &req(Pick::Lingering, false))?;
+
+    assert_eq!(stopped_services(&report), vec!["web"]);
+    let inst = world.stored(&web.id)?;
+    assert_eq!(inst.state, stopping(StopReason::Requested));
+    let holders: Vec<SessionKey> = inst.holders.into_iter().map(|c| c.session).collect();
+    assert_eq!(holders, vec![agent_key]);
     Ok(())
 }

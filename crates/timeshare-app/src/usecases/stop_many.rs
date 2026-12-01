@@ -3,10 +3,8 @@
 use crate::deps::Deps;
 use crate::error::AppError;
 use crate::usecases::caller::{load_project, project_instances, touch_session};
-use crate::usecases::claims_view::{
-    HolderLine, Reaped, has_live_holder, holder_lines, reap_dead_supervisors,
-};
-use crate::usecases::dev::{DownReport, DownTarget, human_caller};
+use crate::usecases::claims_view::{HolderLine, has_live_holder, holder_lines};
+use crate::usecases::dev::{Down, DownReport, DownTarget, down_each, human_caller};
 use crate::usecases::stop::request_stop;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -88,65 +86,20 @@ pub fn stop_many(
         .map(target)
         .collect();
 
-    // An instance whose supervisor is gone cannot act on a request; reap it instead.
-    let reaped = reap_dead_supervisors(deps, &project)?;
     let mut report = DownReport::default();
-    let mut processed = 0;
-    let mut first_error = None;
-    for target in targets {
-        let stop = match stop_one(deps, now, &target.instance, &reaped) {
-            Ok(stop) => stop,
-            Err(e) => {
-                report.warnings.push(format!("{}: {e}", target.instance.0));
-                first_error.get_or_insert(e);
-                continue;
-            }
-        };
-        processed += 1;
-        match stop {
-            Stop::Stopped(warnings) => {
-                report.stopped.push(target);
-                report.warnings.extend(warnings);
-            }
-            Stop::Warned(warning) => report.warnings.push(warning),
-            Stop::Gone => {}
-        }
-    }
-    match first_error {
-        Some(e) if processed == 0 => Err(e),
-        _ => Ok(report),
-    }
+    down_each(deps, &project, targets, &mut report, |inst| {
+        stop_one(deps, now, inst)
+    })?;
+    Ok(report)
 }
 
-/// What [`stop_one`] did with one instance.
-enum Stop {
-    Stopped(Vec<String>),
-    Warned(String),
-    Gone,
-}
-
-fn stop_one(
-    deps: &Deps,
-    now: Timestamp,
-    id: &InstanceId,
-    reaped: &Reaped,
-) -> Result<Stop, AppError> {
-    if reaped.removed.contains(id) {
-        return Ok(Stop::Stopped(Vec::new()));
-    }
-    if reaped.unsettled().any(|u| u == id) {
-        let warning = format!("{} is still stopping; see timeshare doctor", id.0);
-        return Ok(Stop::Warned(warning));
-    }
-    let Some(mut inst) = deps.store.instance(id)? else {
-        return Ok(Stop::Gone);
-    };
+fn stop_one(deps: &Deps, now: Timestamp, mut inst: Instance) -> Result<Down, AppError> {
     let reason = if has_live_holder(deps, &inst, now) {
         StopReason::Forced
     } else {
         StopReason::Requested
     };
-    request_stop(deps, &mut inst, reason).map(Stop::Stopped)
+    request_stop(deps, &mut inst, reason).map(Down::Stopped)
 }
 
 fn selected(

@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use timeshare_domain::dev_run::DevRunId;
 use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName};
-use timeshare_domain::instance::{InstanceState, StopReason};
+use timeshare_domain::instance::{Instance, InstanceState, StopReason};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{HolderKind, SessionKey};
 use timeshare_domain::time::Timestamp;
@@ -93,41 +93,17 @@ pub fn dev_down(
         })
         .collect();
 
-    // An instance whose supervisor is gone cannot act on a request; reap it instead.
-    let reaped = reap_dead_supervisors(deps, &project)?;
     let mut report = DownReport {
         cancelled,
         ..DownReport::default()
     };
-    let mut processed = 0;
-    let mut first_error = None;
-    for target in held {
-        let down = match down_one(deps, &caller, now, &target.instance, &reaped) {
-            Ok(down) => down,
-            Err(e) => {
-                report.warnings.push(format!("{}: {e}", target.instance.0));
-                first_error.get_or_insert(e);
-                continue;
-            }
-        };
-        processed += 1;
-        match down {
-            Down::Stopped(warnings) => {
-                report.stopped.push(target);
-                report.warnings.extend(warnings);
-            }
-            Down::Kept(lines) => report.kept.push((target, lines)),
-            Down::Warned(warning) => report.warnings.push(warning),
-            Down::Gone => {}
-        }
-    }
+    let outcome = down_each(deps, &project, held, &mut report, |inst| {
+        down_one(deps, &caller, now, inst)
+    });
     if let Some(wanted) = &wanted {
         report.still_held = still_held(deps, &loaded, &project, wanted, &key)?;
     }
-    match first_error {
-        Some(e) if processed == 0 => Err(e),
-        _ => Ok(report),
-    }
+    outcome.map(|()| report)
 }
 
 /// The dependencies, direct or indirect, of `wanted` that are out of scope and that `key`
@@ -182,8 +158,8 @@ pub struct DownReport {
     pub warnings: Vec<String>,
 }
 
-/// What [`down_one`] did with one instance.
-enum Down {
+/// What happened to one instance in [`down_each`].
+pub(super) enum Down {
     /// Stopped, already stopping or reaped; with the warnings of the stop request.
     Stopped(Vec<String>),
     /// Other live holders remain.
@@ -199,19 +175,8 @@ fn down_one(
     deps: &Deps,
     caller: &CallerIdentity,
     now: Timestamp,
-    id: &InstanceId,
-    reaped: &Reaped,
+    mut inst: Instance,
 ) -> Result<Down, AppError> {
-    if reaped.removed.contains(id) {
-        return Ok(Down::Stopped(Vec::new()));
-    }
-    if reaped.unsettled().any(|u| u == id) {
-        let warning = format!("{} is still stopping; see timeshare doctor", id.0);
-        return Ok(Down::Warned(warning));
-    }
-    let Some(mut inst) = deps.store.instance(id)? else {
-        return Ok(Down::Gone);
-    };
     drop_claim(deps, caller, &mut inst, now)?;
     if matches!(inst.state, InstanceState::Stopping { .. }) {
         return Ok(Down::Stopped(Vec::new()));
@@ -221,6 +186,68 @@ fn down_one(
         return Ok(Down::Kept(lines));
     }
     request_stop(deps, &mut inst, StopReason::Requested).map(Down::Stopped)
+}
+
+/// Reaps the dead supervisors of `project`, then runs `down` on the stored instance of
+/// each target and fills `report`. A reaped target counts as stopped and one that the
+/// reap left unsettled gets a warning; `down` is not called for them. An error on one
+/// target becomes a warning (`"<instance>: <error>"`) and the rest are still processed.
+/// The first error is returned only when no target could be processed at all.
+pub(super) fn down_each(
+    deps: &Deps,
+    project: &ProjectId,
+    targets: Vec<DownTarget>,
+    report: &mut DownReport,
+    mut down: impl FnMut(Instance) -> Result<Down, AppError>,
+) -> Result<(), AppError> {
+    // An instance whose supervisor is gone cannot act on a request; reap it instead.
+    let reaped = reap_dead_supervisors(deps, project)?;
+    let mut processed = 0;
+    let mut first_error = None;
+    for target in targets {
+        let done = match down_target(deps, &target.instance, &reaped, &mut down) {
+            Ok(done) => done,
+            Err(e) => {
+                report.warnings.push(format!("{}: {e}", target.instance.0));
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
+        processed += 1;
+        match done {
+            Down::Stopped(warnings) => {
+                report.stopped.push(target);
+                report.warnings.extend(warnings);
+            }
+            Down::Kept(lines) => report.kept.push((target, lines)),
+            Down::Warned(warning) => report.warnings.push(warning),
+            Down::Gone => {}
+        }
+    }
+    match first_error {
+        Some(e) if processed == 0 => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Runs `down` on the stored instance `id`, unless the reap already settled it.
+fn down_target(
+    deps: &Deps,
+    id: &InstanceId,
+    reaped: &Reaped,
+    down: &mut impl FnMut(Instance) -> Result<Down, AppError>,
+) -> Result<Down, AppError> {
+    if reaped.removed.contains(id) {
+        return Ok(Down::Stopped(Vec::new()));
+    }
+    if reaped.unsettled().any(|u| u == id) {
+        let warning = format!("{} is still stopping; see timeshare doctor", id.0);
+        return Ok(Down::Warned(warning));
+    }
+    match deps.store.instance(id)? {
+        Some(inst) => down(inst),
+        None => Ok(Down::Gone),
+    }
 }
 
 /// The caller of a command that only a human may run (`dev` commands, `join_instance`,
