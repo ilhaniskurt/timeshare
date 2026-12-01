@@ -2,6 +2,7 @@
 
 use super::{Call, Ctx, rich};
 use crate::output::Done;
+use crate::term::live::wait;
 use serde::Serialize;
 use std::time::{Duration, UNIX_EPOCH};
 use timeshare_app::error::AppError;
@@ -17,7 +18,7 @@ pub(crate) struct HoldView {
 pub(crate) fn run(ctx: &Ctx, d: Duration) -> Done {
     let now = ctx.deps.clock.now();
     ctx.emit_rich(
-        &view(&ctx.call(), d),
+        &wait(&ctx.screen.err, "Saving", || view(&ctx.call(), d)),
         |v| {
             let at = UNIX_EPOCH + Duration::from_millis(v.until);
             format!(

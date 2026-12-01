@@ -2,6 +2,7 @@
 
 use super::{Call, ContextView, Ctx, rich};
 use crate::output::Done;
+use crate::term::live::wait;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use timeshare_app::deps::Deps;
@@ -17,7 +18,9 @@ pub(crate) struct EventsView {
 }
 
 pub(crate) fn run(ctx: &Ctx, unseen: bool, context: bool) -> Done {
-    let result = events(&ctx.deps, &ctx.hint, unseen);
+    let result = wait(&ctx.screen.err, "Reading", || {
+        events(&ctx.deps, &ctx.hint, unseen)
+    });
     if context {
         let view = result.map(|evs| ContextView {
             context: events_text(&ctx.deps, &evs),

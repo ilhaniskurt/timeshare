@@ -105,13 +105,18 @@ fn bulk(ctx: &Ctx, b: &Bulk) -> Result<Option<DownReport>, AppError> {
         only: None,
     };
     if b.pick == Pick::Every {
-        let preview = stop_many_preview(&ctx.deps, &ctx.cwd, &req)?;
+        let preview = wait(&ctx.screen.err, "Checking", || {
+            stop_many_preview(&ctx.deps, &ctx.cwd, &req)
+        })?;
         if !preview.is_empty() && !confirm(&question(&preview), b.yes, &ctx.screen.err)? {
             return Ok(None);
         }
         req.only = Some(preview.iter().map(Preview::run).collect());
     }
-    stop_many(&ctx.deps, &ctx.cwd, None, &req).map(Some)
+    wait(&ctx.screen.err, "Stopping", || {
+        stop_many(&ctx.deps, &ctx.cwd, None, &req)
+    })
+    .map(Some)
 }
 
 /// The lines of the prompt: `stop <service> (<instance>)`, then `  held by <holders>`
