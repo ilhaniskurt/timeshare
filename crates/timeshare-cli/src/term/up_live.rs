@@ -30,8 +30,9 @@ use timeshare_domain::instance::ReadinessOutcome;
 const LOG_EVERY: Duration = Duration::from_millis(500);
 /// The first frame shows after this long, so a command that answers at once draws nothing.
 const FIRST_FRAME: Duration = Duration::from_millis(120);
-/// A wait shorter than this is not shown as the time a service took.
-const QUICK: Duration = Duration::from_millis(100);
+/// A wait of this many milliseconds or less is not shown as the time a service took; the
+/// plain lines of `dev up` use the same limit.
+pub(crate) const QUICK_MS: u64 = 500;
 /// How many lines of the log one read looks at, to find the last one with text.
 const LOG_LINES: usize = 8;
 const GAP: &str = "  ";
@@ -170,7 +171,7 @@ impl Board {
         };
         let took = took
             .or_else(|| since.map(|s| now.saturating_duration_since(s)))
-            .filter(|d| *d >= QUICK);
+            .filter(|d| *d > Duration::from_millis(QUICK_MS));
         row.stage = Stage::Done {
             outcome,
             url,
@@ -287,9 +288,11 @@ impl UpObserver for Board {
 
 /// How long a wait took: `4.3s`, `1m 05s`.
 pub(crate) fn took_text(d: Duration) -> String {
-    let secs = d.as_secs();
+    // Rounded to a tenth as the plain lines of `dev up` do.
+    let tenths = (d.as_millis() + 50) / 100;
+    let secs = tenths / 10;
     if secs < 60 {
-        format!("{}.{}s", secs, d.subsec_millis() / 100)
+        format!("{secs}.{}s", tenths % 10)
     } else {
         format!("{}m {:02}s", secs / 60, secs % 60)
     }

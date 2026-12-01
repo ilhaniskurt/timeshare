@@ -8,11 +8,11 @@ use super::{Ctx, rich};
 use crate::args::{DevAction, DevArgs};
 use crate::output::{Done, emit_recorded_failure, error_text, finish, print_line};
 use crate::term::live::wait;
-use crate::term::up_live::{Area, Board, took_of};
+use crate::term::up_live::{Area, Board, Row, took_of};
 use std::time::Instant;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::dev::dev_down;
-use timeshare_app::usecases::dev_run::{DevRun, begin_dev_run, follow_dev_run};
+use timeshare_app::usecases::dev_run::{begin_dev_run, follow_dev_run};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunRecord};
 
 pub(super) fn run(ctx: &Ctx, args: DevArgs) -> Done {
@@ -22,18 +22,22 @@ pub(super) fn run(ctx: &Ctx, args: DevArgs) -> Done {
     }
 }
 
-/// Starts the starter of a dev run and follows its record: each line prints when it is
-/// written, or, with a terminal on both stdout and stderr, updates the rows drawn on stderr
-/// and the summary prints at the end. Ctrl+C ends only this wait, because the starter has a
-/// session of its own.
+/// Starts the starter of a dev run and follows its record. On a rich stderr the rows of the
+/// services are drawn there while the run goes on. With a terminal on stdout too, the
+/// summary prints at the end; else each plain line streams to stdout when it is written
+/// (stdout is not the terminal of the rows, so the two do not meet). Ctrl+C ends only this
+/// wait, because the starter has a session of its own.
 fn up(ctx: &Ctx, profile: Option<&str>) -> Done {
     let run = match begin_dev_run(&ctx.deps, &ctx.cwd, profile, &ctx.hint) {
         Ok(run) => run,
         Err(e) => return fail(ctx, &e, up_error_text),
     };
-    if ctx.screen.err.rich && ctx.screen.out.rich {
-        return up_live(ctx, &run);
-    }
+    let summary = ctx.screen.err.rich && ctx.screen.out.rich;
+    let plain = !ctx.json && !summary;
+    let area = ctx.screen.err.rich.then(|| {
+        let board = Board::new();
+        Area::start(ctx.screen.err, &ctx.deps, board, "Resolving services")
+    });
     let mut lines = UpLines::new();
     let mut written = Ok(());
     let mut print = |texts: Vec<String>| {
@@ -44,52 +48,46 @@ fn up(ctx: &Ctx, profile: Option<&str>) -> Done {
         }
     };
     let followed = follow_dev_run(&ctx.deps, &run, &mut |line| {
-        if !ctx.json {
+        if let Some(area) = &area {
+            area.board().apply(line, Instant::now());
+        }
+        if plain {
             print(lines.push(line));
         }
     });
-    if !ctx.json {
+    let rows = area.map(Area::finish);
+    if plain {
         print(lines.finish());
     }
-    let done = match followed {
-        Ok(record) => ended(ctx, &record),
-        Err(e) => fail(ctx, &e, error_text),
+    let done = match (&followed, &rows) {
+        (Ok(record), Some(rows)) if summary => ended_with_rows(ctx, record, rows),
+        (Ok(record), rows) => {
+            if !matches!(end_of(record), Ok(DevRunEnd::Succeeded)) {
+                say_settled(&ctx.screen.err, rows.as_deref().unwrap_or_default());
+            }
+            ended(ctx, record)
+        }
+        (Err(e), rows) => {
+            say_settled(&ctx.screen.err, rows.as_deref().unwrap_or_default());
+            fail(ctx, e, error_text)
+        }
     };
     finish(written, done)
 }
 
-/// [`up`] with the rows of the services drawn on stderr while the run goes on.
-fn up_live(ctx: &Ctx, run: &DevRun) -> Done {
-    let area = Area::start(
-        ctx.screen.err,
-        &ctx.deps,
-        Board::new(),
-        "Resolving services",
-    );
-    let board = area.board().clone();
-    let followed = follow_dev_run(&ctx.deps, run, &mut |line| {
-        board.apply(line, Instant::now());
-    });
-    let rows = area.finish();
-    match followed {
-        Ok(record) => match end_of(&record) {
-            Ok(DevRunEnd::Succeeded) => {
-                let took = took_of(&rows);
-                ctx.emit_rich(
-                    &Ok(run_view(&record)),
-                    |_| String::new(),
-                    |_, look| rows_summary(&rows, look, &took),
-                )
-            }
-            _ => {
-                say_settled(&ctx.screen.err, &rows);
-                ended(ctx, &record)
-            }
-        },
-        Err(e) => {
-            say_settled(&ctx.screen.err, &rows);
-            fail(ctx, &e, error_text)
-        }
+/// [`ended`] for a run that drew its rows: a good end prints them as the summary, a bad one
+/// shows the services that are up above the failure.
+fn ended_with_rows(ctx: &Ctx, record: &DevRunRecord, rows: &[Row]) -> Done {
+    if matches!(end_of(record), Ok(DevRunEnd::Succeeded)) {
+        let took = took_of(rows);
+        ctx.emit_rich(
+            &Ok(run_view(record)),
+            |_| String::new(),
+            |_, look| rows_summary(rows, look, &took),
+        )
+    } else {
+        say_settled(&ctx.screen.err, rows);
+        ended(ctx, record)
     }
 }
 

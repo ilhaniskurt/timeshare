@@ -343,7 +343,9 @@ fn a_dev_run_feeds_the_same_rows() {
 
 #[test]
 fn times_read_as_tenths_then_minutes() {
-    assert_eq!(took_text(Duration::from_millis(4350)), "4.3s");
+    assert_eq!(took_text(Duration::from_millis(4350)), "4.4s");
+    assert_eq!(took_text(Duration::from_millis(4349)), "4.3s");
+    assert_eq!(took_text(Duration::from_millis(59_960)), "1m 00s");
     assert_eq!(took_text(Duration::from_secs(65)), "1m 05s");
     assert_eq!(clock_text(Duration::from_millis(12_900)), "12s");
     assert_eq!(clock_text(Duration::from_secs(125)), "2m 05s");
@@ -442,4 +444,21 @@ fn a_terminal_that_is_too_short_loses_finished_rows_first_and_says_how_many() {
     assert!(four.iter().any(|r| r.contains("starting")), "{four:?}");
     assert!(four.len() <= 3, "{four:?}");
     assert!(four.last().is_some_and(|r| r.contains("more")), "{four:?}");
+}
+
+#[test]
+fn a_wait_of_half_a_second_or_less_is_not_shown_as_in_the_plain_lines() {
+    let start = Instant::now();
+    let board = Board::new();
+    for (service, ms) in [("a", 500), ("b", 501)] {
+        board.commit((service, &id(service)), "http://x", "started", start);
+        board.settle(
+            service,
+            ReadinessOutcome::Answered,
+            None,
+            start + Duration::from_millis(ms),
+        );
+    }
+    let took = took_of(&board.rows());
+    assert_eq!(took.keys().map(String::as_str).collect::<Vec<_>>(), ["b"]);
 }

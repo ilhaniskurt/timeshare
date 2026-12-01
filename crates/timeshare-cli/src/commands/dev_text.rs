@@ -1,6 +1,7 @@
 //! The text of `dev up` and `dev down`.
 
 use super::{HolderView, holders_text, warning_lines};
+use crate::term::up_live::QUICK_MS;
 use serde::Serialize;
 use timeshare_app::usecases::dev::DownReport;
 use timeshare_app::usecases::up_observer::LISTENING_WARNING;
@@ -8,9 +9,6 @@ use timeshare_domain::dev_run::{DevRunLine, DevRunRecord, DevRunStep, DevRunVerb
 use timeshare_domain::instance::ReadinessOutcome;
 
 const VERB: usize = 9;
-
-/// A wait that is shorter than this is not worth a line.
-const QUICK_MS: u64 = 500;
 
 /// The line of `line` in a table whose first column is `names` wide, or nothing. A
 /// `Ready` line can have a second line, the warning of the outcome.

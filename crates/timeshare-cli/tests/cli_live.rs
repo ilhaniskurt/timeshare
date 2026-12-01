@@ -195,15 +195,22 @@ fn dev_up_draws_the_rows_and_ends_with_the_summary_on_stdout() -> TestResult {
 }
 
 #[test]
-fn dev_up_with_stdout_piped_streams_the_plain_lines_and_draws_no_area() -> TestResult {
+fn dev_up_with_stdout_piped_streams_the_plain_lines_and_draws_the_rows_on_stderr() -> TestResult {
     let world = world()?;
     let pty = Pty::start_piped(&world, &["dev", "up"], &[])?;
+    pty.wait_until("a starting row", LIMIT, |s| s.contains("web  starting"))?;
     assert_eq!(pty.exit_code(LIMIT)?, 0, "{}", pty.screen());
     let out = text(&pty.piped_stdout()?);
     assert!(out.contains("web  waits for api"), "{out:?}");
     assert!(out.contains("started"), "{out:?}");
-    assert!(!out.contains('\x1b'), "{out:?}");
-    assert!(!has_spinner(&text(&pty.raw())), "{:?}", text(&pty.raw()));
+    assert!(!out.contains('\x1b') && !has_spinner(&out), "{out:?}");
+    assert_eq!(
+        pty.screen().trim(),
+        "",
+        "the rows are gone: {}",
+        pty.screen()
+    );
+    assert!(has_spinner(&text(&pty.raw())));
     Ok(())
 }
 

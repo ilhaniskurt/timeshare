@@ -7,7 +7,7 @@
 use crate::term::live::drawing;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use timeshare_app::error::AppError;
 use timeshare_domain::dev_run::DevRunFailure;
@@ -208,7 +208,11 @@ pub(crate) fn finish(written: io::Result<()>, done: Done) -> Done {
 
 /// Writes and flushes `bytes` on stdout. `Err` with `BrokenPipe` means the reader is gone.
 pub(crate) fn write_stdout(bytes: &[u8]) -> io::Result<()> {
-    debug_assert!(!drawing(), "a write while a live area is drawn breaks it");
+    // A live area is on stderr: a stdout that is not a terminal is another stream.
+    debug_assert!(
+        !drawing() || !io::stdout().is_terminal(),
+        "a write while a live area is drawn breaks it"
+    );
     let mut out = io::stdout().lock();
     out.write_all(bytes).and_then(|()| out.flush())
 }
