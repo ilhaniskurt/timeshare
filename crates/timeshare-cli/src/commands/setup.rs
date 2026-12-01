@@ -10,6 +10,7 @@ use crate::term::look::Look;
 use serde::Serialize;
 use timeshare_app::deps::InstallDeps;
 use timeshare_app::error::AppError;
+use timeshare_app::ports::install::Unobserved;
 use timeshare_app::usecases::setup::{
     SetupAction, describe_source, setup_apply, setup_plan, setup_remove, setup_status,
 };
@@ -109,7 +110,7 @@ fn install_plugin(
             if !confirm(&what, yes, look)? {
                 return Ok(view(harness, SetupResult::Declined, false));
             }
-            setup_apply(install, &plan, force)?;
+            setup_apply(install, &plan, force, &Unobserved)?;
             if action == SetupAction::Replace {
                 (SetupResult::Replaced, true)
             } else {
@@ -141,7 +142,7 @@ fn remove(
     if !confirm(&what, yes, look)? {
         return Ok(view(harness, SetupResult::Declined, false));
     }
-    setup_remove(install, harness)?;
+    setup_remove(install, harness, &Unobserved)?;
     Ok(view(harness, SetupResult::Removed, true))
 }
 

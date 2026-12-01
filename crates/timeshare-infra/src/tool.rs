@@ -11,7 +11,7 @@ const STDERR_LINES: usize = 20;
 
 /// What one run of an external tool is.
 pub(crate) struct Tool<'a> {
-    pub tool: &'a str,
+    pub name: &'a str,
     pub program: &'a Path,
     /// Names the run in the error text when the tool prints nothing.
     pub label: &'a str,
@@ -26,7 +26,7 @@ impl<'a> Tool<'a> {
     /// A run that nobody watches: no extra environment, stderr is not streamed.
     pub(crate) fn quiet(tool: &'a str, program: &'a Path, label: &'a str) -> Self {
         Self {
-            tool,
+            name: tool,
             program,
             label,
             env: &[],
@@ -57,7 +57,7 @@ fn run_quiet(
 ) -> Result<Vec<u8>, InstallError> {
     let out = command
         .output()
-        .map_err(|e| InstallError::tool(spec.tool, spawn_error(&e)))?;
+        .map_err(|e| InstallError::tool(spec.name, spawn_error(&e)))?;
     if out.status.success() {
         return Ok(out.stdout);
     }
@@ -69,7 +69,7 @@ fn run_quiet(
     } else {
         tail.join("\n")
     };
-    Err(InstallError::tool(spec.tool, message))
+    Err(InstallError::tool(spec.name, message))
 }
 
 /// Like `run_quiet`, but stderr goes through [`Tail`] while the tool runs. Both pipes are read
@@ -84,7 +84,7 @@ fn run_streamed(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| InstallError::tool(spec.tool, spawn_error(&e)))?;
+        .map_err(|e| InstallError::tool(spec.name, spawn_error(&e)))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let on_line = spec.on_line.unwrap_or(&|_| false);
@@ -103,7 +103,7 @@ fn run_streamed(
         (out, tail)
     });
     let io_error =
-        |e: &io::Error| InstallError::tool(spec.tool, format!("cannot read output: {e}"));
+        |e: &io::Error| InstallError::tool(spec.name, format!("cannot read output: {e}"));
     let out = out.map_err(|e| io_error(&e))?;
     let tail = tail.map_err(|e| io_error(&e))?;
     let status = child.wait().map_err(|e| io_error(&e))?;
@@ -115,7 +115,7 @@ fn run_streamed(
     } else {
         tail.join("\n")
     };
-    Err(InstallError::tool(spec.tool, message))
+    Err(InstallError::tool(spec.name, message))
 }
 
 fn read_tail(stderr: Option<impl Read>, on_line: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
@@ -203,6 +203,7 @@ impl<'a> Tail<'a> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::fmt::Write as _;
 
     fn bar(line: &str) -> bool {
         line.starts_with("Building [")
@@ -239,7 +240,10 @@ mod tests {
 
     #[test]
     fn only_the_last_lines_are_kept() {
-        let text: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        let mut text = String::new();
+        for i in 1..=30 {
+            writeln!(text, "line {i}").ok();
+        }
         let kept = tail_of(&[text.as_bytes()]);
         assert_eq!(kept.len(), STDERR_LINES);
         assert_eq!(kept.first().map(String::as_str), Some("line 11"));

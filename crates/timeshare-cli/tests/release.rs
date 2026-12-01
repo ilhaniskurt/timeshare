@@ -8,16 +8,19 @@
 
 mod support;
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use timeshare_app::ports::install::{InstallError, InstallProbe, SourceUpdater, UserPaths};
-use timeshare_app::testing::TestResult;
-use timeshare_cli::release::{DistReceiptProbe, ReleaseUpdater};
+use timeshare_app::ports::install::{
+    Amount, InstallError, InstallPhase, InstallProbe, SourceUpdater, Unit, Unobserved, UserPaths,
+};
+use timeshare_app::testing::{RecordingObserver, TestResult};
+use timeshare_cli::release::{DistReceiptProbe, ReleaseUpdater, Stop, watch_downloads};
 use timeshare_domain::install::{BinaryStep, InstallSource};
 
 const CHILD: &str = "TIMESHARE_RELEASE_TEST_CHILD";
@@ -215,8 +218,16 @@ fn child_update() -> TestResult {
     if short {
         updater = updater.with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
     }
-    assert_eq!(updater.new_state_schema(&BinaryStep::Release), Ok(None));
-    match updater.update(&BinaryStep::Release) {
+    // A watching observer starts the download watch inside `update`: it must neither hang the
+    // update nor report a download, and the first report is the check.
+    let observer = RecordingObserver::new();
+    assert_eq!(
+        updater.new_state_schema(&BinaryStep::Release, &Unobserved),
+        Ok(None)
+    );
+    let ran = updater.update(&BinaryStep::Release, &observer);
+    assert_eq!(observer.phases(), [InstallPhase::Checking]);
+    match ran {
         Err(InstallError::Tool { tool, message }) => {
             assert_eq!(tool, "release");
             assert!(message.contains("AXOUPDATER_GITHUB_TOKEN"), "{message}");
@@ -309,13 +320,16 @@ fn hung_release_host_times_out_and_leaves_binary() -> TestResult {
 fn empty_repository_fails_without_network() -> TestResult {
     let updater = ReleaseUpdater::new("", &dead_host()?);
     assert_eq!(
-        updater.update(&BinaryStep::Release),
+        updater.update(&BinaryStep::Release, &Unobserved),
         Err(InstallError::Tool {
             tool: "release".into(),
             message: "this build has no GitHub repository configured".into(),
         })
     );
-    assert_eq!(updater.new_state_schema(&BinaryStep::Release), Ok(None));
+    assert_eq!(
+        updater.new_state_schema(&BinaryStep::Release, &Unobserved),
+        Ok(None)
+    );
     Ok(())
 }
 
@@ -327,5 +341,150 @@ fn handles_only_release_steps() -> TestResult {
         url: "https://example.invalid/x".into()
     }));
     assert!(!updater.handles(&BinaryStep::Skip));
+    Ok(())
+}
+
+/// A host that answers every request with `Content-Length: 100` and no body, and keeps the
+/// request head of each.
+#[track_caller]
+fn head_host() -> TestResult<(String, Arc<Mutex<Vec<String>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&heads);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            kept.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(String::from_utf8_lossy(&head).into_owned());
+            // The peer may have gone already; a lost answer only means no total.
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+                .ok();
+        }
+    });
+    Ok((url, heads))
+}
+
+/// Writes the stand-in for the installer's `curl`: a script named `curl` that grows its
+/// output file in 10-byte steps. Run as `sh curl -sSfL URL -o FILE`.
+#[track_caller]
+fn slow_curl(dir: &Path) -> TestResult<PathBuf> {
+    let script = dir.join("curl");
+    let body = "#!/bin/sh\n: > \"$4\"\ni=0\nwhile [ $i -lt 10 ]; do\n  printf 'xxxxxxxxxx' >> \"$4\"\n  i=$((i+1))\n  sleep 0.3\ndone\n";
+    support::write_script(&script, body)?;
+    Ok(script)
+}
+
+fn started(script: &Path, url: &str, file: &Path) -> TestResult<support::KillOnDrop> {
+    let child = std::process::Command::new("sh")
+        .arg(script)
+        .args(["-sSfL", url, "-o"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .spawn()?;
+    Ok(support::KillOnDrop(child))
+}
+
+#[test]
+fn a_download_child_is_reported_with_bytes_and_the_total_of_a_head() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (base, heads) = head_host()?;
+    let script = slow_curl(dir.path())?;
+    let observer = RecordingObserver::new();
+    let stop = Stop::new();
+    let ended = std::thread::scope(|scope| -> TestResult<Duration> {
+        scope.spawn(|| watch_downloads(&observer, &stop, &base));
+        let mut child = started(
+            &script,
+            &format!("{base}/x.tar.xz?t=1"),
+            &dir.path().join("out"),
+        )?;
+        let installing = support::wait_for(support::WAIT, || {
+            observer.phases().contains(&InstallPhase::Installing)
+        });
+        let status = child.0.wait()?;
+        assert!(status.success());
+        assert!(
+            installing,
+            "no Installing after the download: {:?}",
+            observer.seen()
+        );
+        let at = Instant::now();
+        stop.stop();
+        Ok(at.elapsed())
+    })?;
+    assert!(
+        ended < Duration::from_secs(1),
+        "the watch stopped late: {ended:?}"
+    );
+    let seen = observer.seen();
+    let downloads: Vec<_> = seen
+        .iter()
+        .filter(|p| p.phase == InstallPhase::Downloading)
+        .collect();
+    assert!(!downloads.is_empty(), "{seen:?}");
+    assert!(
+        downloads
+            .iter()
+            .all(|p| p.detail.as_deref() == Some("x.tar.xz")),
+        "{seen:?}"
+    );
+    assert!(downloads.iter().all(|p| {
+        p.amount
+            .is_some_and(|a| a.unit == Unit::Bytes && a.done <= 100)
+    }));
+    assert!(
+        downloads
+            .iter()
+            .any(|p| p.amount == Some(Amount::bytes(p.amount.map_or(0, |a| a.done), Some(100)))),
+        "no report carried the total of the HEAD: {seen:?}"
+    );
+    let first_install = seen
+        .iter()
+        .position(|p| p.phase == InstallPhase::Installing);
+    let last_download = seen
+        .iter()
+        .rposition(|p| p.phase == InstallPhase::Downloading);
+    assert!(last_download < first_install, "{seen:?}");
+    let heads = heads.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(
+        !heads.is_empty() && heads.iter().all(|h| h.starts_with("HEAD /x.tar.xz?t=1 ")),
+        "{heads:?}"
+    );
+    assert!(
+        heads
+            .iter()
+            .all(|h| !h.to_ascii_lowercase().contains("authorization")),
+        "{heads:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_download_from_an_unlisted_http_host_is_not_looked_at() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (host, heads) = head_host()?;
+    let script = slow_curl(dir.path())?;
+    let observer = RecordingObserver::new();
+    let stop = Stop::new();
+    std::thread::scope(|scope| -> TestResult {
+        // The base of the release host is another one: this URL is not trusted for a HEAD.
+        scope.spawn(|| watch_downloads(&observer, &stop, "http://127.0.0.1:1"));
+        let mut child = started(&script, &format!("{host}/x"), &dir.path().join("out"))?;
+        child.0.wait()?;
+        stop.stop();
+        Ok(())
+    })?;
+    assert_eq!(observer.seen(), vec![]);
+    assert_eq!(
+        heads.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        0
+    );
     Ok(())
 }

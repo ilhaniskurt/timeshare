@@ -487,8 +487,14 @@ fn install_world_records_updates_and_harness_calls() -> TestResult {
     let step = BinaryStep::Release;
     assert!(deps.updaters[0].handles(&step));
     assert!(!deps.updaters[0].handles(&BinaryStep::Skip));
-    assert_eq!(deps.updaters[0].new_state_schema(&step, &Unobserved), Ok(None));
-    assert_eq!(deps.updaters[0].update(&step, &Unobserved)?.version, "0.2.0");
+    assert_eq!(
+        deps.updaters[0].new_state_schema(&step, &Unobserved),
+        Ok(None)
+    );
+    assert_eq!(
+        deps.updaters[0].update(&step, &Unobserved)?.version,
+        "0.2.0"
+    );
     assert_eq!(world.updater().steps(), vec![step]);
 
     let harness = deps.harnesses.get("claude").ok_or("no claude harness")?;

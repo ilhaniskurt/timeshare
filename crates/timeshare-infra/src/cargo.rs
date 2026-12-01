@@ -466,10 +466,6 @@ mod progress_lines {
     use super::*;
     use timeshare_app::ports::install::Unit;
 
-    fn items(done: u64, total: u64) -> Option<Amount> {
-        Some(Amount::items(done, total))
-    }
-
     #[test]
     fn a_building_bar_gives_counts_and_the_first_name() {
         let p = cargo_progress(
@@ -477,7 +473,7 @@ mod progress_lines {
         );
         let want = InstallProgress {
             phase: InstallPhase::Building,
-            amount: items(5, 12),
+            amount: Some(Amount::items(5, 12)),
             detail: Some("zmij".into()),
         };
         assert_eq!(p, Some(want));
@@ -486,7 +482,7 @@ mod progress_lines {
     #[test]
     fn an_empty_bar_still_counts() {
         let p = cargo_progress("    Building [                  ] 0/1: demo     ");
-        assert_eq!(p.and_then(|p| p.amount), items(0, 1));
+        assert_eq!(p.and_then(|p| p.amount), Some(Amount::items(0, 1)));
     }
 
     #[test]

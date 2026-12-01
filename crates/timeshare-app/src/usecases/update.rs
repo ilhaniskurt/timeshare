@@ -178,7 +178,7 @@ pub(crate) fn stop_all(
             reported = Some(ended);
             observer.progress(
                 InstallProgress::new(InstallPhase::Stopping)
-                    .amount(Amount::items(ended as u64, ids.len() as u64)),
+                    .amount(Amount::items(count(ended), count(ids.len()))),
             );
         }
         if live.is_empty() || waited >= wait {
@@ -187,6 +187,10 @@ pub(crate) fn stop_all(
         deps.clock.sleep(POLL);
         waited += POLL;
     }
+}
+
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// The ids in `ids` that are in the store and not stopped.
@@ -301,11 +305,11 @@ fn update_plugin(
 mod tests {
     use super::*;
     use crate::ports::git::CheckoutInfo;
-    use crate::ports::install::{InstallError, Unobserved};
+    use crate::ports::install::{Amount, InstallError, InstallPhase, InstallProgress, Unobserved};
     use crate::ports::store::StateStore;
     use crate::testing::{
-        CallbackLog, FAKE_BOOT, HarnessCall, InstallWorld, TestResult, World, expect_err,
-        install_world,
+        CallbackLog, FAKE_BOOT, HarnessCall, InstallWorld, RecordingObserver, TestResult, World,
+        expect_err, install_world,
     };
     use std::path::Path;
     use std::sync::Arc;
@@ -563,7 +567,13 @@ mod tests {
         let BinaryStep::Refuse(msg) = check.plan.binary.clone() else {
             return Err("expected Refuse".into());
         };
-        let err = expect_err(update_apply(&core.deps(), &deps, &check, false, &Unobserved))?;
+        let err = expect_err(update_apply(
+            &core.deps(),
+            &deps,
+            &check,
+            false,
+            &Unobserved,
+        ))?;
         assert_eq!(err, AppError::UnknownInstall(msg));
         assert_eq!(world.updater().steps(), vec![]);
         assert_eq!(world.harness().calls(), vec![]);
@@ -581,7 +591,13 @@ mod tests {
         }));
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
-        let err = expect_err(update_apply(&core.deps(), &deps, &check, false, &Unobserved))?;
+        let err = expect_err(update_apply(
+            &core.deps(),
+            &deps,
+            &check,
+            false,
+            &Unobserved,
+        ))?;
         assert_eq!(
             err,
             AppError::External {
@@ -691,6 +707,102 @@ mod tests {
         )?;
         assert_eq!(left, vec![live.id]);
         callbacks.check()
+    }
+
+    #[test]
+    fn stop_all_reports_how_many_instances_have_ended() -> TestResult {
+        let core = World::new();
+        let live = running(&core, "web", InstanceState::Ready)?;
+        let gone = running(&core, "api", InstanceState::Ready)?;
+        let deps = core.deps();
+        let store = Arc::clone(&deps.store);
+        let api = gone.id.clone();
+        let callbacks = CallbackLog::default();
+        let log = callbacks.clone();
+        core.store().on_put_instance(Box::new(move |i| {
+            if i.id == api && matches!(i.state, InstanceState::Stopping { .. }) {
+                log.record(|| Ok(store.delete_instance(&i.id)?));
+            }
+        }));
+        let seen = RecordingObserver::new();
+        let ids = [live.id, gone.id];
+        stop_all(&deps, &ids, Duration::from_secs(1), &seen)?;
+        let stopping =
+            |done| InstallProgress::new(InstallPhase::Stopping).amount(Amount::items(done, 2));
+        // One instance ends at once, the other never does: one report for each change.
+        assert_eq!(seen.seen(), vec![stopping(1)]);
+        callbacks.check()
+    }
+
+    #[test]
+    fn stop_all_with_nothing_to_stop_reports_nothing() -> TestResult {
+        let core = World::new();
+        let seen = RecordingObserver::new();
+        stop_all(&core.deps(), &[], Duration::from_secs(1), &seen)?;
+        assert_eq!(seen.seen(), vec![]);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_with_stop_running_reports_stopping_then_the_binary_then_the_plugin() -> TestResult {
+        let core = World::new();
+        let mut core_deps = core.deps();
+        core_deps.settings.stop_grace = Duration::ZERO;
+        let live = running(&core, "web", InstanceState::Ready)?;
+        let world = local_world();
+        world.harness().set_status(Ok(installed(dir("/src/ts"))));
+        world.updater().set_update_progress(vec![
+            InstallProgress::new(InstallPhase::Building).amount(Amount::items(1, 2)),
+        ]);
+        let deps = world.deps();
+        let check = update_check(&core_deps, &deps, UpdateScope::All)?;
+        assert_eq!(check.running, vec![live.id]);
+        let seen = RecordingObserver::new();
+        update_apply(&core_deps, &deps, &check, true, &seen)?;
+        let phases = seen.phases();
+        assert_eq!(phases.first(), Some(&InstallPhase::Stopping));
+        let at = |p: InstallPhase| phases.iter().position(|x| *x == p);
+        assert!(
+            at(InstallPhase::Stopping) < at(InstallPhase::Building),
+            "{phases:?}"
+        );
+        assert!(
+            at(InstallPhase::Building) < at(InstallPhase::Plugin),
+            "{phases:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn apply_without_a_watcher_gets_no_reports_from_the_fakes() -> TestResult {
+        let core = World::new();
+        let world = local_world();
+        world.harness().set_status(Ok(installed(dir("/src/ts"))));
+        world
+            .updater()
+            .set_update_progress(vec![InstallProgress::new(InstallPhase::Building)]);
+        let deps = world.deps();
+        let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
+        let seen = RecordingObserver::unwatched();
+        update_apply(&core.deps(), &deps, &check, false, &seen)?;
+        assert_eq!(seen.seen(), vec![]);
+        Ok(())
+    }
+
+    #[test]
+    fn probe_schema_lets_the_updater_report_the_probe_build() -> TestResult {
+        let core = World::new();
+        let world = local_world();
+        world.updater().set_schema(Ok(Some(1)));
+        world
+            .updater()
+            .set_schema_progress(vec![InstallProgress::new(InstallPhase::Building)]);
+        let deps = world.deps();
+        let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
+        let seen = RecordingObserver::new();
+        probe_schema(&deps, &check, &seen)?;
+        assert_eq!(seen.phases(), [InstallPhase::Building]);
+        Ok(())
     }
 
     #[test]
@@ -858,7 +970,13 @@ mod tests {
         assert_eq!(check.harness, None);
         for step in [PluginStep::Reinstall, PluginStep::Update { git_ref: None }] {
             check.plan.plugin = step;
-            let err = expect_err(update_apply(&core.deps(), &deps, &check, false, &Unobserved))?;
+            let err = expect_err(update_apply(
+                &core.deps(),
+                &deps,
+                &check,
+                false,
+                &Unobserved,
+            ))?;
             assert!(matches!(err, AppError::Internal(_)), "{err:?}");
         }
         // Nothing ran: the binary step does not start with a plugin step it cannot do.

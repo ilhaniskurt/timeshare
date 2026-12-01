@@ -156,8 +156,10 @@ pub fn setup_status(install: &InstallDeps, harness: &str) -> Result<HarnessStatu
 mod tests {
     use super::*;
     use crate::ports::git::CheckoutInfo;
-    use crate::ports::install::{InstallError, Unobserved};
-    use crate::testing::{HarnessCall, InstallWorld, TestResult, expect_err, install_world};
+    use crate::ports::install::{InstallError, InstallPhase, Unobserved};
+    use crate::testing::{
+        HarnessCall, InstallWorld, RecordingObserver, TestResult, expect_err, install_world,
+    };
     use timeshare_domain::install::InstallSource;
 
     fn dir(p: &str) -> MarketplaceSource {
@@ -281,6 +283,25 @@ mod tests {
     }
 
     #[test]
+    fn setup_apply_and_remove_tell_a_watcher_each_plugin_command() -> TestResult {
+        let world = local_world();
+        let deps = world.deps();
+        let plan = setup_plan(&deps, "claude")?;
+        let seen = RecordingObserver::new();
+        setup_apply(&deps, &plan, false, &seen)?;
+        world.harness().set_status(Ok(installed(dir("/src/ts"))));
+        setup_remove(&deps, "claude", &seen)?;
+        let all = seen.seen();
+        let details: Vec<Option<&str>> = all.iter().map(|p| p.detail.as_deref()).collect();
+        assert_eq!(
+            details,
+            [Some("claude install /src/ts"), Some("claude remove")]
+        );
+        assert!(seen.phases().iter().all(|p| *p == InstallPhase::Plugin));
+        Ok(())
+    }
+
+    #[test]
     fn setup_apply_same_source_is_noop() -> TestResult {
         let world = local_world();
         world.harness().set_status(Ok(installed(dir("/src/ts"))));
@@ -299,7 +320,8 @@ mod tests {
         world.harness().set_status(Ok(installed(dir("/other"))));
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
-        let Err(AppError::SourceConflict(msg)) = setup_apply(&deps, &plan, false, &Unobserved) else {
+        let Err(AppError::SourceConflict(msg)) = setup_apply(&deps, &plan, false, &Unobserved)
+        else {
             return Err("expected SourceConflict".into());
         };
         assert!(msg.contains("directory /other"), "{msg}");
@@ -330,7 +352,10 @@ mod tests {
         let deps = world.deps();
         let expected = AppError::Usage("unknown harness zed; known: claude".into());
         assert_eq!(expect_err(setup_plan(&deps, "zed"))?, expected);
-        assert_eq!(expect_err(setup_remove(&deps, "zed", &Unobserved))?, expected);
+        assert_eq!(
+            expect_err(setup_remove(&deps, "zed", &Unobserved))?,
+            expected
+        );
         assert_eq!(expect_err(setup_status(&deps, "zed"))?, expected);
         Ok(())
     }
@@ -371,7 +396,8 @@ mod tests {
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
         assert_eq!(plan.commands, vec![vec!["claude", "install", "/src/ts"]]);
-        let Err(AppError::SourceConflict(msg)) = setup_apply(&deps, &plan, false, &Unobserved) else {
+        let Err(AppError::SourceConflict(msg)) = setup_apply(&deps, &plan, false, &Unobserved)
+        else {
             return Err("expected SourceConflict".into());
         };
         assert!(msg.contains("directory /other"), "{msg}");
@@ -401,7 +427,9 @@ mod tests {
         }));
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
-        let Err(AppError::External { tool, message }) = setup_apply(&deps, &plan, false, &Unobserved) else {
+        let Err(AppError::External { tool, message }) =
+            setup_apply(&deps, &plan, false, &Unobserved)
+        else {
             return Err("expected External".into());
         };
         assert_eq!((tool.as_str(), message.as_str()), ("claude", "boom"));

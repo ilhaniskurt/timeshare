@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use timeshare_app::deps::InstallDeps;
 use timeshare_app::error::AppError;
+use timeshare_app::ports::install::Unobserved;
 use timeshare_app::usecases::setup::describe_source;
 use timeshare_app::usecases::update::{
     UpdateCheck, UpdateReport, probe_schema, update_apply, update_check,
@@ -130,7 +131,7 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
         BinaryStep::Skip | BinaryStep::Refuse(_) => {}
     }
     // Reading the schema of the new binary can build it, so it waits for the confirmation.
-    let check = probe_schema(install, &check)?;
+    let check = probe_schema(install, &check, &Unobserved)?;
     view.state = schema_text(&check.schema);
     let stop_running = match decide_stop_first(&check, |what| confirm(what, yes, &ctx.screen.err))?
     {
@@ -141,7 +142,7 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
             return Ok(Outcome::ended(view, UpdateResult::Cancelled, message, rich));
         }
     };
-    let report = update_apply(&ctx.deps, install, &check, stop_running)?;
+    let report = update_apply(&ctx.deps, install, &check, stop_running, &Unobserved)?;
     let summary = summarize(&check, &report);
     let error = plugin_failure(&summary)?;
     let rich = rich::update::summary(&check, &report, &summary);
