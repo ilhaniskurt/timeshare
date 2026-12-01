@@ -14,9 +14,9 @@ use timeshare_app::ports::process::SignalError;
 use timeshare_app::ports::store::{StateStore, StoreError, SupervisorRequest};
 use timeshare_app::testing::{self, TestResult, World, expect_err};
 use timeshare_app::usecases::dev::DownReport;
-use timeshare_app::usecases::stop_many::{Pick, StopMany, stop_many, stop_many_preview};
+use timeshare_app::usecases::stop_many::{Pick, Preview, StopMany, stop_many, stop_many_preview};
 use timeshare_domain::claim::Claim;
-use timeshare_domain::ids::{InstanceId, ServiceName, SessionId};
+use timeshare_domain::ids::{Generation, InstanceId, ServiceName, SessionId};
 use timeshare_domain::instance::{Instance, InstanceState, StopReason};
 use timeshare_domain::session::{HolderKind, Session, SessionKey};
 
@@ -231,7 +231,7 @@ fn every_with_only_stops_just_those() -> TestResult {
     let web = running(&world, "web", MAIN, 1000)?;
     let api = running(&world, "api", MAIN, 1010)?;
     let request = StopMany {
-        only: Some(BTreeSet::from([web.id])),
+        only: Some(BTreeSet::from([(web.id, web.generation)])),
         ..req(Pick::Every, false)
     };
 
@@ -240,6 +240,38 @@ fn every_with_only_stops_just_those() -> TestResult {
     assert_eq!(stopped_services(&report), vec!["web"]);
     assert_eq!(world.stored(&api.id)?.state, InstanceState::Ready);
     assert!(world.store().pending_request(&api.id).is_none());
+    Ok(())
+}
+
+#[test]
+fn only_skips_a_new_run_in_the_slot_of_a_shown_instance() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let web = running(&world, "web", MAIN, 1000)?;
+    let preview = stop_many_preview(&world.deps(), Path::new(MAIN), &req(Pick::Every, false))?;
+    let request = StopMany {
+        only: Some(preview.iter().map(Preview::run).collect()),
+        ..req(Pick::Every, false)
+    };
+    // While the prompt is open, the shown run stops and an agent starts the same service in
+    // the same checkout: the new run has the same id.
+    world.processes().add_live(identity(2000));
+    world.processes().add_live(identity(2001));
+    world.processes().add_group(2001);
+    let later = Instance {
+        generation: Generation("gen-1".into()),
+        supervisor: Some(identity(2000)),
+        child: Some(identity(2001)),
+        child_pgid: Some(2001),
+        ..web.clone()
+    };
+    world.store().put_instance(&later)?;
+
+    let report = run(&world, &request)?;
+
+    assert_eq!(report, DownReport::default());
+    assert_eq!(world.stored(&web.id)?, later);
+    assert!(world.store().pending_request(&web.id).is_none());
     Ok(())
 }
 
@@ -313,19 +345,20 @@ fn preview_lists_targets_with_holders() -> TestResult {
     let puts = world.store().session_puts();
 
     let mut preview = stop_many_preview(&world.deps(), Path::new(MAIN), &req(Pick::Every, false))?;
-    preview.sort_by(|a, b| a.0.service.cmp(&b.0.service));
+    preview.sort_by(|a, b| a.target.service.cmp(&b.target.service));
 
     assert_eq!(preview.len(), 2);
-    let (api_target, api_lines) = &preview[0];
+    let api_shown = &preview[0];
     assert_eq!(
-        (&api_target.service, &api_target.instance),
+        (&api_shown.target.service, &api_shown.target.instance),
         (&ServiceName("api".into()), &api.id)
     );
-    assert_eq!(api_lines.len(), 1);
-    assert_eq!(api_lines[0].session_id, "sess-agent");
-    let (web_target, web_lines) = &preview[1];
-    assert_eq!(&web_target.instance, &web.id);
-    assert_eq!(web_lines.as_slice(), []);
+    assert_eq!(api_shown.run(), (api.id.clone(), api.generation.clone()));
+    assert_eq!(api_shown.holders.len(), 1);
+    assert_eq!(api_shown.holders[0].session_id, "sess-agent");
+    let web_shown = &preview[1];
+    assert_eq!(&web_shown.target.instance, &web.id);
+    assert_eq!(web_shown.holders.as_slice(), []);
     assert_eq!(world.store().instances()?, before);
     assert_eq!(world.store().session_puts(), puts);
     Ok(())
@@ -341,7 +374,7 @@ fn preview_of_lingering_skips_held_instances() -> TestResult {
 
     let preview = stop_many_preview(&world.deps(), Path::new(MAIN), &req(Pick::Lingering, false))?;
 
-    let ids: Vec<&InstanceId> = preview.iter().map(|(t, _)| &t.instance).collect();
+    let ids: Vec<&InstanceId> = preview.iter().map(|p| &p.target.instance).collect();
     assert_eq!(ids, vec![&web.id]);
     Ok(())
 }

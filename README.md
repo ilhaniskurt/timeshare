@@ -179,7 +179,7 @@ instance shows as "repeat ups" and is left out of the share rate.
 | `timeshare note [svc...] "text"` / `note --clear [svc...]` | Set or clear your note (at most 120 characters) |
 | `timeshare logs <svc> [-n N] [-f] [--raw]` | Print a service's log (ANSI is stripped unless `--raw`) |
 | `timeshare stop <svc> [--force]` | Leave, and stop it when no live holder is left |
-| `timeshare stop --linger\|--every [--owned] [-y]` | Stop many instances of this project at once (humans only). `--linger`: each one that no live holder uses. `--every`: each one, held or not; it lists them with their holders and asks first (`-y` skips the question; without a terminal it needs `-y`, exit 22). `--owned`: only the instances a human started. Prints one `<svc>  stopped` line each, as `dev down` does, and its `--json` has the same shape |
+| `timeshare stop --linger\|--every [--owned] [-y]` | Stop many instances of this project at once (humans only). `--linger`: each one that no live holder uses. `--every`: each one, held or not; it lists them with their holders and asks first (`-y` skips the question; without a terminal it needs `-y`, exit 22); it stops what it listed, even if more holders joined while the question was open, and not an instance that started after it. `--owned`: only the instances a human started. Prints one `<svc>  stopped` line each, as `dev down` does, and its `--json` has the same shape |
 | `timeshare events [--unseen]` | Events on the instances this session holds |
 | `timeshare sweep [--quiet]` | Release dead sessions, reap dead supervisors, delete old files |
 | `timeshare doctor` | Show identity, state dir, config, ports. Exits 3 when `timeshare.toml` does not load |

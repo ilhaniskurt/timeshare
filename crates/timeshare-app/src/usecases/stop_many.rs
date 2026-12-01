@@ -8,7 +8,7 @@ use crate::usecases::dev::{Down, DownReport, DownTarget, down_each, human_caller
 use crate::usecases::stop::request_stop;
 use std::collections::BTreeSet;
 use std::path::Path;
-use timeshare_domain::ids::{InstanceId, ProjectId};
+use timeshare_domain::ids::{Generation, InstanceId, ProjectId};
 use timeshare_domain::instance::{Instance, StopReason};
 use timeshare_domain::session::SessionKey;
 use timeshare_domain::time::Timestamp;
@@ -31,8 +31,24 @@ pub struct StopMany {
     pub pick: Pick,
     /// Only the instances that the caller started.
     pub owned: bool,
-    /// Only these instances (the ones a prompt showed). `None`: every match.
-    pub only: Option<BTreeSet<InstanceId>>,
+    /// Only these runs (the ones a prompt showed): a later run in the same slot has the same
+    /// id and another generation. `None`: every match.
+    pub only: Option<BTreeSet<(InstanceId, Generation)>>,
+}
+
+/// One instance that `stop_many` would stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub target: DownTarget,
+    pub generation: Generation,
+    pub holders: Vec<HolderLine>,
+}
+
+impl Preview {
+    /// The entry of this run in `StopMany::only`.
+    pub fn run(&self) -> (InstanceId, Generation) {
+        (self.target.instance.clone(), self.generation.clone())
+    }
 }
 
 /// What `stop_many` would stop, with the holders of each; read-only, no lock.
@@ -40,7 +56,7 @@ pub fn stop_many_preview(
     deps: &Deps,
     cwd: &Path,
     req: &StopMany,
-) -> Result<Vec<(DownTarget, Vec<HolderLine>)>, AppError> {
+) -> Result<Vec<Preview>, AppError> {
     let caller = human_caller(deps, INSTEAD, None)?;
     let key = caller.key();
     let (_, project) = load_project(deps, cwd)?;
@@ -49,8 +65,13 @@ pub fn stop_many_preview(
         .into_iter()
         .filter(|i| selected(deps, i, now, &key, req))
         .map(|i| {
-            let lines = holder_lines(deps, &i, Some(&key), now);
-            (target(i), lines)
+            let holders = holder_lines(deps, &i, Some(&key), now);
+            let generation = i.generation.clone();
+            Preview {
+                target: target(i),
+                generation,
+                holders,
+            }
         })
         .collect())
 }
@@ -111,7 +132,10 @@ fn selected(
 ) -> bool {
     !inst.state.is_leaving()
         && (!req.owned || inst.starter.as_ref() == Some(caller))
-        && req.only.as_ref().is_none_or(|only| only.contains(&inst.id))
+        && req.only.as_ref().is_none_or(|only| {
+            only.iter()
+                .any(|(id, generation)| *id == inst.id && *generation == inst.generation)
+        })
         && match req.pick {
             Pick::Lingering => !has_live_holder(deps, inst, now),
             Pick::Every => true,

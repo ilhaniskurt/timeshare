@@ -6,10 +6,9 @@ use super::{Ctx, HolderView, holders_text, id_strings, warning_lines};
 use crate::output::Done;
 use serde::Serialize;
 use timeshare_app::error::AppError;
-use timeshare_app::usecases::claims_view::HolderLine;
-use timeshare_app::usecases::dev::{DownReport, DownTarget};
+use timeshare_app::usecases::dev::DownReport;
 use timeshare_app::usecases::stop::{StopReport, stop};
-use timeshare_app::usecases::stop_many::{Pick, StopMany, stop_many, stop_many_preview};
+use timeshare_app::usecases::stop_many::{Pick, Preview, StopMany, stop_many, stop_many_preview};
 use timeshare_domain::ids::ServiceName;
 
 #[derive(Serialize)]
@@ -89,7 +88,8 @@ fn many(ctx: &Ctx, b: &Bulk) -> Done {
 }
 
 /// What the bulk stop did; `None` when the user answered No. `--every` asks first and
-/// then stops only the instances it showed, so one that appears later is not touched.
+/// then stops only the runs it showed, so one that appears later is not touched, even in
+/// the same slot.
 fn bulk(ctx: &Ctx, b: &Bulk) -> Result<Option<DownReport>, AppError> {
     let mut req = StopMany {
         pick: b.pick,
@@ -101,19 +101,22 @@ fn bulk(ctx: &Ctx, b: &Bulk) -> Result<Option<DownReport>, AppError> {
         if !preview.is_empty() && !confirm(&question(&preview), b.yes)? {
             return Ok(None);
         }
-        req.only = Some(preview.into_iter().map(|(t, _)| t.instance).collect());
+        req.only = Some(preview.iter().map(Preview::run).collect());
     }
     stop_many(&ctx.deps, &ctx.cwd, None, &req).map(Some)
 }
 
 /// The lines of the prompt: `stop <service> (<instance>)`, then `  held by <holders>`
 /// when the instance has holders.
-fn question(preview: &[(DownTarget, Vec<HolderLine>)]) -> Vec<String> {
+fn question(preview: &[Preview]) -> Vec<String> {
     let mut lines = Vec::new();
-    for (target, holders) in preview {
-        lines.push(format!("stop {} ({})", target.service.0, target.instance.0));
-        if !holders.is_empty() {
-            let views: Vec<HolderView> = holders.iter().map(HolderView::from).collect();
+    for p in preview {
+        lines.push(format!(
+            "stop {} ({})",
+            p.target.service.0, p.target.instance.0
+        ));
+        if !p.holders.is_empty() {
+            let views: Vec<HolderView> = p.holders.iter().map(HolderView::from).collect();
             lines.push(format!("  held by {}", holders_text(&views)));
         }
     }
@@ -140,13 +143,19 @@ fn human(v: &StopView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use timeshare_domain::ids::InstanceId;
+    use timeshare_app::usecases::claims_view::HolderLine;
+    use timeshare_app::usecases::dev::DownTarget;
+    use timeshare_domain::ids::{Generation, InstanceId};
     use timeshare_domain::session::{HolderKind, Liveness};
 
-    fn target(service: &str) -> DownTarget {
-        DownTarget {
-            service: ServiceName(service.into()),
-            instance: InstanceId(format!("demo.{service}.1.0")),
+    fn preview(service: &str, holders: Vec<HolderLine>) -> Preview {
+        Preview {
+            target: DownTarget {
+                service: ServiceName(service.into()),
+                instance: InstanceId(format!("demo.{service}.1.0")),
+            },
+            generation: Generation("gen-0".into()),
+            holders,
         }
     }
 
@@ -164,18 +173,18 @@ mod tests {
 
     #[test]
     fn the_question_names_each_instance_and_its_holders() {
-        let preview = [
-            (
-                target("api"),
+        let shown = [
+            preview(
+                "api",
                 vec![
                     holder("s-ab12", HolderKind::Agent),
                     holder("alice", HolderKind::Human),
                 ],
             ),
-            (target("web"), Vec::new()),
+            preview("web", Vec::new()),
         ];
         assert_eq!(
-            question(&preview),
+            question(&shown),
             [
                 "stop api (demo.api.1.0)",
                 "  held by s-ab12, alice (human)",
