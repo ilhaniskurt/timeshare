@@ -36,7 +36,8 @@ pub(crate) const ENTER: &[u8] = b"\r";
 /// The child waits until it is reparented, takes the terminal on its stdin as its own,
 /// starts the binary, writes its pid to `<dir>/pid` and, when it ends, its code to
 /// `<dir>/code` (negative: the signal that ended it) and the CPU time it used, in
-/// milliseconds, to `<dir>/cpu`. In mode `pty-nohup` the binary blocks SIGHUP.
+/// milliseconds, to `<dir>/cpu`. In mode `pty-nohup` the binary blocks SIGHUP. In mode
+/// `pty-piped` its stdout is a pipe, not the terminal: the bytes go to `<dir>/stdout`.
 const SCRIPT: &str = r#"
 import fcntl, os, resource, signal, subprocess, sys, termios, time
 d, mode, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
@@ -54,10 +55,15 @@ def child():
     signal.signal(signal.SIGHUP, signal.SIG_DFL)
     if mode == "pty-nohup":
         signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGHUP])
-p = subprocess.Popen(argv, preexec_fn=child)
+piped = mode == "pty-piped"
+p = subprocess.Popen(argv, preexec_fn=child, stdout=subprocess.PIPE if piped else None)
 with open(d + "/pid.tmp", "w") as f:
     f.write(str(p.pid))
 os.rename(d + "/pid.tmp", d + "/pid")
+if piped:
+    captured = p.communicate()[0]
+    with open(d + "/stdout", "wb") as f:
+        f.write(captured)
 rc = p.wait()
 usage = resource.getrusage(resource.RUSAGE_CHILDREN)
 with open(d + "/cpu", "w") as f:
@@ -112,6 +118,23 @@ impl Pty {
         size: (u16, u16),
     ) -> TestResult<Self> {
         Self::start_with(world, "pty", args, env, size)
+    }
+
+    /// Like [`Pty::start`], but stdout of the binary is a pipe (as in `timeshare ls | cat`) and
+    /// only stderr is the terminal. [`Pty::piped_stdout`] has what it wrote.
+    #[track_caller]
+    pub(crate) fn start_piped(
+        world: &Detached,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> TestResult<Self> {
+        Self::start_with(world, "pty-piped", args, env, SIZE)
+    }
+
+    /// The bytes that the binary wrote to its stdout pipe; call it after the binary ended.
+    #[track_caller]
+    pub(crate) fn piped_stdout(&self) -> TestResult<Vec<u8>> {
+        Ok(fs::read(self.dir.path().join("stdout"))?)
     }
 
     /// Like [`Pty::start`], but the binary blocks SIGHUP: a hang-up of the terminal shows
