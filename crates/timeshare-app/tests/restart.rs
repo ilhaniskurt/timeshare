@@ -17,8 +17,9 @@ use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{
     CallbackLog, FakeSessions, PlayedSupervisor, TestResult, World, expect_err,
 };
-use timeshare_app::usecases::restart::{RestartRequest, restart};
+use timeshare_app::usecases::restart::{RestartRequest, restart, restart_with};
 use timeshare_app::usecases::up::{ServiceReport, UpAction};
+use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver};
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::claim::Note;
 use timeshare_domain::event::EventKind;
@@ -870,5 +871,104 @@ fn restart_of_a_stopped_instance_is_not_found() -> TestResult {
 
     assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
     assert_eq!(world.store().take_request(&wt.id)?, None);
+    Ok(())
+}
+
+/// Keeps what `restart_with` tells it, in order.
+#[derive(Default)]
+struct Told(Mutex<Vec<String>>);
+
+impl Told {
+    fn push(&self, what: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(what);
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl UpObserver for Told {
+    fn planned(&self, services: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+        let each: Vec<String> = services
+            .iter()
+            .map(|(s, waits)| format!("{}+{}", s.0, waits.len()))
+            .collect();
+        self.push(format!("planned {}", each.join(",")));
+        Ok(())
+    }
+    fn committed(&self, step: &CommittedStep) -> Result<(), AppError> {
+        self.push(format!("committed {} {:?}", step.service.0, step.action));
+        Ok(())
+    }
+    fn ready(&self, service: &ServiceName, outcome: ReadinessOutcome) -> Result<(), AppError> {
+        self.push(format!("ready {} {}", service.0, outcome.word()));
+        Ok(())
+    }
+    fn cancelled(&self) -> Result<bool, AppError> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn restart_with_tells_the_observer_planned_committed_ready_for_the_one_service() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+    world.store().require_project_lock(world.lock());
+    let supervisor = restart_on_request(&world, &inst);
+    let told = Told::default();
+
+    let report = restart_with(&world.deps(), &request(MAIN, "web", &[]), &told)?;
+    taken(supervisor)?;
+
+    assert_eq!(report.action, UpAction::Restarted);
+    assert_eq!(
+        told.all(),
+        vec![
+            "planned web+0".to_owned(),
+            "committed web Restarted".to_owned(),
+            "ready web ready".to_owned(),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn restart_with_an_observer_that_fails_ends_the_restart_with_its_error() -> TestResult {
+    struct Refuses;
+    impl UpObserver for Refuses {
+        fn planned(&self, _: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+            Err(AppError::Cancelled)
+        }
+        fn committed(&self, _: &CommittedStep) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn cancelled(&self) -> Result<bool, AppError> {
+            Ok(false)
+        }
+    }
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+
+    let err = expect_err(restart_with(
+        &world.deps(),
+        &request(MAIN, "web", &[]),
+        &Refuses,
+    ))?;
+
+    assert_eq!(err, AppError::Cancelled);
+    assert_eq!(world.store().take_request(&inst.id)?, None);
+    assert_eq!(world.stored(&inst.id)?.state, InstanceState::Ready);
     Ok(())
 }

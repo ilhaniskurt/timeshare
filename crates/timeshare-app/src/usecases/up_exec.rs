@@ -152,7 +152,7 @@ fn announce_plan(cx: &UpCtx<'_>, order: &[Vec<ServiceName>]) -> Result<(), AppEr
 }
 
 /// What the observer is told about one committed service.
-struct Announced {
+pub(super) struct Announced {
     step: CommittedStep,
     /// Set when there is nothing to wait for and the outcome is known.
     ready: Option<ReadinessOutcome>,
@@ -160,7 +160,7 @@ struct Announced {
 
 /// Reads what the observer is told about `committed`. Runs under the project lock, so
 /// that an instance deleted after the unlock cannot fail the `up`.
-fn snapshot(ex: &Exec<'_>, committed: &[Committed]) -> Result<Vec<Announced>, AppError> {
+pub(super) fn snapshot(ex: &Exec<'_>, committed: &[Committed]) -> Result<Vec<Announced>, AppError> {
     committed
         .iter()
         .map(|c| {
@@ -186,7 +186,7 @@ fn snapshot(ex: &Exec<'_>, committed: &[Committed]) -> Result<Vec<Announced>, Ap
 }
 
 /// Tells the observer about each committed service, and ready when it is known at once.
-fn announce_committed(ex: &Exec<'_>, announced: &[Announced]) -> Result<(), AppError> {
+pub(super) fn announce_committed(ex: &Exec<'_>, announced: &[Announced]) -> Result<(), AppError> {
     let observer = ex.options.observer;
     for a in announced {
         observer.committed(&a.step)?;

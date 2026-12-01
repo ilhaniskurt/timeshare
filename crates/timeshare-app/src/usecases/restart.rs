@@ -15,10 +15,10 @@ use crate::usecases::scene::Scene;
 use crate::usecases::take::Take;
 use crate::usecases::up::{ServiceReport, UpAction};
 use crate::usecases::up_exec::{
-    Committed, Exec, free_slots, gained_takes, load, record_takes, report, restart_request,
-    wait_ready,
+    Committed, Exec, announce_committed, free_slots, gained_takes, load, record_takes, report,
+    restart_request, snapshot, wait_ready,
 };
-use crate::usecases::up_observer::{Silent, UpOptions};
+use crate::usecases::up_observer::{Silent, UpObserver, UpOptions};
 use crate::usecases::up_plan::{PlannedTake, record_refusal};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -65,6 +65,17 @@ pub struct RestartRequest {
 /// The one `force` flag covers both the non-holder restart and the take
 /// (`TakeRequest::force`: an agent's `--from` an instance with other live holders).
 pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppError> {
+    restart_with(deps, req, &Silent)
+}
+
+/// [`restart`] where `observer` sees the one service as `up` does: planned under the project
+/// lock, committed once the restart is requested, and ready when its readiness is known. It
+/// can cancel the wait.
+pub fn restart_with(
+    deps: &Deps,
+    req: &RestartRequest,
+    observer: &dyn UpObserver,
+) -> Result<ServiceReport, AppError> {
     let service = &req.service;
     let force = req.take.force;
     let caller = deps.sessions.resolve(&req.hint)?;
@@ -109,13 +120,16 @@ pub fn restart(deps: &Deps, req: &RestartRequest) -> Result<ServiceReport, AppEr
         label: caller.label.clone(),
         note: claim.and_then(|c| c.note.clone()),
         options: &UpOptions {
-            observer: &Silent,
+            observer,
             wait_on_join: false,
         },
     };
+    observer.planned(&[(service.clone(), Vec::new())])?;
     let committed = commit(&ex, inst.id.clone(), svc, caps)?;
     record_takes(deps, &ex.project, granted_takes);
+    let announced = snapshot(&ex, std::slice::from_ref(&committed))?;
     drop(lock);
+    announce_committed(&ex, &announced)?;
     let outcomes = wait_ready(&ex, std::slice::from_ref(&committed))?;
     report(&ex, committed, &outcomes)
 }
