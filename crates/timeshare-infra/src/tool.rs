@@ -216,8 +216,10 @@ impl<'a> Tail<'a> {
     }
 
     fn finish(mut self) -> Vec<String> {
+        // A last piece that ends in `\r` has no line after it to overwrite it: it is a line
+        // (unless the observer says it is a bar), as it is for a run that nobody watches.
         if let Some(piece) = self.after_cr.take() {
-            self.redraw(&piece);
+            self.line(piece);
         }
         if !self.piece.is_empty() {
             let text = self.take_piece();
@@ -263,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn a_piece_ended_by_a_bare_cr_is_a_redraw_and_never_kept() {
+    fn a_piece_ended_by_a_bare_cr_is_a_redraw_and_never_kept_unless_it_ends_the_output() {
         let seen = std::cell::RefCell::new(Vec::new());
         let note = |l: &str| {
             seen.borrow_mut().push(l.to_owned());
@@ -271,7 +273,7 @@ mod tests {
         };
         let mut tail = Tail::new(&note);
         tail.feed(b"real\n Downloading 3 crates   \r Fetch 1 complete\rerror: x\n tail \r");
-        assert_eq!(tail.finish(), ["real", "error: x"]);
+        assert_eq!(tail.finish(), ["real", "error: x", " tail "]);
         assert_eq!(
             *seen.borrow(),
             [
@@ -282,6 +284,16 @@ mod tests {
                 "tail"
             ]
         );
+    }
+
+    #[test]
+    fn a_last_piece_ended_by_a_bare_cr_is_kept_but_a_bar_is_not() {
+        assert_eq!(
+            tail_of(&[b"error: boom\rcould not run\r"]),
+            ["could not run"]
+        );
+        assert_eq!(tail_of(&[b"a\nboom\r"]), ["a", "boom"]);
+        assert_eq!(tail_of(&[b"a\n    Building [==>] 1/2: x\r"]), ["a"]);
     }
 
     #[test]

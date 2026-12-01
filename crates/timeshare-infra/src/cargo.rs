@@ -152,7 +152,11 @@ pub(crate) fn cargo_progress(line: &str) -> Option<InstallProgress> {
     } else {
         rest
     };
-    Some(if detail.is_empty() { p } else { p.detail(detail) })
+    Some(if detail.is_empty() {
+        p
+    } else {
+        p.detail(detail)
+    })
 }
 
 /// True for a line that only redraws a progress bar, such as `Building [==>  ] 5/12: a, b`.

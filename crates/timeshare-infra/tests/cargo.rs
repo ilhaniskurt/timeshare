@@ -475,10 +475,7 @@ fn path_update_reports_the_build_and_then_the_check() -> TestResult {
     assert_eq!(all.first().map(phase), Some(InstallPhase::Building));
     assert_eq!(all.last().map(phase), Some(InstallPhase::Checking));
     let building = InstallProgress::new(InstallPhase::Building);
-    assert!(
-        all.contains(&building.clone().detail("a")),
-        "{all:?}"
-    );
+    assert!(all.contains(&building.clone().detail("a")), "{all:?}");
     assert!(
         all.contains(&building.clone().amount(Amount::items(1, 3)).detail("a")),
         "{all:?}"
