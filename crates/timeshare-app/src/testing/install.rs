@@ -2,7 +2,8 @@ use super::{FakeGit, lock_of};
 use crate::deps::InstallDeps;
 use crate::ports::harness::{Harness, HarnessRegistry};
 use crate::ports::install::{
-    CurrentExe, Files, InstallError, InstallProbe, SourceUpdater, UpdatedBinary, UserPaths,
+    CurrentExe, Files, InstallError, InstallObserver, InstallPhase, InstallProbe, InstallProgress,
+    SourceUpdater, UpdatedBinary, UserPaths,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,55 @@ use std::sync::{Arc, Mutex};
 use timeshare_domain::install::{
     BinaryStep, BuildInfo, BuildKind, HarnessStatus, InstallSource, MarketplaceSource, PluginStep,
 };
+
+/// An observer that keeps every report, for tests.
+pub struct RecordingObserver {
+    watching: bool,
+    seen: Mutex<Vec<InstallProgress>>,
+}
+
+impl RecordingObserver {
+    /// An observer that watches.
+    pub fn new() -> Self {
+        Self {
+            watching: true,
+            seen: Mutex::default(),
+        }
+    }
+
+    /// An observer that says nobody watches; it still keeps what it is sent.
+    pub fn unwatched() -> Self {
+        Self {
+            watching: false,
+            seen: Mutex::default(),
+        }
+    }
+
+    /// Every report so far, in order.
+    pub fn seen(&self) -> Vec<InstallProgress> {
+        lock_of(&self.seen).clone()
+    }
+
+    /// The phase of every report so far, in order.
+    pub fn phases(&self) -> Vec<InstallPhase> {
+        lock_of(&self.seen).iter().map(|p| p.phase).collect()
+    }
+}
+
+impl Default for RecordingObserver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InstallObserver for RecordingObserver {
+    fn watching(&self) -> bool {
+        self.watching
+    }
+    fn progress(&self, p: InstallProgress) {
+        lock_of(&self.seen).push(p);
+    }
+}
 
 /// A fixed binary path.
 pub struct FakeExe(pub PathBuf);
@@ -58,6 +108,8 @@ pub struct FakeUpdater {
     steps: Mutex<Vec<BinaryStep>>,
     schema_calls: Mutex<Vec<BinaryStep>>,
     on_update: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    schema_progress: Mutex<Vec<InstallProgress>>,
+    update_progress: Mutex<Vec<InstallProgress>>,
 }
 
 impl Default for FakeUpdater {
@@ -71,11 +123,21 @@ impl Default for FakeUpdater {
             steps: Mutex::default(),
             schema_calls: Mutex::default(),
             on_update: Mutex::default(),
+            schema_progress: Mutex::default(),
+            update_progress: Mutex::default(),
         }
     }
 }
 
 impl FakeUpdater {
+    /// What `new_state_schema` reports to an observer that watches.
+    pub fn set_schema_progress(&self, reports: Vec<InstallProgress>) {
+        *lock_of(&self.schema_progress) = reports;
+    }
+    /// What `update` reports to an observer that watches.
+    pub fn set_update_progress(&self, reports: Vec<InstallProgress>) {
+        *lock_of(&self.update_progress) = reports;
+    }
     pub fn set_schema(&self, schema: Result<Option<u32>, InstallError>) {
         *lock_of(&self.schema) = schema;
     }
@@ -100,17 +162,36 @@ impl SourceUpdater for FakeUpdater {
     fn handles(&self, step: &BinaryStep) -> bool {
         !matches!(step, BinaryStep::Skip | BinaryStep::Refuse(_))
     }
-    fn new_state_schema(&self, step: &BinaryStep) -> Result<Option<u32>, InstallError> {
+    fn new_state_schema(
+        &self,
+        step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<Option<u32>, InstallError> {
         lock_of(&self.schema_calls).push(step.clone());
+        emit(observer, &self.schema_progress);
         lock_of(&self.schema).clone()
     }
-    fn update(&self, step: &BinaryStep) -> Result<UpdatedBinary, InstallError> {
+    fn update(
+        &self,
+        step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<UpdatedBinary, InstallError> {
+        emit(observer, &self.update_progress);
         let hook = lock_of(&self.on_update).clone();
         if let Some(hook) = hook {
             hook();
         }
         lock_of(&self.steps).push(step.clone());
         lock_of(&self.result).clone()
+    }
+}
+
+/// Sends `reports` to `observer`, like an adapter that only reports to a watcher.
+fn emit(observer: &dyn InstallObserver, reports: &Mutex<Vec<InstallProgress>>) {
+    if observer.watching() {
+        for p in lock_of(reports).iter() {
+            observer.progress(p.clone());
+        }
     }
 }
 
@@ -153,7 +234,21 @@ impl FakeHarness {
         lock_of(&self.calls).clone()
     }
 
-    fn record(&self, call: HarnessCall) -> Result<(), InstallError> {
+    /// Like the real harness, tells a watcher which command it runs: `name verb ...`.
+    fn record(
+        &self,
+        call: HarnessCall,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError> {
+        if observer.watching() {
+            let line = match &call {
+                HarnessCall::Install(m) => format!("{} install {}", self.name, describe(m)),
+                HarnessCall::Finish => format!("{} finish", self.name),
+                HarnessCall::Update(m, _) => format!("{} update {}", self.name, describe(m)),
+                HarnessCall::Remove => format!("{} remove", self.name),
+            };
+            observer.progress(InstallProgress::new(InstallPhase::Plugin).detail(line));
+        }
         lock_of(&self.calls).push(call);
         let failure = lock_of(&self.failure).clone();
         failure.map_or(Ok(()), Err)
@@ -180,20 +275,29 @@ impl Harness for FakeHarness {
     fn install_commands(&self, m: &MarketplaceSource) -> Vec<Vec<String>> {
         vec![vec![self.name.to_owned(), "install".into(), describe(m)]]
     }
-    fn install(&self, m: &MarketplaceSource) -> Result<(), InstallError> {
-        self.record(HarnessCall::Install(m.clone()))
+    fn install(
+        &self,
+        m: &MarketplaceSource,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError> {
+        self.record(HarnessCall::Install(m.clone()), observer)
     }
     fn finish_commands(&self) -> Vec<Vec<String>> {
         vec![vec![self.name.to_owned(), "finish".into()]]
     }
-    fn finish(&self) -> Result<(), InstallError> {
-        self.record(HarnessCall::Finish)
+    fn finish(&self, observer: &dyn InstallObserver) -> Result<(), InstallError> {
+        self.record(HarnessCall::Finish, observer)
     }
-    fn update(&self, m: &MarketplaceSource, step: &PluginStep) -> Result<(), InstallError> {
-        self.record(HarnessCall::Update(m.clone(), step.clone()))
+    fn update(
+        &self,
+        m: &MarketplaceSource,
+        step: &PluginStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError> {
+        self.record(HarnessCall::Update(m.clone(), step.clone()), observer)
     }
-    fn remove(&self) -> Result<(), InstallError> {
-        self.record(HarnessCall::Remove)
+    fn remove(&self, observer: &dyn InstallObserver) -> Result<(), InstallError> {
+        self.record(HarnessCall::Remove, observer)
     }
 }
 

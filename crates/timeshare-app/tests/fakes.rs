@@ -9,6 +9,7 @@ use timeshare_app::deps::Deps;
 use timeshare_app::ports::config::LoadedConfig;
 use timeshare_app::ports::git::CheckoutInfo;
 use timeshare_app::ports::ids::IdSource;
+use timeshare_app::ports::install::Unobserved;
 use timeshare_app::ports::process::{ChildHandle, ExitInfo, ResolvedLaunch, SignalError};
 use timeshare_app::ports::readiness::ProbeOnce;
 use timeshare_app::ports::store::{StoreError, SupervisorRequest};
@@ -486,20 +487,20 @@ fn install_world_records_updates_and_harness_calls() -> TestResult {
     let step = BinaryStep::Release;
     assert!(deps.updaters[0].handles(&step));
     assert!(!deps.updaters[0].handles(&BinaryStep::Skip));
-    assert_eq!(deps.updaters[0].new_state_schema(&step), Ok(None));
-    assert_eq!(deps.updaters[0].update(&step)?.version, "0.2.0");
+    assert_eq!(deps.updaters[0].new_state_schema(&step, &Unobserved), Ok(None));
+    assert_eq!(deps.updaters[0].update(&step, &Unobserved)?.version, "0.2.0");
     assert_eq!(world.updater().steps(), vec![step]);
 
     let harness = deps.harnesses.get("claude").ok_or("no claude harness")?;
     assert_eq!(deps.harnesses.names(), vec!["claude"]);
     assert!(deps.harnesses.get("codex").is_none());
     let m = MarketplaceSource::Directory("/repo".into());
-    harness.install(&m)?;
+    harness.install(&m, &Unobserved)?;
     world
         .harness()
         .set_failure(Some(InstallError::Io("boom".into())));
     assert_eq!(
-        harness.update(&m, &PluginStep::Reinstall),
+        harness.update(&m, &PluginStep::Reinstall, &Unobserved),
         Err(InstallError::Io("boom".into()))
     );
     assert_eq!(

@@ -1,4 +1,4 @@
-use crate::ports::install::InstallError;
+use crate::ports::install::{InstallError, InstallObserver};
 use std::sync::Arc;
 use timeshare_domain::install::{HarnessStatus, MarketplaceSource, PluginStep};
 
@@ -8,14 +8,23 @@ pub trait Harness: Send + Sync {
     fn status(&self) -> Result<HarnessStatus, InstallError>;
     /// The commands `install` would run, one argv per command, for the confirmation prompt.
     fn install_commands(&self, m: &MarketplaceSource) -> Vec<Vec<String>>;
-    fn install(&self, m: &MarketplaceSource) -> Result<(), InstallError>;
+    fn install(
+        &self,
+        m: &MarketplaceSource,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError>;
     /// The commands `finish` would run: install the plugin from the marketplace already added.
     fn finish_commands(&self) -> Vec<Vec<String>>;
     /// Installs the plugin when its marketplace is already added.
-    fn finish(&self) -> Result<(), InstallError>;
-    fn update(&self, m: &MarketplaceSource, step: &PluginStep) -> Result<(), InstallError>;
+    fn finish(&self, observer: &dyn InstallObserver) -> Result<(), InstallError>;
+    fn update(
+        &self,
+        m: &MarketplaceSource,
+        step: &PluginStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<(), InstallError>;
     /// Uninstalls the plugin when it is installed, then removes its marketplace.
-    fn remove(&self) -> Result<(), InstallError>;
+    fn remove(&self, observer: &dyn InstallObserver) -> Result<(), InstallError>;
 }
 
 /// The harnesses `setup` and `update` know, in registration order.

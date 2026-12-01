@@ -2,7 +2,9 @@
 
 use crate::deps::{Deps, InstallDeps};
 use crate::error::AppError;
-use crate::ports::install::{InstallError, UpdatedBinary};
+use crate::ports::install::{
+    Amount, InstallError, InstallObserver, InstallPhase, InstallProgress, UpdatedBinary,
+};
 use crate::usecases::install::{detect_install, install_line};
 use crate::usecases::stop::request_stop;
 use std::collections::BTreeMap;
@@ -120,11 +122,15 @@ fn installed_harness(
 /// Reads the state schema of the binary the plan would install. This can build the new
 /// binary, so a real `update` calls it after the user confirmed, and `--check` never does.
 /// Returns `check` with `schema` set.
-pub fn probe_schema(install: &InstallDeps, check: &UpdateCheck) -> Result<UpdateCheck, AppError> {
+pub fn probe_schema(
+    install: &InstallDeps,
+    check: &UpdateCheck,
+    observer: &dyn InstallObserver,
+) -> Result<UpdateCheck, AppError> {
     let step = &check.plan.binary;
     let schema = match install.updaters.iter().find(|u| u.handles(step)) {
         None => SchemaCheck::Unknown,
-        Some(updater) => match updater.new_state_schema(step)? {
+        Some(updater) => match updater.new_state_schema(step, observer)? {
             Some(new) if new == install.state_schema => SchemaCheck::Same(new),
             Some(new) => SchemaCheck::Differs {
                 ours: install.state_schema,
@@ -140,11 +146,12 @@ pub fn probe_schema(install: &InstallDeps, check: &UpdateCheck) -> Result<Update
 }
 
 /// Asks the supervisor of each of `ids` to stop, then waits up to `wait` for them to end.
-/// Returns the ids that are still live.
+/// Returns the ids that are still live. Reports `Stopping` with the count of ended instances.
 pub(crate) fn stop_all(
     deps: &Deps,
     ids: &[InstanceId],
     wait: Duration,
+    observer: &dyn InstallObserver,
 ) -> Result<Vec<InstanceId>, AppError> {
     for id in ids {
         let Some(found) = deps.store.instance(id)? else {
@@ -163,8 +170,17 @@ pub(crate) fn stop_all(
         request_stop(deps, &mut inst, StopReason::Requested)?;
     }
     let mut waited = Duration::ZERO;
+    let mut reported = None;
     loop {
         let live = live_of(deps, ids)?;
+        let ended = ids.len().saturating_sub(live.len());
+        if !ids.is_empty() && reported != Some(ended) {
+            reported = Some(ended);
+            observer.progress(
+                InstallProgress::new(InstallPhase::Stopping)
+                    .amount(Amount::items(ended as u64, ids.len() as u64)),
+            );
+        }
         if live.is_empty() || waited >= wait {
             return Ok(live);
         }
@@ -194,6 +210,7 @@ pub fn update_apply(
     install: &InstallDeps,
     check: &UpdateCheck,
     stop_running: bool,
+    observer: &dyn InstallObserver,
 ) -> Result<UpdateReport, AppError> {
     if let BinaryStep::Refuse(msg) = &check.plan.binary {
         return Err(AppError::UnknownInstall(msg.clone()));
@@ -202,7 +219,7 @@ pub fn update_apply(
     let plugin_target = plugin_target(check)?;
     let still_running = if stop_running {
         let wait = deps.settings.stop_grace + STOP_SLACK;
-        stop_all(deps, &check.running, wait)?
+        stop_all(deps, &check.running, wait, observer)?
     } else {
         check.running.clone()
     };
@@ -218,10 +235,10 @@ pub fn update_apply(
                 .iter()
                 .find(|u| u.handles(step))
                 .ok_or_else(|| AppError::Internal(format!("no updater handles {step:?}")))?;
-            Some(updater.update(step)?)
+            Some(updater.update(step, observer)?)
         }
     };
-    let plugin = update_plugin(install, check, plugin_target, binary.as_ref());
+    let plugin = update_plugin(install, check, plugin_target, binary.as_ref(), observer);
     Ok(UpdateReport {
         binary,
         plugin,
@@ -254,6 +271,7 @@ fn update_plugin(
     check: &UpdateCheck,
     target: Option<(&'static str, &MarketplaceSource)>,
     binary: Option<&UpdatedBinary>,
+    observer: &dyn InstallObserver,
 ) -> Result<(), String> {
     let Some((name, marketplace)) = target else {
         return Ok(());
@@ -275,7 +293,7 @@ fn update_plugin(
         .get(name)
         .ok_or_else(|| format!("unknown harness {name}"))?;
     harness
-        .update(marketplace, &step)
+        .update(marketplace, &step, observer)
         .map_err(|e| e.to_string())
 }
 
@@ -283,7 +301,7 @@ fn update_plugin(
 mod tests {
     use super::*;
     use crate::ports::git::CheckoutInfo;
-    use crate::ports::install::InstallError;
+    use crate::ports::install::{InstallError, Unobserved};
     use crate::ports::store::StateStore;
     use crate::testing::{
         CallbackLog, FAKE_BOOT, HarnessCall, InstallWorld, TestResult, World, expect_err,
@@ -441,7 +459,7 @@ mod tests {
             (None, SchemaCheck::Unknown),
         ] {
             world.updater().set_schema(Ok(found));
-            let probed = probe_schema(&deps, &check)?;
+            let probed = probe_schema(&deps, &check, &Unobserved)?;
             assert_eq!(probed.schema, expected);
             assert_eq!(probed.plan, check.plan);
         }
@@ -460,7 +478,7 @@ mod tests {
             message: "boom".into(),
         }));
         assert_eq!(
-            expect_err(probe_schema(&deps, &check))?,
+            expect_err(probe_schema(&deps, &check, &Unobserved))?,
             AppError::External {
                 tool: "cargo".into(),
                 message: "boom".into()
@@ -477,7 +495,7 @@ mod tests {
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::PluginOnly)?;
         assert_eq!(check.plan.binary, BinaryStep::Skip);
-        let probed = probe_schema(&deps, &check)?;
+        let probed = probe_schema(&deps, &check, &Unobserved)?;
         assert_eq!(probed.schema, SchemaCheck::Unknown);
         assert_eq!(world.updater().schema_calls(), vec![]);
         Ok(())
@@ -503,7 +521,7 @@ mod tests {
         world.harness().set_status(Ok(installed(dir("/src/ts"))));
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
-        let report = update_apply(&core.deps(), &deps, &check, false)?;
+        let report = update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(world.updater().steps(), vec![cargo_path()]);
         assert_eq!(
             world.harness().calls(),
@@ -529,7 +547,7 @@ mod tests {
         let world = local_world();
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
-        let report = update_apply(&core.deps(), &deps, &check, false)?;
+        let report = update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(report.plugin, Ok(()));
         assert_eq!(world.harness().calls(), vec![]);
         Ok(())
@@ -545,7 +563,7 @@ mod tests {
         let BinaryStep::Refuse(msg) = check.plan.binary.clone() else {
             return Err("expected Refuse".into());
         };
-        let err = expect_err(update_apply(&core.deps(), &deps, &check, false))?;
+        let err = expect_err(update_apply(&core.deps(), &deps, &check, false, &Unobserved))?;
         assert_eq!(err, AppError::UnknownInstall(msg));
         assert_eq!(world.updater().steps(), vec![]);
         assert_eq!(world.harness().calls(), vec![]);
@@ -563,7 +581,7 @@ mod tests {
         }));
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
-        let err = expect_err(update_apply(&core.deps(), &deps, &check, false))?;
+        let err = expect_err(update_apply(&core.deps(), &deps, &check, false, &Unobserved))?;
         assert_eq!(
             err,
             AppError::External {
@@ -586,7 +604,7 @@ mod tests {
         }));
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
-        let report = update_apply(&core.deps(), &deps, &check, false)?;
+        let report = update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(
             report.binary,
             Some(UpdatedBinary {
@@ -623,9 +641,9 @@ mod tests {
         }));
         let deps = world.deps();
         let check = update_check(&core_deps, &deps, UpdateScope::All)?;
-        let check = probe_schema(&deps, &check)?;
+        let check = probe_schema(&deps, &check, &Unobserved)?;
         assert_eq!(check.schema, SchemaCheck::Differs { ours: 1, new: 2 });
-        let report = update_apply(&core_deps, &deps, &check, true)?;
+        let report = update_apply(&core_deps, &deps, &check, true, &Unobserved)?;
         assert_eq!(world.updater().steps(), vec![cargo_path()]);
         // No supervisor finishes the stop here, so the instance is still live.
         assert_eq!(report.still_running, vec![live.id]);
@@ -639,7 +657,7 @@ mod tests {
         let world = local_world();
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
-        let report = update_apply(&core.deps(), &deps, &check, false)?;
+        let report = update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(report.still_running, vec![live.id.clone()]);
         let inst = core
             .store()
@@ -665,7 +683,12 @@ mod tests {
                 log.record(|| Ok(store.delete_instance(&i.id)?));
             }
         }));
-        let left = stop_all(&deps, &[live.id.clone(), gone.id], Duration::from_secs(1))?;
+        let left = stop_all(
+            &deps,
+            &[live.id.clone(), gone.id],
+            Duration::from_secs(1),
+            &Unobserved,
+        )?;
         assert_eq!(left, vec![live.id]);
         callbacks.check()
     }
@@ -691,7 +714,7 @@ mod tests {
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
         assert_eq!(check.plan.binary, BinaryStep::Release);
         assert_eq!(check.plan.plugin, PluginStep::Update { git_ref: None });
-        update_apply(&core.deps(), &deps, &check, false)?;
+        update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(
             world.harness().calls(),
             vec![HarnessCall::Update(
@@ -722,7 +745,7 @@ mod tests {
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
         assert_eq!(check.plan.binary, BinaryStep::CratesIo);
-        update_apply(&core.deps(), &deps, &check, false)?;
+        update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(world.updater().steps(), vec![BinaryStep::CratesIo]);
         assert_eq!(
             world.harness().calls(),
@@ -756,7 +779,7 @@ mod tests {
         let deps = world.deps();
         let check = update_check(&core.deps(), &deps, UpdateScope::PluginOnly)?;
         assert_eq!(check.plan.binary, BinaryStep::Skip);
-        update_apply(&core.deps(), &deps, &check, false)?;
+        update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(world.updater().steps(), vec![]);
         assert_eq!(
             world.harness().calls(),
@@ -783,7 +806,7 @@ mod tests {
         assert_eq!(check.plan.plugin, PluginStep::Skip);
         assert_eq!(check.harness, None);
         assert_eq!(check.harness_error, Some("claude is broken".to_owned()));
-        let report = update_apply(&core.deps(), &deps, &check, false)?;
+        let report = update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(world.updater().steps(), vec![cargo_path()]);
         assert_eq!(world.harness().calls(), vec![]);
         assert_eq!(report.plugin, Ok(()));
@@ -819,7 +842,7 @@ mod tests {
         let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
         assert_eq!(check.plan.plugin, PluginStep::Unfinished);
         assert_eq!(check.harness, Some(("claude", partial)));
-        let report = update_apply(&core.deps(), &deps, &check, false)?;
+        let report = update_apply(&core.deps(), &deps, &check, false, &Unobserved)?;
         assert_eq!(report.plugin, Ok(()));
         assert_eq!(world.updater().steps(), vec![cargo_path()]);
         assert_eq!(world.harness().calls(), vec![]);
@@ -835,7 +858,7 @@ mod tests {
         assert_eq!(check.harness, None);
         for step in [PluginStep::Reinstall, PluginStep::Update { git_ref: None }] {
             check.plan.plugin = step;
-            let err = expect_err(update_apply(&core.deps(), &deps, &check, false))?;
+            let err = expect_err(update_apply(&core.deps(), &deps, &check, false, &Unobserved))?;
             assert!(matches!(err, AppError::Internal(_)), "{err:?}");
         }
         // Nothing ran: the binary step does not start with a plugin step it cannot do.

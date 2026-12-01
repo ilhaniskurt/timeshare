@@ -3,6 +3,7 @@
 use crate::deps::InstallDeps;
 use crate::error::AppError;
 use crate::ports::harness::Harness;
+use crate::ports::install::InstallObserver;
 use crate::usecases::install::detect_install;
 use std::sync::Arc;
 use timeshare_domain::install::{HarnessStatus, InstallSource, MarketplaceSource, marketplace_for};
@@ -114,26 +115,35 @@ pub fn setup_plan(install: &InstallDeps, harness: &str) -> Result<SetupPlan, App
 
 /// Installs the plugin. The same source is a no-op, or only the plugin install when the
 /// marketplace is there without it; another source needs `force`, which removes it first.
-pub fn setup_apply(install: &InstallDeps, plan: &SetupPlan, force: bool) -> Result<(), AppError> {
+pub fn setup_apply(
+    install: &InstallDeps,
+    plan: &SetupPlan,
+    force: bool,
+    observer: &dyn InstallObserver,
+) -> Result<(), AppError> {
     let action = plan.action(force)?;
     let h = harness_of(install, plan.harness)?;
     match action {
         SetupAction::AlreadySetUp => Ok(()),
-        SetupAction::Install => Ok(h.install(&plan.marketplace)?),
-        SetupAction::Finish => Ok(h.finish()?),
+        SetupAction::Install => Ok(h.install(&plan.marketplace, observer)?),
+        SetupAction::Finish => Ok(h.finish(observer)?),
         SetupAction::Replace => {
-            h.remove()?;
-            Ok(h.install(&plan.marketplace)?)
+            h.remove(observer)?;
+            Ok(h.install(&plan.marketplace, observer)?)
         }
     }
 }
 
 /// Removes the plugin and its marketplace. Nothing installed is a no-op.
-pub fn setup_remove(install: &InstallDeps, harness: &str) -> Result<(), AppError> {
+pub fn setup_remove(
+    install: &InstallDeps,
+    harness: &str,
+    observer: &dyn InstallObserver,
+) -> Result<(), AppError> {
     let h = harness_of(install, harness)?;
     match h.status()? {
         HarnessStatus::NotInstalled => Ok(()),
-        HarnessStatus::Installed { .. } | HarnessStatus::Partial { .. } => Ok(h.remove()?),
+        HarnessStatus::Installed { .. } | HarnessStatus::Partial { .. } => Ok(h.remove(observer)?),
     }
 }
 
@@ -146,7 +156,7 @@ pub fn setup_status(install: &InstallDeps, harness: &str) -> Result<HarnessStatu
 mod tests {
     use super::*;
     use crate::ports::git::CheckoutInfo;
-    use crate::ports::install::InstallError;
+    use crate::ports::install::{InstallError, Unobserved};
     use crate::testing::{HarnessCall, InstallWorld, TestResult, expect_err, install_world};
     use timeshare_domain::install::InstallSource;
 
@@ -221,7 +231,7 @@ mod tests {
         let plan = setup_plan(&deps, "claude")?;
         assert_eq!(plan.marketplace, dir("/src/ts"));
         assert_eq!(plan.commands, vec![vec!["claude", "install", "/src/ts"]]);
-        setup_apply(&deps, &plan, false)?;
+        setup_apply(&deps, &plan, false, &Unobserved)?;
         assert_eq!(world.harness().calls(), vec![]);
         Ok(())
     }
@@ -262,7 +272,7 @@ mod tests {
         let world = local_world();
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
-        setup_apply(&deps, &plan, false)?;
+        setup_apply(&deps, &plan, false, &Unobserved)?;
         assert_eq!(
             world.harness().calls(),
             vec![HarnessCall::Install(dir("/src/ts"))]
@@ -277,8 +287,8 @@ mod tests {
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
         assert_eq!(plan.action(false)?, SetupAction::AlreadySetUp);
-        setup_apply(&deps, &plan, false)?;
-        setup_apply(&deps, &plan, true)?;
+        setup_apply(&deps, &plan, false, &Unobserved)?;
+        setup_apply(&deps, &plan, true, &Unobserved)?;
         assert_eq!(world.harness().calls(), vec![]);
         Ok(())
     }
@@ -289,7 +299,7 @@ mod tests {
         world.harness().set_status(Ok(installed(dir("/other"))));
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
-        let Err(AppError::SourceConflict(msg)) = setup_apply(&deps, &plan, false) else {
+        let Err(AppError::SourceConflict(msg)) = setup_apply(&deps, &plan, false, &Unobserved) else {
             return Err("expected SourceConflict".into());
         };
         assert!(msg.contains("directory /other"), "{msg}");
@@ -306,7 +316,7 @@ mod tests {
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
         assert_eq!(plan.action(true)?, SetupAction::Replace);
-        setup_apply(&deps, &plan, true)?;
+        setup_apply(&deps, &plan, true, &Unobserved)?;
         assert_eq!(
             world.harness().calls(),
             vec![HarnessCall::Remove, HarnessCall::Install(dir("/src/ts"))]
@@ -320,7 +330,7 @@ mod tests {
         let deps = world.deps();
         let expected = AppError::Usage("unknown harness zed; known: claude".into());
         assert_eq!(expect_err(setup_plan(&deps, "zed"))?, expected);
-        assert_eq!(expect_err(setup_remove(&deps, "zed"))?, expected);
+        assert_eq!(expect_err(setup_remove(&deps, "zed", &Unobserved))?, expected);
         assert_eq!(expect_err(setup_status(&deps, "zed"))?, expected);
         Ok(())
     }
@@ -329,10 +339,10 @@ mod tests {
     fn remove_calls_harness_only_when_installed() -> TestResult {
         let world = install_world();
         let deps = world.deps();
-        setup_remove(&deps, "claude")?;
+        setup_remove(&deps, "claude", &Unobserved)?;
         assert_eq!(world.harness().calls(), vec![]);
         world.harness().set_status(Ok(installed(dir("/x"))));
-        setup_remove(&deps, "claude")?;
+        setup_remove(&deps, "claude", &Unobserved)?;
         assert_eq!(world.harness().calls(), vec![HarnessCall::Remove]);
         Ok(())
     }
@@ -349,7 +359,7 @@ mod tests {
         let plan = setup_plan(&deps, "claude")?;
         assert_eq!(plan.action(false)?, SetupAction::Finish);
         assert_eq!(plan.commands, vec![vec!["claude", "finish"]]);
-        setup_apply(&deps, &plan, false)?;
+        setup_apply(&deps, &plan, false, &Unobserved)?;
         assert_eq!(world.harness().calls(), vec![HarnessCall::Finish]);
         Ok(())
     }
@@ -361,11 +371,11 @@ mod tests {
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
         assert_eq!(plan.commands, vec![vec!["claude", "install", "/src/ts"]]);
-        let Err(AppError::SourceConflict(msg)) = setup_apply(&deps, &plan, false) else {
+        let Err(AppError::SourceConflict(msg)) = setup_apply(&deps, &plan, false, &Unobserved) else {
             return Err("expected SourceConflict".into());
         };
         assert!(msg.contains("directory /other"), "{msg}");
-        setup_apply(&deps, &plan, true)?;
+        setup_apply(&deps, &plan, true, &Unobserved)?;
         assert_eq!(
             world.harness().calls(),
             vec![HarnessCall::Remove, HarnessCall::Install(dir("/src/ts"))]
@@ -377,7 +387,7 @@ mod tests {
     fn remove_partial_removes_the_marketplace() -> TestResult {
         let world = install_world();
         world.harness().set_status(Ok(partial(dir("/x"))));
-        setup_remove(&world.deps(), "claude")?;
+        setup_remove(&world.deps(), "claude", &Unobserved)?;
         assert_eq!(world.harness().calls(), vec![HarnessCall::Remove]);
         Ok(())
     }
@@ -391,7 +401,7 @@ mod tests {
         }));
         let deps = world.deps();
         let plan = setup_plan(&deps, "claude")?;
-        let Err(AppError::External { tool, message }) = setup_apply(&deps, &plan, false) else {
+        let Err(AppError::External { tool, message }) = setup_apply(&deps, &plan, false, &Unobserved) else {
             return Err("expected External".into());
         };
         assert_eq!((tool.as_str(), message.as_str()), ("claude", "boom"));

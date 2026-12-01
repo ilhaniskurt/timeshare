@@ -22,7 +22,8 @@ pub use contract::{
 };
 pub use dev_runs::MemDevRuns;
 pub use install::{
-    FakeExe, FakeHarness, FakeProbe, FakeUpdater, HarnessCall, InstallWorld, install_world,
+    FakeExe, FakeHarness, FakeProbe, FakeUpdater, HarnessCall, InstallWorld, RecordingObserver,
+    install_world,
 };
 pub use lock::FakeLock;
 pub use logs::FakeLogs;
