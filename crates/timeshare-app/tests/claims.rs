@@ -833,65 +833,6 @@ fn stop_renews_the_session() -> TestResult {
 }
 
 #[test]
-fn leave_project_keeps_other_projects() -> TestResult {
-    let world = world(&[svc("web")], &[]);
-    let inst = held_by_caller_and(&world, None)?;
-    let other = in_other_project(&world, &inst)?;
-    world.store().require_project_lock(world.lock());
-
-    let left = leave(&world.deps(), MAIN.as_ref(), &hint(), Target::Project)?;
-
-    assert_eq!(left, vec![inst.id.clone()]);
-    assert_eq!(
-        world.stored(&inst.id)?.holders,
-        Vec::<timeshare_domain::claim::Claim>::new()
-    );
-    assert_eq!(holder_ids(&world.stored(&other.id)?), vec![caller_key()]);
-    assert_eq!(world.event_kinds(&inst.id), vec![EventKind::HolderLeft]);
-    assert_eq!(world.event_kinds(&other.id), Vec::<EventKind>::new());
-    assert_eq!(world.lock().project_count(&project()), 1);
-    assert_eq!(world.lock().project_count(&other.key.project), 0);
-    Ok(())
-}
-
-#[test]
-fn leave_project_spans_checkouts_and_unlisted_services() -> TestResult {
-    // `web` is held in WT, but the config now lists only `api`.
-    let world = world(&[svc("api")], &[]);
-    let mut web = running(&world, "web", WT, 1000)?;
-    hold(&world, &mut web, "sess-test", HolderKind::Agent)?;
-    let mut api = running(&world, "api", MAIN, 2000)?;
-    hold(&world, &mut api, "sess-test", HolderKind::Agent)?;
-    hold(&world, &mut api, "other", HolderKind::Agent)?;
-
-    let mut left = leave(&world.deps(), MAIN.as_ref(), &hint(), Target::Project)?;
-
-    left.sort();
-    let mut want = vec![web.id.clone(), api.id.clone()];
-    want.sort();
-    assert_eq!(left, want);
-    assert_eq!(holder_ids(&world.stored(&api.id)?), vec![id_key("other")]);
-    Ok(())
-}
-
-#[test]
-fn leave_project_returns_the_config_error() -> TestResult {
-    let world = world(&[svc("web")], &[]);
-    let inst = held_by_caller_and(&world, None)?;
-
-    let err = expect_err(leave(
-        &world.deps(),
-        "/nowhere".as_ref(),
-        &hint(),
-        Target::Project,
-    ))?;
-
-    assert_eq!(err.exit_code(), 3);
-    assert_eq!(world.stored(&inst.id)?.holders.len(), 1);
-    Ok(())
-}
-
-#[test]
 fn leave_project_id_needs_no_config_and_keeps_other_projects() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let inst = held_by_caller_and(&world, None)?;
@@ -909,24 +850,34 @@ fn leave_project_id_needs_no_config_and_keeps_other_projects() -> TestResult {
     assert_eq!(left, vec![inst.id.clone()]);
     assert_eq!(world.stored(&inst.id)?.holders.len(), 0);
     assert_eq!(holder_ids(&world.stored(&other.id)?), vec![caller_key()]);
+    assert_eq!(world.event_kinds(&inst.id), vec![EventKind::HolderLeft]);
+    assert_eq!(world.event_kinds(&other.id), Vec::<EventKind>::new());
     assert_eq!(world.lock().project_count(&project()), 1);
     assert_eq!(world.lock().project_count(&other.key.project), 0);
     Ok(())
 }
 
 #[test]
-fn leave_project_id_spans_unlisted_services_like_project() -> TestResult {
+fn leave_project_id_spans_checkouts_and_unlisted_services() -> TestResult {
+    // `web` is held in WT, but the config now lists only `api`.
     let world = world(&[svc("api")], &[]);
     let mut web = running(&world, "web", WT, 1000)?;
     hold(&world, &mut web, "sess-test", HolderKind::Agent)?;
+    let mut api = running(&world, "api", MAIN, 2000)?;
+    hold(&world, &mut api, "sess-test", HolderKind::Agent)?;
+    hold(&world, &mut api, "other", HolderKind::Agent)?;
 
-    let left = leave(
+    let mut left = leave(
         &world.deps(),
         MAIN.as_ref(),
         &hint(),
         Target::ProjectId(project()),
     )?;
 
-    assert_eq!(left, vec![web.id.clone()]);
+    left.sort();
+    let mut want = vec![web.id.clone(), api.id.clone()];
+    want.sort();
+    assert_eq!(left, want);
+    assert_eq!(holder_ids(&world.stored(&api.id)?), vec![id_key("other")]);
     Ok(())
 }

@@ -18,7 +18,9 @@ use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
 use timeshare_app::ports::dev_runs::DevRunStore;
 use timeshare_app::ports::process::SpawnError;
-use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind, IdentityError};
+use timeshare_app::ports::session::{
+    CallerHint, CallerIdentity, IdSourceKind, IdentityError, SessionResolver,
+};
 use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{
     self, CallbackLog, FakeClock, FakeLock, FakeSessions, TestResult, World, expect_err,
@@ -49,7 +51,12 @@ fn human_world(services: &[ServiceConfig]) -> World {
 }
 
 fn begin(world: &World, profile: Option<&str>) -> Result<DevRun, AppError> {
-    begin_dev_run(&world.deps(), Path::new(MAIN), profile)
+    begin_dev_run(
+        &world.deps(),
+        Path::new(MAIN),
+        profile,
+        &CallerHint::default(),
+    )
 }
 
 fn failure_of(e: &AppError) -> DevRunFailure {
@@ -399,6 +406,58 @@ fn execute_refuses_an_ended_run_whose_starter_is_gone() -> TestResult {
     Ok(())
 }
 
+/// The hints that `resolve` got, then the answer of `inner`.
+struct HintLog {
+    inner: Arc<dyn SessionResolver>,
+    seen: Mutex<Vec<CallerHint>>,
+}
+
+impl SessionResolver for HintLog {
+    fn resolve(&self, hint: &CallerHint) -> Result<CallerIdentity, IdentityError> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hint.clone());
+        self.inner.resolve(hint)
+    }
+    fn agent_session_detected(&self) -> bool {
+        self.inner.agent_session_detected()
+    }
+}
+
+#[test]
+fn begin_honors_the_label_of_the_hint_and_nothing_else_of_it() -> TestResult {
+    let world = human_world(&[svc("web")]);
+    let log = Arc::new(HintLog {
+        inner: world.deps().sessions,
+        seen: Mutex::default(),
+    });
+    let mut deps = world.deps();
+    deps.sessions = Arc::<HintLog>::clone(&log);
+    let hint = CallerHint {
+        explicit_session: Some("s-9".into()),
+        hook_session: Some("hook-1".into()),
+        label: Some("bob".into()),
+    };
+
+    let run = begin_dev_run(&deps, Path::new(MAIN), None, &hint)?;
+
+    assert_eq!(stored_run(&world, &run)?.label, "bob");
+    let seen = log.seen.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(!seen.is_empty());
+    for resolved in seen.iter() {
+        assert_eq!(
+            resolved,
+            &CallerHint {
+                label: Some("bob".into()),
+                ..CallerHint::default()
+            },
+            "a session in the hint must not reach the resolver"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn begin_writes_the_record_and_spawns_the_starter() -> TestResult {
     let world = human_world(&[svc("web"), svc("api")]);
@@ -675,7 +734,12 @@ fn execute_error_is_recorded_with_code_and_hints() -> TestResult {
     let world = human_world(&[svc("api"), web]);
     with_profile(&world, "front", &["web"], Mode::Here)?;
     running(&world, "api", MAIN, 100)?;
-    let run = begin_dev_run(&world.deps(), Path::new(WT), Some("front"))?;
+    let run = begin_dev_run(
+        &world.deps(),
+        Path::new(WT),
+        Some("front"),
+        &CallerHint::default(),
+    )?;
 
     let err = expect_err(execute(&world, &run))?;
 

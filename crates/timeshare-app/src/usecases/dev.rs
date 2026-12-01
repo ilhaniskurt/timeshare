@@ -66,7 +66,7 @@ pub fn dev_down(
     profile: Option<&str>,
     all: bool,
 ) -> Result<DownReport, AppError> {
-    let caller = human_caller(deps, "leave")?;
+    let caller = human_caller(deps, "leave", None)?;
     let key = caller.key();
     let (loaded, project) = load_project(deps, cwd)?;
     let wanted: Option<BTreeSet<ServiceName>> = if all {
@@ -226,12 +226,21 @@ fn down_one(
 /// The caller of a command that only a human may run (`dev` commands, `join_instance`).
 /// An agent session, or a caller that is not a human, is refused with `AgentSession` and
 /// `instead`, the command an agent uses. The environment check comes first, so nothing else
-/// is read.
-pub(super) fn human_caller(deps: &Deps, instead: &'static str) -> Result<CallerIdentity, AppError> {
+/// is read. Only a `label` (`--as`) reaches the resolver: a session id in the hint would
+/// turn the human into an agent.
+pub(super) fn human_caller(
+    deps: &Deps,
+    instead: &'static str,
+    label: Option<&str>,
+) -> Result<CallerIdentity, AppError> {
     if deps.sessions.agent_session_detected() {
         return Err(AppError::AgentSession { instead });
     }
-    let caller = deps.sessions.resolve(&CallerHint::default())?;
+    let hint = CallerHint {
+        label: label.map(str::to_owned),
+        ..CallerHint::default()
+    };
+    let caller = deps.sessions.resolve(&hint)?;
     if caller.kind != HolderKind::Human {
         return Err(AppError::AgentSession { instead });
     }

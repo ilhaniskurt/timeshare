@@ -83,8 +83,13 @@ pub fn profiles(loaded: &LoadedConfig) -> Vec<ProfileView> {
 /// a cancel by service finds the run before its steps are planned. The record is in the
 /// store before the spawn. A spawn that fails ends the record as failed and returns the
 /// spawn error, even when that end cannot be written.
-pub fn begin_dev_run(deps: &Deps, cwd: &Path, profile: Option<&str>) -> Result<DevRun, AppError> {
-    let caller = human_caller(deps, "up")?;
+pub fn begin_dev_run(
+    deps: &Deps,
+    cwd: &Path,
+    profile: Option<&str>,
+    hint: &CallerHint,
+) -> Result<DevRun, AppError> {
+    let caller = human_caller(deps, "up", hint.label.as_deref())?;
     let name = profile.unwrap_or(DEFAULT_PROFILE);
     let (loaded, project) = load_project(deps, cwd)?;
     let chosen = find_profile(&loaded, name)?;

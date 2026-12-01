@@ -18,12 +18,10 @@ pub enum Target {
     Services(Vec<ServiceName>),
     /// Every claim of the caller, in every project.
     All,
-    /// Every claim of the caller in the project of `cwd`, also on a service that the config
-    /// no longer lists.
-    Project,
-    /// Like `Project`, for the project with this id: the config is not loaded and `cwd` is
-    /// not read, so a `timeshare.toml` that has changed or broken since the caller read it
-    /// does not change the target.
+    /// Every claim of the caller in the project with this id, also on a service that the
+    /// config no longer lists. The config is not loaded and `cwd` is not read, so a
+    /// `timeshare.toml` that has changed or broken since the caller read it does not change
+    /// the target.
     ProjectId(ProjectId),
 }
 
@@ -40,11 +38,6 @@ pub fn leave(
     touch_session(deps, &caller, now)?;
     match target {
         Target::All => leave_all(deps, &caller),
-        Target::Project => {
-            let (_, project) = load_project(deps, cwd)?;
-            let _lock = deps.lock.project(&project)?;
-            leave_project(deps, &caller, &project, None)
-        }
         Target::ProjectId(project) => {
             let _lock = deps.lock.project(&project)?;
             leave_project(deps, &caller, &project, None)

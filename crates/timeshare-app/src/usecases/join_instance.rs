@@ -36,7 +36,7 @@ const ATTEMPTS: usize = 3;
 /// was compared: when it was replaced meanwhile, the comparison is made again, at most
 /// [`ATTEMPTS`] times, then the join is `Busy`. A claim that exists stays as it is.
 pub fn join_instance(deps: &Deps, viewer_cwd: &Path, id: &InstanceId) -> Result<(), AppError> {
-    let caller = human_caller(deps, "up")?;
+    let caller = human_caller(deps, "up", None)?;
     let (loaded, project) = load_project(deps, viewer_cwd)?;
     for _ in 0..ATTEMPTS {
         let compared = compare(deps, &loaded, &project, id)?;

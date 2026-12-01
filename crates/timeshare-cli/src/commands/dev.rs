@@ -21,7 +21,7 @@ pub(super) fn run(ctx: &Ctx, args: DevArgs) -> Done {
 /// Starts the starter of a dev run and follows its record: each line prints when it is
 /// written. Ctrl+C ends only this wait, because the starter has a session of its own.
 fn up(ctx: &Ctx, profile: Option<&str>) -> Done {
-    let run = match begin_dev_run(&ctx.deps, &ctx.cwd, profile) {
+    let run = match begin_dev_run(&ctx.deps, &ctx.cwd, profile, &ctx.hint) {
         Ok(run) => run,
         Err(e) => return fail(ctx, &e, up_error_text),
     };

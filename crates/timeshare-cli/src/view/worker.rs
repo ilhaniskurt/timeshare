@@ -383,8 +383,10 @@ fn renew_dropped(result: Result<bool, AppError>) {
 
 fn do_action(s: &Shared, effect: Effect) -> Result<String, AppError> {
     match effect {
-        Effect::BeginRun(profile) => begin_dev_run(&s.deps, &s.cwd, Some(&profile))
-            .map(|_| format!("launching profile {profile}")),
+        Effect::BeginRun(profile) => {
+            begin_dev_run(&s.deps, &s.cwd, Some(&profile), &CallerHint::default())
+                .map(|_| format!("launching profile {profile}"))
+        }
         Effect::Restart(id) => restart_instance(s, &id),
         Effect::Join(id) => {
             join_instance(&s.deps, &s.cwd, &id)?;

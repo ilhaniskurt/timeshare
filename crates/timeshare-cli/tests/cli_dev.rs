@@ -497,3 +497,18 @@ fn dev_down_json_keeps_its_shape() -> TestResult {
     assert!(env["data"]["warnings"].is_array());
     Ok(())
 }
+
+#[test]
+fn dev_up_honors_the_as_label() -> TestResult {
+    let world = world(FAST)?;
+
+    let out = world.run(None, &["--as", "bob", "dev", "up"])?;
+
+    assert_code(&out, 0);
+    let files = dev_run_files(&world);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let file = fs::read_to_string(&files[0])?;
+    let record: Value = serde_json::from_str(&file)?;
+    assert_eq!(record["value"]["label"], "bob", "{file}");
+    Ok(())
+}

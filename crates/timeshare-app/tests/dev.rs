@@ -10,6 +10,7 @@ use common::{
 use std::path::{Path, PathBuf};
 use timeshare_app::error::AppError;
 use timeshare_app::ports::process::SignalError;
+use timeshare_app::ports::session::CallerHint;
 use timeshare_app::ports::store::{StateStore, StoreError, SupervisorRequest};
 use timeshare_app::testing::{self, TestResult, World, expect_err};
 use timeshare_app::usecases::dev::{DownReport, TailLog, dev_down};
@@ -495,7 +496,12 @@ fn dev_down_cancels_a_run_that_will_start_its_dependency() -> TestResult {
     with_profile(&world, "back", &["api"], Mode::Here)?;
     as_human(&world);
     world.processes().set_own(identity(777));
-    let run = begin_dev_run(&world.deps(), Path::new(MAIN), Some("front"))?;
+    let run = begin_dev_run(
+        &world.deps(),
+        Path::new(MAIN),
+        Some("front"),
+        &CallerHint::default(),
+    )?;
     let marked = || {
         world
             .deps()
