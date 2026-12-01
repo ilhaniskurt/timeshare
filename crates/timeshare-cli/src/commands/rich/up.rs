@@ -14,25 +14,33 @@ use crate::commands::up::{ServiceView, UpView};
 use crate::term::block::{Block, INDENT};
 use crate::term::look::Look;
 use crate::term::table::{ALWAYS, Column, fit, mark};
+use crate::term::up_live::took_text;
 use crate::term::{Line, Tone};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
+const KEEP_TOOK: u8 = 3;
 const KEEP_ACTION: u8 = 1;
 const KEEP_STATE: u8 = 2;
 
+/// How long each service that was waited for took, by name.
+pub(crate) type Took = BTreeMap<String, Duration>;
+
 /// The text of `up` for a rich stdout.
-pub(crate) fn summary(v: &UpView, look: &Look) -> String {
-    block(&v.services, look).render(look)
+pub(crate) fn summary(v: &UpView, look: &Look, took: &Took) -> String {
+    block_with(&v.services, look, took).render(look)
 }
 
-/// The rows of the services. What a narrow terminal drops (the state word, the action, a URL
-/// that does not fit beside the name) moves to the dim row under the service.
-pub(crate) fn block(services: &[ServiceView], look: &Look) -> Block {
+/// The rows of the services. What a narrow terminal drops (the time, the state word, the
+/// action, a URL that does not fit beside the name) moves to the dim row under the service,
+/// or goes: the time goes first of the ones that stay on the row.
+pub(crate) fn block_with(services: &[ServiceView], look: &Look, took: &Took) -> Block {
     let mut block = Block::new();
     let room = look.width.saturating_sub(INDENT);
-    let mut fitted = fit(columns(services, true), false, room);
+    let mut fitted = fit(columns(services, took, true), false, room);
     let url_moved = fitted.lines.iter().any(|l| l.width() > room);
     if url_moved {
-        fitted = fit(columns(services, false), false, room);
+        fitted = fit(columns(services, took, false), false, room);
     }
     let kept = |header: &str| fitted.kept.contains(&header);
     let (state, action) = (kept("STATE"), kept("ACTION"));
@@ -76,7 +84,7 @@ fn action_text(s: &ServiceView) -> String {
     }
 }
 
-fn columns(services: &[ServiceView], with_url: bool) -> Vec<Column> {
+fn columns(services: &[ServiceView], took: &Took, with_url: bool) -> Vec<Column> {
     let each =
         |cell: &dyn Fn(&ServiceView) -> Line| -> Vec<Line> { services.iter().map(cell).collect() };
     let mut columns = vec![
@@ -99,6 +107,18 @@ fn columns(services: &[ServiceView], with_url: bool) -> Vec<Column> {
         KEEP_ACTION,
         each(&|s| plain(action_text(s))),
     ));
+    if !took.is_empty() {
+        columns.push(Column::new(
+            "TOOK",
+            KEEP_TOOK,
+            each(&|s| {
+                dim(took
+                    .get(&s.service)
+                    .map(|t| took_text(*t))
+                    .unwrap_or_default())
+            }),
+        ));
+    }
     columns
 }
 

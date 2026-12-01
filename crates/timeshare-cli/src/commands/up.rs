@@ -1,15 +1,18 @@
 //! `timeshare up [service…]`, and the service lines and errors that `restart` shares.
 
+use super::rich::up::Took;
 use super::{Call, Ctx, HolderView, holders_text, names, rich};
 use crate::args::UpArgs;
 use crate::output::{Done, hint_lines, lines_text};
+use crate::term::up_live::{Area, Board, took_of};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::activity::record_work_dir;
 use timeshare_app::usecases::take::Take;
-use timeshare_app::usecases::up::{ServiceReport, UpAction, UpReport, UpRequest, up};
+use timeshare_app::usecases::up::{ServiceReport, UpAction, UpReport, UpRequest, up, up_with};
+use timeshare_app::usecases::up_observer::{LISTENING_WARNING, UpOptions as Watch};
 use timeshare_domain::instance::ReadinessOutcome;
 use timeshare_domain::resolution::{MismatchReport, Mode};
 
@@ -66,8 +69,38 @@ impl From<&ServiceReport> for ServiceView {
     }
 }
 
+impl ServiceView {
+    /// A service as a dev run ended it: the run records no holders, capabilities or port.
+    pub(super) fn of_run(
+        service: &str,
+        url: &str,
+        action: &'static str,
+        outcome: ReadinessOutcome,
+    ) -> Self {
+        let warnings = if outcome == ReadinessOutcome::Listening {
+            vec![LISTENING_WARNING.to_owned()]
+        } else {
+            Vec::new()
+        };
+        Self {
+            service: service.to_owned(),
+            instance: String::new(),
+            url: url.to_owned(),
+            port: 0,
+            action,
+            mismatch: None,
+            readiness: Some(outcome.word()),
+            holders: Vec::new(),
+            capabilities: BTreeMap::new(),
+            stale: None,
+            warnings,
+        }
+    }
+}
+
 pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
     let mode = args.mode();
+    let mut took = Took::new();
     let result = args.take.take().and_then(|take| {
         let options = UpOptions {
             mode,
@@ -75,11 +108,40 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
             take,
             note: args.note,
         };
-        let result = view(&ctx.deps, &request(&ctx.call(), &args.services, options));
+        let req = request(&ctx.call(), &args.services, options);
+        let (result, waited) = view_live(ctx, &req);
+        took = waited;
         note_work_dir(&ctx.call(), &result);
         result
     });
-    ctx.emit_all(&result, human, rich::up::summary, up_error_text)
+    ctx.emit_all(
+        &result,
+        human,
+        |v, look| rich::up::summary(v, look, &took),
+        up_error_text,
+    )
+}
+
+/// [`view`], and on a rich stderr with the rows of the services drawn while it waits. The
+/// rows are gone when this returns. With them, how long each service that was waited for took.
+fn view_live(ctx: &Ctx, req: &UpRequest) -> (Result<UpView, AppError>, Took) {
+    let look = ctx.screen.err;
+    if !look.rich {
+        return (view(&ctx.deps, req), Took::new());
+    }
+    let area = Area::start(look, &ctx.deps, Board::new(), "Resolving services");
+    let watch = Watch {
+        observer: area.board(),
+        wait_on_join: false,
+    };
+    let result = up_with(&ctx.deps, req, &watch).map(|r| to_view(&r));
+    (result, took_of(&area.finish()))
+}
+
+fn to_view(r: &UpReport) -> UpView {
+    UpView {
+        services: r.services.iter().map(ServiceView::from).collect(),
+    }
 }
 
 /// Stores the directory of `call` (its cwd, not the checkout root) as the working directory

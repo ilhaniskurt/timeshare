@@ -6,12 +6,15 @@ use super::{Ctx, id_strings, plural};
 use crate::args::UpdateArgs;
 use crate::compose::{EnvSnapshot, install_deps};
 use crate::output::{Done, say};
+use crate::term::live::wait;
 use crate::term::look::Look;
+use crate::term::steps::{Area, Steps};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Instant;
 use timeshare_app::deps::InstallDeps;
 use timeshare_app::error::AppError;
-use timeshare_app::ports::install::Unobserved;
+use timeshare_app::ports::install::{InstallObserver, Unobserved};
 use timeshare_app::usecases::setup::describe_source;
 use timeshare_app::usecases::update::{
     UpdateCheck, UpdateReport, probe_schema, update_apply, update_check,
@@ -101,7 +104,9 @@ pub(super) fn run(ctx: &Ctx, args: &UpdateArgs) -> Done {
 
 fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcome, AppError> {
     let yes = args.yes;
-    let check = update_check(&ctx.deps, install, args.scope())?;
+    let check = wait(&ctx.screen.err, "Checking install", || {
+        update_check(&ctx.deps, install, args.scope())
+    })?;
     let block = check_block(&check).join("\n");
     let mut view = view_of(&check);
     if args.check {
@@ -123,26 +128,13 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
         let rich = Shown::Declined;
         return Ok(Outcome::ended(view, UpdateResult::Declined, text, rich));
     }
-    match &check.plan.binary {
-        BinaryStep::CargoPath { .. } | BinaryStep::CargoGit { .. } | BinaryStep::CratesIo => {
-            say("building timeshare with cargo; this can take a minute\n");
-        }
-        BinaryStep::Release => say("downloading the latest release\n"),
-        BinaryStep::Skip | BinaryStep::Refuse(_) => {}
-    }
-    // Reading the schema of the new binary can build it, so it waits for the confirmation.
-    let check = probe_schema(install, &check, &Unobserved)?;
-    view.state = schema_text(&check.schema);
-    let stop_running = match decide_stop_first(&check, |what| confirm(what, yes, &ctx.screen.err))?
-    {
-        StopFirst::Stop => true,
-        StopFirst::NotNeeded => false,
-        StopFirst::Cancel(message) => {
+    let (check, report) = match install_binary_and_plugin(ctx, install, check, yes, &mut view)? {
+        Installed::Done(check, report) => (check, report),
+        Installed::Cancelled(message) => {
             let rich = Shown::Cancelled(message.clone());
             return Ok(Outcome::ended(view, UpdateResult::Cancelled, message, rich));
         }
     };
-    let report = update_apply(&ctx.deps, install, &check, stop_running, &Unobserved)?;
     let summary = summarize(&check, &report);
     let error = plugin_failure(&summary)?;
     let rich = Shown::Summary {
@@ -165,6 +157,106 @@ fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcom
         rich,
         error,
     })
+}
+
+/// How the install work of `update` ended.
+enum Installed {
+    Done(UpdateCheck, UpdateReport),
+    /// The user would not stop the running instances; nothing changed.
+    Cancelled(String),
+}
+
+/// The work after the confirmation: reads the schema of the new binary (which can build it),
+/// asks about the running instances when the schema differs, then replaces the binary and
+/// the plugin. On a rich stderr the steps are drawn while it runs. The area is gone before
+/// a question and before this returns; a step that failed leaves the finished ones above
+/// the error.
+fn install_binary_and_plugin(
+    ctx: &Ctx,
+    install: &InstallDeps,
+    check: UpdateCheck,
+    yes: bool,
+    view: &mut UpdateView,
+) -> Result<Installed, AppError> {
+    let look = ctx.screen.err;
+    let steps = look
+        .rich
+        .then(|| Steps::for_update(&check.plan.binary, &check.plan.plugin));
+    let mut area = None;
+    let probed = match &steps {
+        Some(steps) if steps.begin_probe() => {
+            area = Some(Area::start(look, steps));
+            let probed = probe_schema(install, &check, steps);
+            steps.end_probe(Instant::now());
+            probed
+        }
+        Some(_) => wait(&look, "Checking the new version", || {
+            probe_schema(install, &check, &Unobserved)
+        }),
+        None => {
+            say_what_runs(&check.plan.binary);
+            probe_schema(install, &check, &Unobserved)
+        }
+    };
+    let check = probed.map_err(|e| after_failure(area.take(), steps.as_ref(), &look, e))?;
+    view.state = schema_text(&check.schema);
+    let decided = decide_stop_first(&check, |what| {
+        if let Some(area) = area.take() {
+            area.end();
+        }
+        confirm(what, yes, &look)
+    });
+    let stop_running = match decided {
+        Ok(StopFirst::Stop) => true,
+        Ok(StopFirst::NotNeeded) => false,
+        Ok(StopFirst::Cancel(message)) => return Ok(Installed::Cancelled(message)),
+        Err(e) => return Err(after_failure(area.take(), steps.as_ref(), &look, e)),
+    };
+    let observer: &dyn InstallObserver = steps.as_ref().map_or(&Unobserved, |s| s);
+    if let Some(steps) = steps.as_ref() {
+        if stop_running {
+            steps.add_stop();
+        }
+        if area.is_none() {
+            area = Some(Area::start(look, steps));
+        }
+    }
+    let applied = update_apply(&ctx.deps, install, &check, stop_running, observer);
+    if let Some(steps) = &steps {
+        steps.finish(Instant::now());
+    }
+    match applied {
+        Ok(report) => {
+            if let Some(area) = area.take() {
+                area.end();
+            }
+            Ok(Installed::Done(check, report))
+        }
+        Err(e) => Err(after_failure(area.take(), steps.as_ref(), &look, e)),
+    }
+}
+
+/// The line of a plain stderr that says what takes a while.
+fn say_what_runs(step: &BinaryStep) {
+    match step {
+        BinaryStep::CargoPath { .. } | BinaryStep::CargoGit { .. } | BinaryStep::CratesIo => {
+            say("building timeshare with cargo; this can take a minute\n");
+        }
+        BinaryStep::Release => say("downloading the latest release\n"),
+        BinaryStep::Skip | BinaryStep::Refuse(_) => {}
+    }
+}
+
+/// Ends the area, shows the steps that finished as `✔` lines above the error that the caller
+/// prints, and returns the error.
+fn after_failure(area: Option<Area>, steps: Option<&Steps>, look: &Look, e: AppError) -> AppError {
+    if let Some(area) = area {
+        area.end();
+    }
+    for line in steps.map(Steps::done_lines).unwrap_or_default() {
+        say(&format!("{}\n", line.render(look)));
+    }
+    e
 }
 
 /// Shows what `update` found before it asks, on stderr and not for `--json`: the rich block

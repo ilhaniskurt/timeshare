@@ -3,14 +3,18 @@
 
 use super::dev_text::{UpLines, down_text, down_view, run_view};
 use super::rich::error::rich_recorded;
-use super::up::up_error_text;
+use super::rich::up::Took;
+use super::up::{ServiceView, up_error_text};
 use super::{Ctx, rich};
 use crate::args::{DevAction, DevArgs};
 use crate::output::{Done, emit_recorded_failure, error_text, finish, print_line};
 use crate::term::live::wait;
+use crate::term::look::Look;
+use crate::term::up_live::{Area, Board, Row, Stage, took_of};
+use std::time::Instant;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::dev::dev_down;
-use timeshare_app::usecases::dev_run::{begin_dev_run, follow_dev_run};
+use timeshare_app::usecases::dev_run::{DevRun, begin_dev_run, follow_dev_run};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunRecord};
 
 pub(super) fn run(ctx: &Ctx, args: DevArgs) -> Done {
@@ -21,12 +25,17 @@ pub(super) fn run(ctx: &Ctx, args: DevArgs) -> Done {
 }
 
 /// Starts the starter of a dev run and follows its record: each line prints when it is
-/// written. Ctrl+C ends only this wait, because the starter has a session of its own.
+/// written, or, with a terminal on both stdout and stderr, updates the rows drawn on stderr
+/// and the summary prints at the end. Ctrl+C ends only this wait, because the starter has a
+/// session of its own.
 fn up(ctx: &Ctx, profile: Option<&str>) -> Done {
     let run = match begin_dev_run(&ctx.deps, &ctx.cwd, profile, &ctx.hint) {
         Ok(run) => run,
         Err(e) => return fail(ctx, &e, up_error_text),
     };
+    if ctx.screen.err.rich && ctx.screen.out.rich {
+        return up_live(ctx, &run);
+    }
     let mut lines = UpLines::new();
     let mut written = Ok(());
     let mut print = |texts: Vec<String>| {
@@ -49,6 +58,52 @@ fn up(ctx: &Ctx, profile: Option<&str>) -> Done {
         Err(e) => fail(ctx, &e, error_text),
     };
     finish(written, done)
+}
+
+/// [`up`] with the rows of the services drawn on stderr while the run goes on.
+fn up_live(ctx: &Ctx, run: &DevRun) -> Done {
+    let area = Area::start(
+        ctx.screen.err,
+        &ctx.deps,
+        Board::new(),
+        "Resolving services",
+    );
+    let board = area.board().clone();
+    let followed = follow_dev_run(&ctx.deps, run, &mut |line| {
+        board.apply(line, Instant::now())
+    });
+    let rows = area.finish();
+    match followed {
+        Ok(record) => match end_of(&record) {
+            Ok(DevRunEnd::Succeeded) => {
+                let took = took_of(&rows);
+                ctx.emit_rich(
+                    &Ok(run_view(&record)),
+                    |_| String::new(),
+                    |_, look| run_summary(&rows, look, &took),
+                )
+            }
+            _ => ended(ctx, &record),
+        },
+        Err(e) => fail(ctx, &e, error_text),
+    }
+}
+
+/// The summary of a run that went well, as `up` prints it.
+fn run_summary(rows: &[Row], look: &Look, took: &Took) -> String {
+    let services: Vec<ServiceView> = rows
+        .iter()
+        .filter_map(|row| match &row.stage {
+            Stage::Done {
+                outcome,
+                url,
+                action,
+                ..
+            } => Some(ServiceView::of_run(&row.service, url, action, *outcome)),
+            Stage::Pending | Stage::Starting { .. } => None,
+        })
+        .collect();
+    rich::up::block_with(&services, look, took).render(look)
 }
 
 /// What the finished `record` says: its services, its recorded failure, or a cancel.

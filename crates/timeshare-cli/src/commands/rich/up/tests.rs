@@ -39,7 +39,7 @@ fn service(name: &str, action: UpAction, readiness: Option<ReadinessOutcome>) ->
 
 fn text(services: &[ServiceView], columns: usize) -> String {
     let look = look(columns);
-    block(services, &look).render(&look)
+    block_with(services, &look, &Took::new()).render(&look)
 }
 
 #[test]
@@ -191,4 +191,57 @@ fn a_warning_of_several_lines_keeps_its_lines() {
     assert!(out.contains("    ! first line\n"), "{out}");
     assert!(out.contains("\n        second line\n"), "{out}");
     assert!(out.contains("\n          ^ caret"), "{out}");
+}
+
+fn took_text_of(services: &[ServiceView], took: &Took, columns: usize) -> String {
+    let look = look(columns);
+    block_with(services, &look, took).render(&look)
+}
+
+#[test]
+fn the_summary_says_how_long_a_waited_for_service_took_and_only_that_one() {
+    let ready = Some(ReadinessOutcome::Answered);
+    let services = [
+        service("api", UpAction::Started, ready),
+        service("web", UpAction::Joined, ready),
+    ];
+    let took = Took::from([("api".to_owned(), Duration::from_millis(4300))]);
+    let out = took_text_of(&services, &took, 100);
+    let rows: Vec<&str> = out.lines().filter(|r| r.contains("✔")).collect();
+    assert!(rows[0].ends_with("started  4.3s"), "{out}");
+    assert!(rows[1].trim_end().ends_with("joined"), "{out}");
+    assert!(!rows[1].contains("0."), "{out}");
+}
+
+#[test]
+fn without_times_the_summary_is_what_it_was() {
+    let ready = Some(ReadinessOutcome::Answered);
+    let services = [service("api", UpAction::Started, ready)];
+    let with = took_text_of(&services, &Took::new(), 100);
+    assert!(!with.contains("TOOK") && !with.contains("0."), "{with}");
+}
+
+#[test]
+fn the_time_is_the_last_column_to_stay_when_the_terminal_is_narrow() {
+    let ready = Some(ReadinessOutcome::Answered);
+    let services = [service("api", UpAction::Started, ready)];
+    let took = Took::from([("api".to_owned(), Duration::from_millis(4300))]);
+    let wide = took_text_of(&services, &took, 100);
+    let narrow = took_text_of(&services, &took, 40);
+    assert!(
+        wide.lines().next().unwrap_or_default().contains("4.3s"),
+        "{wide}"
+    );
+    assert!(
+        narrow.lines().next().unwrap_or_default().contains("4.3s"),
+        "{narrow}"
+    );
+    assert!(
+        !narrow
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .contains("started"),
+        "{narrow}"
+    );
 }

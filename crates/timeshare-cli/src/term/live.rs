@@ -40,19 +40,8 @@ pub(crate) fn drawing() -> bool {
 pub(crate) struct Tick {
     /// The number of ticks since the start.
     pub frame: usize,
-    #[expect(
-        dead_code,
-        reason = "the live steps of up and update read it, in the next commit"
-    )]
     pub elapsed: Duration,
     /// The columns of the terminal now.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the live steps of up and update read it, in the next commit"
-        )
-    )]
     pub width: usize,
 }
 
@@ -113,10 +102,6 @@ impl Live {
     /// Draws `frame` on stderr every 100 ms once `delay` has passed; before that, nothing is
     /// drawn. With a look that is not rich, or when no thread can start, there is no area and
     /// nothing is ever written.
-    #[expect(
-        dead_code,
-        reason = "the live steps of up and update start areas, in the next commit"
-    )]
     pub(crate) fn start(
         look: Look,
         delay: Duration,

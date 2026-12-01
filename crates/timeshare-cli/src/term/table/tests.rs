@@ -1,7 +1,6 @@
 use super::*;
 use crate::term::look::Look;
 use crate::view::ui::text::width;
-use timeshare_domain::instance::StopReason;
 
 const PLAIN: Look = Look::PLAIN;
 const WIDE: Look = Look {
@@ -107,25 +106,22 @@ fn a_state_is_a_dot_and_its_word_in_the_color_of_the_viewer() {
         color: true,
         ..WIDE
     };
-    let green = state_line(InstanceState::Ready, None).render(&look);
+    let green = state_word_line("ready").render(&look);
     assert_eq!(without_resets(&green), "● ready");
     assert!(green.contains("\x1b[38;5;2m●"), "{green:?}");
-    let yellow = state_line(InstanceState::Starting, None).render(&look);
+    let yellow = state_word_line("starting").render(&look);
     assert!(yellow.contains("\x1b[38;5;3m●"), "{yellow:?}");
     assert!(
-        state_line(InstanceState::Restarting, None)
+        state_word_line("restarting")
             .render(&look)
-            .contains("\x1b[38;5;3m")
+            .contains("\x1b[38;5;3mrestarting")
     );
-    let red = state_line(InstanceState::Crashed, Some(1)).render(&look);
+    let red = state_word_line("crashed").render(&look);
     assert!(red.contains("\x1b[38;5;1m●"), "{red:?}");
-    assert_eq!(without_resets(&red), "● crashed (exit 1)");
-    let stopped = InstanceState::Stopped {
-        reason: StopReason::Requested,
-    };
-    let grey = state_line(stopped, None).render(&look);
+    assert_eq!(without_resets(&red), "● crashed");
+    let grey = state_word_line("stopped").render(&look);
     assert!(grey.contains("\x1b[38;5;8m●"), "{grey:?}");
-    assert!(without_resets(&grey).starts_with("● stopped ("), "{grey:?}");
+    assert_eq!(without_resets(&grey), "● stopped");
 }
 
 fn without_resets(s: &str) -> String {

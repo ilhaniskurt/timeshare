@@ -6,7 +6,9 @@
 pub(crate) mod block;
 pub(crate) mod live;
 pub(crate) mod look;
+pub(crate) mod steps;
 pub(crate) mod table;
+pub(crate) mod up_live;
 
 use crate::view::ansi::Piece;
 use crate::view::ui::text::{bold, cells, clip, colored, dim, piece, wrap_words};

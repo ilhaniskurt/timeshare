@@ -7,10 +7,12 @@ use crate::compose::{EnvSnapshot, install_deps};
 use crate::output::Done;
 use crate::term::live::wait;
 use crate::term::look::Look;
+use crate::term::steps::{Area, Steps};
 use serde::Serialize;
+use std::time::Instant;
 use timeshare_app::deps::InstallDeps;
 use timeshare_app::error::AppError;
-use timeshare_app::ports::install::Unobserved;
+use timeshare_app::ports::install::{InstallObserver, Unobserved};
 use timeshare_app::usecases::setup::{
     SetupAction, describe_source, setup_apply, setup_plan, setup_remove, setup_status,
 };
@@ -90,7 +92,7 @@ fn install_plugin(
     (yes, force): (bool, bool),
     look: &Look,
 ) -> Result<SetupView, AppError> {
-    let plan = setup_plan(install, harness)?;
+    let plan = wait(look, "Checking", || setup_plan(install, harness))?;
     let marketplace = Some(describe_source(&plan.marketplace));
     let (result, restart) = match plan.action(force)? {
         SetupAction::AlreadySetUp => (SetupResult::AlreadySetUp, false),
@@ -110,7 +112,14 @@ fn install_plugin(
             if !confirm(&what, yes, look)? {
                 return Ok(view(harness, SetupResult::Declined, false));
             }
-            setup_apply(install, &plan, force, &Unobserved)?;
+            let doing = match action {
+                SetupAction::Replace => "Replacing plugin",
+                SetupAction::Finish => "Finishing plugin setup",
+                SetupAction::Install | SetupAction::AlreadySetUp => "Setting up plugin",
+            };
+            watched(look, doing, |observer| {
+                setup_apply(install, &plan, force, observer)
+            })?;
             if action == SetupAction::Replace {
                 (SetupResult::Replaced, true)
             } else {
@@ -130,7 +139,8 @@ fn remove(
     yes: bool,
     look: &Look,
 ) -> Result<SetupView, AppError> {
-    let what = match setup_status(install, harness)? {
+    let status = wait(look, "Checking", || setup_status(install, harness))?;
+    let what = match status {
         HarnessStatus::NotInstalled => return Ok(view(harness, SetupResult::NotSetUp, false)),
         HarnessStatus::Partial { .. } => [format!(
             "{harness}: timeshare will remove the plugin marketplace (the plugin is not installed)"
@@ -142,8 +152,28 @@ fn remove(
     if !confirm(&what, yes, look)? {
         return Ok(view(harness, SetupResult::Declined, false));
     }
-    setup_remove(install, harness, &Unobserved)?;
+    watched(look, "Removing plugin", |observer| {
+        setup_remove(install, harness, observer)
+    })?;
     Ok(view(harness, SetupResult::Removed, true))
+}
+
+/// Runs `work`, and on a rich stderr draws its one step called `name` while it runs. The
+/// step is gone when this returns.
+fn watched<T>(
+    look: &Look,
+    name: &str,
+    work: impl FnOnce(&dyn InstallObserver) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    if !look.rich {
+        return work(&Unobserved);
+    }
+    let steps = Steps::for_plugin(name);
+    let area = Area::start(*look, &steps);
+    let result = work(&steps);
+    steps.finish(Instant::now());
+    area.end();
+    result
 }
 
 fn human(v: &SetupView) -> String {

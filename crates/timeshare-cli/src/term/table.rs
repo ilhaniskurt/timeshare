@@ -2,9 +2,7 @@
 //! instance, a progress bar and the path of a home directory.
 
 use super::{Line, Tone};
-use crate::view::ui::text::state_word;
 use std::path::Path;
-use timeshare_domain::instance::InstanceState;
 
 /// The gap between two columns.
 const GAP: &str = "  ";
@@ -183,20 +181,6 @@ pub(crate) mod mark {
     }
 }
 
-/// `● ready`, in the color that the viewer gives the state: green ready, yellow starting or
-/// restarting, red crashed, grey stopping or stopped.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the live rows of up use it, in the next commit")
-)]
-pub(crate) fn state_line(state: InstanceState, exit_code: Option<i32>) -> Line {
-    let tone = word_tone(state.as_str());
-    Line::new()
-        .text(tone, "●")
-        .text(Tone::Plain, " ")
-        .text(tone, state_word(state, exit_code))
-}
-
 fn word_tone(word: &str) -> Tone {
     match word {
         "ready" => Tone::Good,
@@ -221,13 +205,6 @@ pub(crate) fn state_word_line(word: &str) -> Line {
 
 /// A bar of `cells` cells for `done` of `total`: `━` done, `╸` at the tip, `─` for the rest.
 /// With no total, the bar is empty.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the progress of update uses it, in the next commit"
-    )
-)]
 pub(crate) fn bar(done: u64, total: u64, cells: usize) -> Line {
     let filled = if total == 0 {
         0
