@@ -189,7 +189,7 @@ instance shows as "repeat ups" and is left out of the share rate.
 | `timeshare setup cc [--yes] [--force] [--remove\|--status]` | Install the Claude Code plugin (asks first) |
 | `timeshare update [--check] [--binary-only\|--plugin-only] [--yes]` | Update the binary and the plugin from the install source (asks first) |
 | `timeshare mcp` | Run the stdio MCP server (Claude Code starts it) |
-| `timeshare dev up [profile]` | Start or join a profile's services as a human holder: prints one line for each step as it happens and returns when all are ready (humans only; needs no terminal). Ctrl+C ends only the wait, and the start goes on |
+| `timeshare dev up [profile]` | Start or join a profile's services as a human holder: prints one line for each step as it happens (live rows when stdout and stderr are terminals) and returns when all are ready (humans only; needs no terminal). Ctrl+C ends only the wait, and the start goes on |
 | `timeshare dev down [profile\|--all]` | Cancel an unfinished `dev up`, leave the services of a profile (or all of yours), and stop those that no live holder keeps. Prints `cancelled N launches` when it cancelled one, then one line for each service: stopped, or kept and for whom, then one line for each dependency outside the profile that you still hold. `--json` adds `cancelled` (run ids) and `still_held` (service names) |
 | `timeshare dev` | Print the help of `dev` |
 | `timeshare view` | Watch this project's processes, sessions and logs in a fullscreen viewer (humans only; needs a terminal) |
@@ -221,6 +221,21 @@ terminal. In an agent session it is refused (exit 16).
 | `q`, Ctrl+C | Quit; claims and processes stay |
 | `Q`, Ctrl+Q | Cancel launches, leave everything you hold in this project, quit |
 | `X`, Ctrl+X | Like `Q`, then stop the instances of this project that you started and nobody holds (`stop --linger --owned`), quit |
+
+## Terminal output
+
+In a terminal, every command prints text made for people: colors, aligned tables and
+marks (`✔`, `✖`, `!`). `up`, `restart`, `dev up`, `update` and `setup` also show live
+progress on stderr: one row for each service or step, a bar and a timer for a download or
+a build. The live rows erase themselves when the command ends, and the summary stays on
+stdout. Slow work with no steps, such as `ls` on a big machine, shows a spinner. Ctrl+C
+leaves the prompt under the last frame.
+
+Text is rich only when the stream is a terminal, `--json` is off, the caller is not an
+agent and `TERM` is not `dumb`. Set `NO_COLOR` (to anything but an empty value) to keep the
+layout and drop the colors. In a pipe, with `--json`, in an agent session, in hooks and in
+the MCP server, the text and the JSON are the same as without this feature. `logs` and
+`schema` always print their content as it is.
 
 ## Exit codes
 

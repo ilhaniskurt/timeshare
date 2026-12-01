@@ -54,7 +54,7 @@ Signals are an exception: the `__supervise` loop and the `view` viewer receive S
 - TDD order: domain and use-case tests against fakes, then Linux integration tests with real processes, then e2e with `fixtures/`.
 - Code that reads open-ended input (parsers, path or shell handling) gets proptest properties next to its example tests. Commit any `proptest-regressions/` file.
 - Tests in the cli crate start the binary through `tests/support` (`support::timeshare`, `support::launch`, `support::clean_command`). No other place calls `env_clear()`. `support::clean_command` passes `LLVM_PROFILE_FILE` through. Without it the coverage build writes `.profraw` files into the test repo, which changes the checkout fingerprint, and the run's coverage is lost.
-- A test of the viewer that needs a terminal uses `support::pty::Pty`: a pty with a `vt100` screen, started through the wrapper of `support::detached` so that no `claude` ancestor makes it an agent. The `view` code reads the env var `TIMESHARE_TEST_VIEW_PANIC` in debug builds only.
+- A test of the viewer that needs a terminal uses `support::pty::Pty`: a pty with a `vt100` screen, started through the wrapper of `support::detached` so that no `claude` ancestor makes it an agent. `Pty::start_command` starts any command through that wrapper. The `view` code reads the env var `TIMESHARE_TEST_VIEW_PANIC` in debug builds only.
 - Test git repos in the cli crate come from `support::git_repo`. It sets `GIT_CONFIG_GLOBAL=/dev/null`.
 - A test that can fail returns `TestResult` and uses `?`. Test code has no `unwrap`, `expect` or `panic!`.
   - Use `.ok_or("what was missing")?` for an `Option`. Use `expect_err(result)?` for an expected error.
@@ -70,6 +70,7 @@ Signals are an exception: the `__supervise` loop and the `view` viewer receive S
 - A `Result` that is ignored on purpose goes through a named function for that kind of call. Examples: `output::say`, `Supervisor::note`, `spawn::kill_and_reap`. That function owns the one `#[expect(clippy::let_underscore_must_use, …)]`. A single site has the attribute on its statement.
 - Comments: a `///` on a public item is short. A private item gets a comment (`///` or `//`) only when it states a non-obvious invariant. No comment repeats the name or what the code does.
 - No tokio outside the four edges: the MCP server, the `__supervise` loop, the `view` viewer (`view/edge.rs`), the `update` command (`release.rs`). `crates/timeshare-cli/src/signals.rs` (`StopSignals`) is shared by the `__supervise` loop and the `view` viewer.
+- Terminal output: plain text and `--json` of a command are a contract and never change for looks. Only a rich stream (`Ctx.screen`) gets the text of `commands/rich/`. The live area (`term/live.rs`) is a std thread on stderr, with no tokio and no signal handler; nothing else writes while it is drawn (`output` asserts it in debug builds). `term/` and `commands/rich/` are in the map of the `timeshare-extend` skill.
 - Never signal a process whose identity (pid + start time + boot id) is not proven.
 - Never edit project files; supply values only through argv flags and env.
 

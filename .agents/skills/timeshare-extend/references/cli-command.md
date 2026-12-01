@@ -22,6 +22,24 @@ Tests first (AGENTS.md TDD order): a use-case test against fakes, then a cli tes
 3. **Command file.** `crates/timeshare-cli/src/commands/<name>.rs` with `pub(crate) fn run(ctx: &Ctx, ...)
    -> Done`. Add `mod <name>;` and the arm in `run_command` in `commands/mod.rs`. Use the
    existing `emit` path for text and `--json` output. Telemetry per command is recorded for you.
+   - The plain text and the `--json` data are a contract (agents, hooks and the plugin read them).
+     Never change their bytes for looks.
+   - **Plain and rich renderers.** A command with text for people gets a second, terminal-only
+     renderer in `commands/rich/<name>.rs` (built from `term::{Line, Block, table}`; look
+     at an existing one such as `rich/ls.rs`). Call `ctx.emit_rich(&result, plain, rich)`: a rich
+     stdout gets `rich`, any other stream gets `plain`. An error goes through `rich::error::rich_error`
+     on a rich stderr. `ctx.screen` says which streams are rich. A unit test of the rich text checks
+     facts, no row wider than the width at 40, 80 and 120 columns, and no ESC without color.
+     Add a pty test (`tests/cli_rich.rs`, `support::pty::Pty`) for the look, and a test that piped
+     stdout is byte-identical to the plain text.
+   - **Slow work.** Wrap a call that can take over 300 ms in `term::live::wait(&ctx.screen.err,
+     "Label", || ...)`: it shows a spinner only on a rich stderr. A command with steps or
+     services that change (like `up` or `update`) gets a live area instead: an observer port
+     in the use case (see `UpObserver` and `InstallObserver`), and a `term/` observer that draws it.
+   - **Live area rules.** While a `term::live::Live` is drawn, nothing else writes to the terminal on
+     that thread (`output::write_stdout` and `write_stderr` assert it in debug builds). Drop the
+     area before a prompt, before the summary and before an error. The summary goes to stdout and
+     the area goes to stderr. Never hide the cursor or use raw mode.
 4. **Schema policy.** `schema_policy` in `compose.rs` refuses state files of another schema for
    every command, also a new one. Change it only if the command must run during an upgrade (like
    `doctor` and `update`).
@@ -37,7 +55,8 @@ Tests first (AGENTS.md TDD order): a use-case test against fakes, then a cli tes
 
 ## Docs and plugin (these were missed before)
 
-8. `README.md`: the "Commands" section, plus "Exit codes" and "JSON envelope" if they change.
+8. `README.md`: the "Commands" section, plus "Exit codes" and "JSON envelope" if they change, and
+   "Terminal output" if the command shows a live area.
 9. `plugin/skills/timeshare/SKILL.md`: when agents should use the command, its flags, and its exit
    codes table. Keep it in sync with the README.
 10. If the command prints new doctor lines or help text, update the `cli_short` asserts. Assert
