@@ -13,6 +13,7 @@ mod project_dir;
 pub mod release;
 mod signals;
 mod supervise;
+mod term;
 mod view;
 
 use clap::error::ErrorKind;

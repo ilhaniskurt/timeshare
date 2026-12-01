@@ -3,6 +3,7 @@
 use super::{Call, Ctx, warning_lines};
 use crate::compose::{EnvSnapshot, install_deps};
 use crate::output::Done;
+use crate::term::live::wait;
 use serde::Serialize;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::IdSourceKind;
@@ -114,7 +115,7 @@ impl From<DoctorReport> for DoctorView {
 /// Exits 3 (`config_error`) when a `timeshare.toml` exists but does not load. A missing
 /// file is not a failure: doctor also checks the identity outside a project.
 pub(crate) fn run(ctx: &Ctx) -> Done {
-    match view(&ctx.call()) {
+    match wait(&ctx.screen.err, "Checking", || view(&ctx.call())) {
         (view, None) => ctx.emit(&Ok::<_, AppError>(view), human),
         (view, Some(err)) => ctx.emit_failed_report(&view, &err, human),
     }

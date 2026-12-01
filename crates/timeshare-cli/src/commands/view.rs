@@ -2,14 +2,13 @@
 //! come before the first frame and are cheap: the environment, the argv and the search for
 //! `timeshare.toml`. Nothing is read from the state dir here.
 
-use super::Ctx;
+use super::{Ctx, is_agent};
 use crate::output::{Done, error_text};
 use crate::project_dir::has_config;
 use std::io::{IsTerminal, stdin, stdout};
 use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
 use timeshare_app::ports::session::CallerHint;
-use timeshare_domain::session::HolderKind;
 
 /// What an agent uses to look at the project.
 const INSTEAD: &str = "ls";
@@ -31,21 +30,10 @@ pub(super) fn run(ctx: &Ctx) -> Done {
     crate::view::run(ctx.deps.clone(), ctx.cwd.clone())
 }
 
-/// The caller is an agent: the environment says so, or the session resolves to one (an
-/// explicit session id is an agent's). This reads the process tree and the environment only.
-fn is_agent(ctx: &Ctx) -> bool {
-    ctx.deps.sessions.agent_session_detected()
-        || ctx
-            .deps
-            .sessions
-            .resolve(&CallerHint::default())
-            .is_ok_and(|caller| caller.kind != HolderKind::Human)
-}
-
 /// Why the viewer does not open, in the order of the checks: an agent session, `--json`,
 /// no project, no terminal.
 fn refusal(ctx: &Ctx) -> Option<AppError> {
-    if is_agent(ctx) {
+    if is_agent(&ctx.deps, &CallerHint::default()) {
         return Some(AppError::AgentSession { instead: INSTEAD });
     }
     if ctx.json {

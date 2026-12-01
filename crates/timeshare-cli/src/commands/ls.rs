@@ -2,6 +2,7 @@
 
 use super::{Call, ContextView, Ctx, HolderView, holders_text, millis, warning_lines};
 use crate::output::Done;
+use crate::term::live::wait;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -98,13 +99,13 @@ impl From<ListReport> for ListView {
 
 pub(crate) fn run(ctx: &Ctx, mine: bool, all_projects: bool, context: bool) -> Done {
     let req = request(&ctx.call(), mine, all_projects, context);
-    let report = list(&ctx.deps, &req);
     if context {
-        let view = report.map(|r| ContextView {
+        let view = list(&ctx.deps, &req).map(|r| ContextView {
             context: context_block(&r),
         });
         return ctx.emit(&view, |v| v.context.clone().unwrap_or_default());
     }
+    let report = wait(&ctx.screen.err, "Listing", || list(&ctx.deps, &req));
     ctx.emit(&report.map(ListView::from), human)
 }
 

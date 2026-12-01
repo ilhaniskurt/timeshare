@@ -24,6 +24,7 @@ mod view;
 
 use crate::args::{Global, UserCommand};
 use crate::output::{Done, emit, emit_failed_report, emit_with};
+use crate::term::look::Screen;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -51,6 +52,8 @@ pub(crate) struct Ctx {
     pub cwd: PathBuf,
     pub hint: CallerHint,
     pub json: bool,
+    /// Which of stdout and stderr are for people.
+    pub screen: Screen,
 }
 
 impl Ctx {
@@ -121,6 +124,17 @@ pub(crate) fn command_fact(name: &str, channel: Channel, error: Option<&'static 
     }
 }
 
+/// The caller is an agent: the environment says so, or the session resolves to one (an
+/// explicit session id in `hint` is an agent's). This reads the process tree and the
+/// environment only.
+pub(crate) fn is_agent(deps: &Deps, hint: &CallerHint) -> bool {
+    deps.sessions.agent_session_detected()
+        || deps
+            .sessions
+            .resolve(hint)
+            .is_ok_and(|caller| caller.kind != HolderKind::Human)
+}
+
 /// Runs `command`.
 pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode {
     let name = command.name();
@@ -148,11 +162,14 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
             return emit::<()>(global.json, &Err(err), |()| String::new());
         }
     };
+    let hint = global.hint();
+    let screen = Screen::detect(global.json, || is_agent(&deps, &hint));
     let ctx = Ctx {
         deps,
         cwd,
-        hint: global.hint(),
+        hint,
         json: global.json,
+        screen,
     };
     match command {
         UserCommand::Up(args) => up::run(&ctx, args),
@@ -275,4 +292,42 @@ pub(crate) fn holders_text(holders: &[HolderView]) -> String {
 
 pub(crate) fn warning_lines(out: &mut Vec<String>, warnings: &[String]) {
     out.extend(warnings.iter().map(|w| format!("warning: {w}")));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timeshare_app::ports::session::IdentityError;
+    use timeshare_app::testing::{FakeSessions, World};
+
+    fn agent_with(setup: impl FnOnce(&FakeSessions)) -> bool {
+        let world = World::new();
+        setup(world.sessions());
+        is_agent(&world.deps(), &CallerHint::default())
+    }
+
+    #[test]
+    fn a_detected_agent_session_is_an_agent() {
+        assert!(agent_with(|s| s.set_agent_session_detected(true)));
+    }
+
+    #[test]
+    fn a_caller_that_resolves_to_an_agent_is_an_agent() {
+        assert!(agent_with(|_| {}));
+    }
+
+    #[test]
+    fn a_caller_that_resolves_to_a_human_is_not() {
+        let human = timeshare_app::ports::session::CallerIdentity {
+            kind: HolderKind::Human,
+            ..FakeSessions::default_caller()
+        };
+        assert!(!agent_with(|s| s.set_caller(Ok(human))));
+    }
+
+    #[test]
+    fn a_caller_that_does_not_resolve_is_not() {
+        let missing = IdentityError::NotFound("no session".into());
+        assert!(!agent_with(|s| s.set_caller(Err(missing))));
+    }
 }
