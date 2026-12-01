@@ -220,6 +220,7 @@ terminal. In an agent session it is refused (exit 16).
 | `?` | Help |
 | `q`, Ctrl+C | Quit; claims and processes stay |
 | `Q`, Ctrl+Q | Cancel launches, leave everything you hold in this project, quit |
+| `X`, Ctrl+X | Like `Q`, then stop the instances of this project that you started and nobody holds (`stop --linger --owned`), quit |
 
 ## Exit codes
 

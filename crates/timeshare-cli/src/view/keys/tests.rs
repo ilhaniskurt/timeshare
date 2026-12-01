@@ -107,6 +107,24 @@ fn quit_keys_act_in_every_mode_but_q_types_in_input() {
 }
 
 #[test]
+fn x_keys_leave_stop_and_quit() {
+    for mode in MODES {
+        assert_eq!(
+            intent(key(KeyCode::Char('x'), KeyModifiers::CONTROL), mode),
+            Some(Intent::LeaveStopAndQuit),
+            "{mode:?}"
+        );
+        let shift_x = intent(key(KeyCode::Char('X'), KeyModifiers::SHIFT), mode);
+        if mode == Mode::Input {
+            assert_eq!(shift_x, Some(Intent::Char('X')));
+        } else {
+            assert_eq!(shift_x, Some(Intent::LeaveStopAndQuit), "{mode:?}");
+        }
+    }
+    assert_eq!(intent(plain('x'), Mode::Normal), None);
+}
+
+#[test]
 fn text_input_keys() {
     assert_eq!(intent(plain('x'), Mode::Input), Some(Intent::Char('x')));
     assert_eq!(

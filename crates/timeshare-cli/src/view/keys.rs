@@ -22,6 +22,8 @@ pub(crate) enum Intent {
     Quit,
     /// `Q` and Ctrl+Q.
     LeaveAndQuit,
+    /// `X` and Ctrl+X.
+    LeaveStopAndQuit,
     Tab(usize),
     NextTab,
     PrevTab,
@@ -86,10 +88,14 @@ pub(crate) const HELP: &[HelpRow] = &[
         "Q  Ctrl+Q",
         "Cancel launches, leave everything held in this project, quit",
     ),
+    help(
+        "X  Ctrl+X",
+        "Leave everything, stop what you started and nobody holds, quit",
+    ),
 ];
 
-/// The intent of `key` in `mode`. Ctrl+C and Ctrl+Q act in every mode; a key release and an
-/// Alt key do nothing.
+/// The intent of `key` in `mode`. Ctrl+C, Ctrl+Q and Ctrl+X act in every mode; a key release
+/// and an Alt key do nothing.
 pub(crate) fn intent(key: KeyEvent, mode: Mode) -> Option<Intent> {
     if key.kind == KeyEventKind::Release {
         return None;
@@ -101,6 +107,7 @@ pub(crate) fn intent(key: KeyEvent, mode: Mode) -> Option<Intent> {
         return match c.to_ascii_lowercase() {
             'c' => Some(Intent::Quit),
             'q' => Some(Intent::LeaveAndQuit),
+            'x' => Some(Intent::LeaveStopAndQuit),
             _ => None,
         };
     }
@@ -116,11 +123,12 @@ pub(crate) fn intent(key: KeyEvent, mode: Mode) -> Option<Intent> {
     }
 }
 
-/// `q` and `Q` quit in every mode that is not a text box.
+/// `q`, `Q` and `X` quit in every mode that is not a text box.
 fn quit_char(c: char) -> Option<Intent> {
     match c {
         'q' => Some(Intent::Quit),
         'Q' => Some(Intent::LeaveAndQuit),
+        'X' => Some(Intent::LeaveStopAndQuit),
         _ => None,
     }
 }

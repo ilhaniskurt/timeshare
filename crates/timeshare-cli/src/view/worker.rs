@@ -15,6 +15,7 @@ mod pages;
 #[cfg(test)]
 mod tests;
 
+use crate::commands::warning_lines;
 use crate::view::actions::Action;
 use crate::view::log_pane::{PageRequest, PageResult, SearchRequest, SearchResult};
 use crate::view::model::{Effect, Msg, Snapshot};
@@ -31,6 +32,7 @@ use std::time::Duration;
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
+use timeshare_app::usecases::dev::DownReport;
 use timeshare_app::usecases::dev_run::{begin_dev_run, cancel_dev_runs};
 use timeshare_app::usecases::join_instance::join_instance;
 use timeshare_app::usecases::leave::{Target, leave};
@@ -38,6 +40,7 @@ use timeshare_app::usecases::project_view::{
     ProjectView, WorktreeCache, project_view, renew_if_held,
 };
 use timeshare_app::usecases::restart::{RestartRequest, restart};
+use timeshare_app::usecases::stop_many::{Pick, StopMany, stop_many};
 use timeshare_app::usecases::take::Take;
 use timeshare_domain::ids::{InstanceId, ProjectId};
 use tokio::sync::mpsc::UnboundedSender;
@@ -269,6 +272,7 @@ impl Worker {
             | Effect::Restart(_)
             | Effect::Join(_)
             | Effect::LeaveAndQuit
+            | Effect::LeaveStopAndQuit
             | Effect::Copy(_)
             | Effect::Quit => {}
         }
@@ -392,7 +396,8 @@ fn do_action(s: &Shared, effect: Effect) -> Result<String, AppError> {
             join_instance(&s.deps, &s.cwd, &id)?;
             Ok(format!("joined {}", s.known().name_of(&id)))
         }
-        Effect::LeaveAndQuit => leave_and_quit(s),
+        Effect::LeaveAndQuit => leave_and_quit(s, false),
+        Effect::LeaveStopAndQuit => leave_and_quit(s, true),
         Effect::Refresh
         | Effect::Page(_)
         | Effect::Search(_)
@@ -459,15 +464,17 @@ fn restart_instance(s: &Shared, id: &InstanceId) -> Result<String, AppError> {
 }
 
 /// Cancels the launches of the project, then leaves everything the caller holds in it, and
-/// answers with one line for each instance left.
+/// answers with one line for each instance left. With `stop` it then stops the instances of
+/// the project that the human started and that no live session holds, with a line for each.
 ///
 /// The project is the one of the last good view, for both steps: a `timeshare.toml` that
 /// broke or changed its `name` since then does not change the target. With no view ever
 /// loaded the answer is why (the config error). A launch or a join that is in flight can
 /// still make a claim, so no new action starts, and the leave waits up to `leave_wait` for
 /// them. When that runs out it cancels and leaves anyway, and again when the late ones end.
-/// A restart in flight is not waited for: it keeps its holders.
-fn leave_and_quit(s: &Shared) -> Result<String, AppError> {
+/// A restart in flight is not waited for: it keeps its holders. A stop that fails after a
+/// good leave is the answer; the lines of the leave wait for the next one.
+fn leave_and_quit(s: &Shared, stop: bool) -> Result<String, AppError> {
     let project = {
         let known = s.known();
         known.project.clone().ok_or_else(|| {
@@ -484,24 +491,54 @@ fn leave_and_quit(s: &Shared) -> Result<String, AppError> {
         stay_closed: false,
     };
     leave_waiting(s, || cancel_and_leave(s, &project))?;
+    let stopped = if stop {
+        stop_many(
+            &s.deps,
+            &s.cwd,
+            Some(&project),
+            &StopMany {
+                pick: Pick::Lingering,
+                owned: true,
+                only: None,
+            },
+        )?
+    } else {
+        DownReport::default()
+    };
     closed.stay_closed = true;
-    Ok(left_lines(s))
+    Ok(farewell(s, &stopped))
+}
+
+/// The lines of the leave, then one `stopped <name>` line for each instance stopped, or
+/// "nothing to leave" when there are none; then one `  warning: …` line for each warning of
+/// the stop.
+fn farewell(s: &Shared, stopped: &DownReport) -> String {
+    let mut lines = left_lines(s);
+    let known = s.known();
+    lines.extend(
+        stopped
+            .stopped
+            .iter()
+            .map(|t| format!("stopped {}", known.name_of(&t.instance))),
+    );
+    if lines.is_empty() {
+        lines.push("nothing to leave".to_owned());
+    }
+    let mut warnings = Vec::new();
+    warning_lines(&mut warnings, &stopped.warnings);
+    lines.extend(warnings.into_iter().map(|w| format!("  {w}")));
+    lines.join("\n")
 }
 
 /// One line for each instance that the leaves left since the last answer, which it empties.
-fn left_lines(s: &Shared) -> String {
+fn left_lines(s: &Shared) -> Vec<String> {
     let mut ids = std::mem::take(&mut *s.left.lock().unwrap_or_else(PoisonError::into_inner));
     ids.sort();
     ids.dedup();
-    if ids.is_empty() {
-        return "nothing to leave".to_owned();
-    }
     let known = s.known();
-    let lines: Vec<String> = ids
-        .iter()
+    ids.iter()
         .map(|id| format!("left {}", known.name_of(id)))
-        .collect();
-    lines.join("\n")
+        .collect()
 }
 
 /// Runs `pass` (cancel and leave) after the launches and joins in flight, or after

@@ -7,8 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use support::detached::{Detached, Mode, Seen};
-use support::pty::{CTRL_C, CTRL_Q, ENTER, Pty, SHOW, rfind};
-use support::{git_repo, host_path, wait_for, write_script};
+use support::pty::{CTRL_C, CTRL_Q, CTRL_X, ENTER, Pty, SHOW, rfind};
+use support::{WAIT, git_repo, host_path, wait_for, write_script};
 use tempfile::TempDir;
 use timeshare_app::ports::lock::Lock;
 use timeshare_app::testing::TestResult;
@@ -373,8 +373,12 @@ fn held(instances: &[Instance], project: &str) -> Vec<String> {
 }
 
 /// Claims in two projects; a leave key in the viewer of the first drops only its own.
+/// `then` checks the rest with the text of the normal screen.
 #[track_caller]
-fn leave_this_project_only(key: &[u8]) -> TestResult {
+fn leave_this_project_only(
+    key: &[u8],
+    then: impl FnOnce(&Detached, &str) -> TestResult,
+) -> TestResult {
     let world = world(TWO)?;
     let other = git_repo(|dir| Ok(fs::write(dir.join("timeshare.toml"), OTHER)?))?;
     let _down = DownOnDrop {
@@ -404,17 +408,57 @@ fn leave_this_project_only(key: &[u8]) -> TestResult {
     assert_eq!(lines.len(), 2, "{normal:?}");
     assert!(lines.iter().any(|l| l.starts_with("left web")), "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("left api")), "{lines:?}");
-    Ok(())
+    then(&world, &normal)
+}
+
+/// After `Q` the instances linger: nothing says it stopped them.
+fn assert_nothing_stopped(normal: &str) {
+    assert!(!normal.contains("stopped "), "{normal:?}");
 }
 
 #[test]
 fn ctrl_q_leaves_this_project_only() -> TestResult {
-    leave_this_project_only(CTRL_Q)
+    leave_this_project_only(CTRL_Q, |_, normal| {
+        assert_nothing_stopped(normal);
+        Ok(())
+    })
 }
 
 #[test]
 fn shift_q_leaves_this_project_only() -> TestResult {
-    leave_this_project_only(b"Q")
+    leave_this_project_only(b"Q", |_, normal| {
+        assert_nothing_stopped(normal);
+        Ok(())
+    })
+}
+
+#[test]
+fn ctrl_x_leaves_and_stops_this_projects_own() -> TestResult {
+    leave_this_project_only(CTRL_X, |world, normal| {
+        let lines: Vec<&str> = normal
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("stopped "))
+            .collect();
+        assert_eq!(lines.len(), 2, "{normal:?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("stopped web")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("stopped api")),
+            "{lines:?}"
+        );
+        let down = wait_for(WAIT, || {
+            world.instances().is_ok_and(|all| {
+                all.iter()
+                    .filter(|i| i.key.project.0.starts_with("demo"))
+                    .all(|i| i.state.is_leaving())
+            })
+        });
+        assert!(down, "demo still runs: {:?}", world.instances()?);
+        Ok(())
+    })
 }
 
 /// The dev runs of `world` that have an end.
@@ -437,14 +481,15 @@ fn ended_runs(world: &Detached) -> usize {
         .count()
 }
 
-#[test]
-fn ctrl_q_during_a_run_leaves_no_claim() -> TestResult {
+/// A leave key while a launch runs: the run ends and nothing claims after it.
+#[track_caller]
+fn leave_during_a_run(key: &[u8]) -> TestResult {
     let world = world(SLOW)?;
     let pty = open(&world)?;
     launch_default(&pty)?;
     pty.wait_until("the tab of web", SHOW, |_| pty.row(0).contains("web"))?;
 
-    pty.send(CTRL_Q)?;
+    pty.send(key)?;
 
     assert_eq!(pty.exit_code(QUIT)?, 0);
     // The run ends cancelled, or has just finished: either way nothing claims after it.
@@ -456,6 +501,16 @@ fn ctrl_q_during_a_run_leaves_no_claim() -> TestResult {
     let after = world.instances()?;
     assert_eq!(held(&after, "demo"), Vec::<String>::new(), "{after:?}");
     Ok(())
+}
+
+#[test]
+fn ctrl_q_during_a_run_leaves_no_claim() -> TestResult {
+    leave_during_a_run(CTRL_Q)
+}
+
+#[test]
+fn x_during_a_run_leaves_no_claim() -> TestResult {
+    leave_during_a_run(b"X")
 }
 
 #[test]

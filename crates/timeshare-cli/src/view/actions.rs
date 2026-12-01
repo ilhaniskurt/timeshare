@@ -43,7 +43,9 @@ impl Effect {
             Self::BeginRun(profile) => Some((Action::BeginRun, profile.clone())),
             Self::Restart(id) => Some((Action::Restart, id.0.clone())),
             Self::Join(id) => Some((Action::Join, id.0.clone())),
-            Self::LeaveAndQuit => Some((Action::Leave, PROJECT.to_owned())),
+            Self::LeaveAndQuit | Self::LeaveStopAndQuit => {
+                Some((Action::Leave, PROJECT.to_owned()))
+            }
             Self::Refresh
             | Self::Page(_)
             | Self::Search(_)
@@ -98,11 +100,17 @@ impl Model {
         true
     }
 
-    pub(super) fn leave(&mut self) -> Vec<Effect> {
+    /// A leave of the project; with `stop`, the instances the human started and nobody
+    /// holds stop after it.
+    pub(super) fn leave(&mut self, stop: bool) -> Vec<Effect> {
         if !self.begin(Action::Leave, PROJECT, "of the project") {
             return Vec::new();
         }
-        vec![Effect::LeaveAndQuit]
+        vec![if stop {
+            Effect::LeaveStopAndQuit
+        } else {
+            Effect::LeaveAndQuit
+        }]
     }
 
     /// The tab of an instance, for `r` and `j`: its row, or a status why there is none.

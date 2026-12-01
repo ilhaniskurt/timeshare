@@ -310,6 +310,25 @@ fn a_failed_leave_shows_the_error_and_the_viewer_stays() {
     assert_eq!(h.model.farewell(), Some("left api"));
 }
 
+#[test]
+fn x_sends_leave_stop_and_quit_once() {
+    let mut h = H::opened();
+    assert_eq!(h.ctrl('x'), [Effect::LeaveStopAndQuit]);
+    assert_eq!(h.ctrl('x'), [], "a second X while it runs is not sent");
+    assert_eq!(h.ctrl('q'), [], "nor a Q");
+    assert_eq!(
+        h.send(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT)),
+        []
+    );
+    let effects = h.model.update(done(
+        Action::Leave,
+        "project",
+        Ok("left api\nstopped api".into()),
+    ));
+    assert_eq!(effects, [Effect::Quit]);
+    assert_eq!(h.model.farewell(), Some("left api\nstopped api"));
+}
+
 #[derive(Clone, Debug)]
 enum Op {
     Tick(u64),
@@ -402,6 +421,7 @@ impl Waiting {
                 | Effect::Join(_)
                 | Effect::Renew
                 | Effect::LeaveAndQuit
+                | Effect::LeaveStopAndQuit
                 | Effect::Copy(_)
                 | Effect::Quit => {}
             }
@@ -1438,6 +1458,7 @@ fn quiesce(h: &mut H, effects: Vec<Effect>, limit: usize) -> usize {
                 | Effect::Join(_)
                 | Effect::Renew
                 | Effect::LeaveAndQuit
+                | Effect::LeaveStopAndQuit
                 | Effect::Copy(_)
                 | Effect::Quit => {}
             }

@@ -16,7 +16,8 @@ use timeshare_app::testing::{self, TestResult, World, dev_run, expect_err};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::dev_run::{DevRunId, DevRunRecord};
 use timeshare_domain::ids::{InstanceKey, ServiceName, SessionId};
-use timeshare_domain::instance::Instance;
+use timeshare_domain::instance::{Instance, InstanceState};
+use timeshare_domain::process::ProcessIdentity;
 use timeshare_domain::session::{HolderKind, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -627,6 +628,96 @@ fn with_no_view_ever_loaded_the_leave_shows_the_error_of_the_config() -> TestRes
     Ok(())
 }
 
+fn agent() -> SessionKey {
+    SessionKey::Id(SessionId("agent-1".into()))
+}
+
+/// `inst`, started by `starter`, with a live supervisor `pid`, stored.
+#[track_caller]
+fn supervised(
+    world: &World,
+    mut inst: Instance,
+    pid: u32,
+    starter: SessionKey,
+) -> TestResult<Instance> {
+    let supervisor = ProcessIdentity {
+        pid,
+        start_ticks: 1,
+        boot_id: testing::FAKE_BOOT.into(),
+    };
+    world.processes().add_live(supervisor.clone());
+    inst.supervisor = Some(supervisor);
+    inst.starter = Some(starter);
+    world.store().put_instance(&inst)?;
+    Ok(inst)
+}
+
+/// Gives `inst` a claim of a live agent session, stored.
+#[track_caller]
+fn agent_holds(world: &World, inst: &mut Instance) -> TestResult {
+    let now = world.deps().clock.now();
+    world.store().put_session(&Session {
+        kind: HolderKind::Agent,
+        ..testing::session(agent(), now)
+    })?;
+    inst.holders.push(Claim {
+        session: agent(),
+        since: now,
+        note: None,
+        mismatch: None,
+        event_cursor: 0,
+        rss_at_join: None,
+    });
+    world.store().put_instance(inst)?;
+    Ok(())
+}
+
+#[test]
+fn leave_stop_and_quit_stops_the_owned_lingering() -> TestResult {
+    let world = world();
+    let web = supervised(&world, held_web(&world)?, 1000, human())?;
+    let now = world.deps().clock.now();
+    let key = InstanceKey::new(project(), ServiceName("api".into()), MAIN.into(), 0);
+    let api = supervised(&world, testing::instance(key, now), 1010, agent())?;
+    let (worker, mut probe) = start(world.deps());
+    first_view(&worker, &mut probe)?;
+
+    worker.run(Effect::LeaveStopAndQuit);
+
+    assert_eq!(leave_done(&mut probe)??, "left web\nstopped web");
+    let stored = world.stored(&web.id)?;
+    assert!(
+        matches!(stored.state, InstanceState::Stopping { .. }),
+        "{:?}",
+        stored.state
+    );
+    assert!(!stored.held_by(&human()), "the claim is gone");
+    assert_eq!(
+        world.stored(&api.id)?.state,
+        InstanceState::Ready,
+        "an agent started api"
+    );
+    Ok(())
+}
+
+#[test]
+fn leave_stop_and_quit_keeps_an_instance_an_agent_holds() -> TestResult {
+    let world = world();
+    let mut web = supervised(&world, held_web(&world)?, 1000, human())?;
+    agent_holds(&world, &mut web)?;
+    let (worker, mut probe) = start(world.deps());
+    first_view(&worker, &mut probe)?;
+
+    worker.run(Effect::LeaveStopAndQuit);
+
+    assert_eq!(leave_done(&mut probe)??, "left web");
+    let stored = world.stored(&web.id)?;
+    assert_eq!(stored.state, InstanceState::Ready);
+    assert!(stored.held_by(&agent()), "the agent keeps it");
+    assert!(!stored.held_by(&human()));
+    Ok(())
+}
+
 /// A config loader that waits, when told, before it answers: an action that is in flight.
 struct Blocking {
     inner: Arc<dyn ConfigLoader>,
@@ -929,8 +1020,34 @@ fn a_second_pass_that_fails_keeps_what_the_first_one_left_for_the_next_answer() 
     assert!(e.to_string().contains("the second pass failed"), "{e}");
     // The retry works; its answer names what the first pass left too.
     leave_waiting(&s, || Ok(vec![InstanceId("demo.api.1.0".into())]))?;
-    assert_eq!(left_lines(&s), "left api\nleft web");
+    assert_eq!(left_lines(&s), ["left api", "left web"]);
     Ok(())
+}
+
+#[test]
+fn the_farewell_lists_the_left_then_the_stopped_then_the_warnings() {
+    let world = world();
+    let s = shared_for(&world, Duration::from_millis(20));
+    assert_eq!(farewell(&s, &DownReport::default()), "nothing to leave");
+    let web = InstanceId("demo.web.1.0".into());
+    s.known().services.insert(web.clone(), "web".into());
+    s.left
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(web.clone());
+    let report = DownReport {
+        stopped: vec![timeshare_app::usecases::dev::DownTarget {
+            service: ServiceName("web".into()),
+            instance: web,
+        }],
+        warnings: vec!["could not notify".into()],
+        ..DownReport::default()
+    };
+
+    assert_eq!(
+        farewell(&s, &report),
+        "left web\nstopped web\n  warning: could not notify"
+    );
 }
 
 #[test]

@@ -28,6 +28,7 @@ pub(crate) const SIZE: (u16, u16) = (100, 30);
 pub(crate) const SHOW: Duration = Duration::from_secs(20);
 
 pub(crate) const CTRL_Q: &[u8] = b"\x11";
+pub(crate) const CTRL_X: &[u8] = b"\x18";
 pub(crate) const CTRL_C: &[u8] = b"\x03";
 pub(crate) const ENTER: &[u8] = b"\r";
 

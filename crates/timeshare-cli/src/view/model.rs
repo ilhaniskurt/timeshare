@@ -5,7 +5,8 @@
 //! Contract with the worker (Task 12), besides the one of [`crate::view::log_pane`]:
 //! - `Refresh` is answered by one `View`; at most one is in flight. The snapshot has the
 //!   end offset of the log of every instance of the view (`deps.logs.end_offset`).
-//! - `BeginRun`, `Restart`, `Join` and `LeaveAndQuit` are answered by one `Done` each. It
+//! - `BeginRun`, `Restart`, `Join`, `LeaveAndQuit` and `LeaveStopAndQuit` are answered by
+//!   one `Done` each. It
 //!   names the action and the target of the effect (`Effect::target`), and the model removes
 //!   exactly that pending entry, so answers may come in any order. `Renew` has no answer.
 //! - `Done { action: Leave, result: Ok(text), .. }` quits, and `farewell` has the text for
@@ -80,6 +81,9 @@ pub(crate) enum Effect {
     Renew,
     /// Cancel the launches and leave everything held in this project.
     LeaveAndQuit,
+    /// `LeaveAndQuit`, then stop the instances of this project that the human started and
+    /// nobody holds.
+    LeaveStopAndQuit,
     /// Copy this text with OSC 52.
     Copy(String),
     Quit,
@@ -454,7 +458,10 @@ impl Model {
             return vec![Effect::Quit];
         }
         if intent == Intent::LeaveAndQuit {
-            return self.leave();
+            return self.leave(false);
+        }
+        if intent == Intent::LeaveStopAndQuit {
+            return self.leave(true);
         }
         match self.mode() {
             Mode::Normal => self.normal(intent),
@@ -482,6 +489,7 @@ impl Model {
                 Intent::Bottom => return self.scroll_home(i64::MAX),
                 Intent::Quit
                 | Intent::LeaveAndQuit
+                | Intent::LeaveStopAndQuit
                 | Intent::Tab(_)
                 | Intent::NextTab
                 | Intent::PrevTab
@@ -538,6 +546,7 @@ impl Model {
             }
             Intent::Quit
             | Intent::LeaveAndQuit
+            | Intent::LeaveStopAndQuit
             | Intent::Accept
             | Intent::Yes
             | Intent::Char(_)

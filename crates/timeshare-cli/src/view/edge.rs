@@ -178,7 +178,8 @@ fn carry_out(effect: Effect, worker: &Worker) -> Result<bool, String> {
         | Effect::Restart(_)
         | Effect::Join(_)
         | Effect::Renew
-        | Effect::LeaveAndQuit) => worker.run(other),
+        | Effect::LeaveAndQuit
+        | Effect::LeaveStopAndQuit) => worker.run(other),
     }
     Ok(false)
 }
