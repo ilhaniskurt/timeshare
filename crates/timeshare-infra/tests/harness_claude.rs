@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 use timeshare_app::ports::harness::Harness;
-use timeshare_app::ports::install::InstallError;
-use timeshare_app::testing::{TestResult, expect_err};
+use timeshare_app::ports::install::{InstallError, InstallPhase, InstallProgress, Unobserved};
+use timeshare_app::testing::{RecordingObserver, TestResult, expect_err};
 use timeshare_domain::install::{HarnessStatus, MarketplaceSource, PluginStep};
 use timeshare_infra::ClaudeCodeHarness;
 
@@ -174,7 +174,7 @@ fn finish_installs_only_the_plugin() -> TestResult {
         h.finish_commands(),
         vec![vec!["claude", "plugin", "install", "timeshare@timeshare"]]
     );
-    h.finish()?;
+    h.finish(&Unobserved)?;
     assert_eq!(fake.mutations(), ["plugin install timeshare@timeshare"]);
     Ok(())
 }
@@ -236,7 +236,7 @@ fn install_commands_for_each_source() -> TestResult {
 #[test]
 fn install_runs_add_then_install() -> TestResult {
     let fake = Fake::new("[]", "[]")?;
-    fake.harness().install(&dir_source())?;
+    fake.harness().install(&dir_source(), &Unobserved)?;
     assert_eq!(
         fake.mutations(),
         [
@@ -251,7 +251,7 @@ fn install_runs_add_then_install() -> TestResult {
 fn local_update_reinstalls() -> TestResult {
     let fake = Fake::new(DIR_MARKETPLACE, PLUGINS)?;
     fake.harness()
-        .update(&dir_source(), &PluginStep::Reinstall)?;
+        .update(&dir_source(), &PluginStep::Reinstall, &Unobserved)?;
     assert_eq!(
         fake.mutations(),
         [
@@ -266,8 +266,11 @@ fn local_update_reinstalls() -> TestResult {
 #[test]
 fn github_update_runs_plugin_update() -> TestResult {
     let fake = Fake::new(GITHUB_MARKETPLACE, PLUGINS)?;
-    fake.harness()
-        .update(&github(None), &PluginStep::Update { git_ref: None })?;
+    fake.harness().update(
+        &github(None),
+        &PluginStep::Update { git_ref: None },
+        &Unobserved,
+    )?;
     assert_eq!(
         fake.mutations(),
         [
@@ -284,7 +287,7 @@ fn github_update_to_the_pinned_ref_only_updates() -> TestResult {
     let step = PluginStep::Update {
         git_ref: Some("v0.1.0".into()),
     };
-    fake.harness().update(&github(None), &step)?;
+    fake.harness().update(&github(None), &step, &Unobserved)?;
     assert_eq!(
         fake.mutations(),
         [
@@ -301,7 +304,7 @@ fn github_update_to_a_new_ref_moves_the_pin() -> TestResult {
     let step = PluginStep::Update {
         git_ref: Some("v0.2.0".into()),
     };
-    fake.harness().update(&github(None), &step)?;
+    fake.harness().update(&github(None), &step, &Unobserved)?;
     assert_eq!(
         fake.mutations(),
         [
@@ -318,7 +321,7 @@ fn github_update_to_a_new_ref_moves_the_pin() -> TestResult {
 fn update_with_a_step_that_changes_nothing_runs_nothing() -> TestResult {
     let fake = Fake::new(GITHUB_MARKETPLACE, PLUGINS)?;
     for step in [PluginStep::Skip, PluginStep::NotSetUp] {
-        fake.harness().update(&github(None), &step)?;
+        fake.harness().update(&github(None), &step, &Unobserved)?;
     }
     assert_eq!(fake.mutations(), Vec::<String>::new());
     Ok(())
@@ -327,7 +330,7 @@ fn update_with_a_step_that_changes_nothing_runs_nothing() -> TestResult {
 #[test]
 fn remove_uninstalls_then_removes_marketplace() -> TestResult {
     let fake = Fake::new(DIR_MARKETPLACE, PLUGINS)?;
-    fake.harness().remove()?;
+    fake.harness().remove(&Unobserved)?;
     assert_eq!(
         fake.mutations(),
         [
@@ -341,7 +344,7 @@ fn remove_uninstalls_then_removes_marketplace() -> TestResult {
 #[test]
 fn remove_without_plugin_only_removes_marketplace() -> TestResult {
     let fake = Fake::new(DIR_MARKETPLACE, OTHER_PLUGINS)?;
-    fake.harness().remove()?;
+    fake.harness().remove(&Unobserved)?;
     assert_eq!(fake.mutations(), ["plugin marketplace remove timeshare"]);
     Ok(())
 }
@@ -358,8 +361,8 @@ fn missing_claude_is_external_error() -> TestResult {
         message: "claude is not on PATH; install Claude Code first".into(),
     };
     assert_eq!(expect_err(h.status())?, expected);
-    assert_eq!(expect_err(h.install(&dir_source()))?, expected);
-    assert_eq!(expect_err(h.remove())?, expected);
+    assert_eq!(expect_err(h.install(&dir_source(), &Unobserved))?, expected);
+    assert_eq!(expect_err(h.remove(&Unobserved))?, expected);
     Ok(())
 }
 
@@ -414,7 +417,7 @@ fn a_failing_command_carries_its_stderr() -> TestResult {
         fake.dir.path().join("fail"),
         "first\nFailed to add marketplace\n",
     )?;
-    let err = expect_err(fake.harness().install(&dir_source()))?;
+    let err = expect_err(fake.harness().install(&dir_source(), &Unobserved))?;
     assert_eq!(
         err,
         InstallError::Tool {
@@ -424,5 +427,45 @@ fn a_failing_command_carries_its_stderr() -> TestResult {
     );
     // The install stops at the first failure.
     assert_eq!(fake.mutations(), ["plugin marketplace add /src/ts"]);
+    Ok(())
+}
+
+#[test]
+fn each_mutating_command_is_reported_with_its_command_line() -> TestResult {
+    let fake = Fake::new(PINNED_MARKETPLACE, PLUGINS)?;
+    let seen = RecordingObserver::new();
+    let step = PluginStep::Update {
+        git_ref: Some("v0.2.0".into()),
+    };
+    fake.harness().update(&github(None), &step, &seen)?;
+    let want: Vec<InstallProgress> = [
+        "claude plugin uninstall timeshare@timeshare",
+        "claude plugin marketplace remove timeshare",
+        "claude plugin marketplace add o/timeshare#v0.2.0",
+        "claude plugin install timeshare@timeshare",
+    ]
+    .map(|line| InstallProgress::new(InstallPhase::Plugin).detail(line))
+    .to_vec();
+    // The read-only `list --json` calls that decide the repin are not reported.
+    assert_eq!(seen.seen(), want);
+    Ok(())
+}
+
+#[test]
+fn status_reports_nothing() -> TestResult {
+    let fake = Fake::new(DIR_MARKETPLACE, PLUGINS)?;
+    let seen = RecordingObserver::new();
+    fake.harness().status()?;
+    fake.harness().remove(&seen)?;
+    assert_eq!(
+        seen.seen()
+            .iter()
+            .filter_map(|p| p.detail.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            "claude plugin uninstall timeshare@timeshare",
+            "claude plugin marketplace remove timeshare"
+        ]
+    );
     Ok(())
 }

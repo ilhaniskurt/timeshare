@@ -1,27 +1,63 @@
 //! Runs an external tool for the install adapters.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use timeshare_app::ports::install::InstallError;
 
 const STDERR_LINES: usize = 20;
 
+/// What one run of an external tool is.
+pub(crate) struct Tool<'a> {
+    pub tool: &'a str,
+    pub program: &'a Path,
+    /// Names the run in the error text when the tool prints nothing.
+    pub label: &'a str,
+    /// Environment on top of the caller's; empty when nobody watches.
+    pub env: &'a [(&'a str, &'a str)],
+    /// Sees each piece of stderr, split at `\n` and `\r`. Returns true for a piece that only
+    /// redraws a progress bar: it stays out of the error text.
+    pub on_line: Option<&'a dyn Fn(&str) -> bool>,
+}
+
+impl<'a> Tool<'a> {
+    /// A run that nobody watches: no extra environment, stderr is not streamed.
+    pub(crate) fn quiet(tool: &'a str, program: &'a Path, label: &'a str) -> Self {
+        Self {
+            tool,
+            program,
+            label,
+            env: &[],
+            on_line: None,
+        }
+    }
+}
+
 /// Runs `program args...` with no stdin and returns its stdout. A failure carries the last
 /// stderr lines, or `"{label} exited with {status}"` when stderr is empty.
 pub(crate) fn run_tool<S: AsRef<OsStr>>(
-    tool: &str,
-    program: &Path,
+    spec: &Tool<'_>,
     args: &[S],
-    label: &str,
     spawn_error: impl FnOnce(&io::Error) -> String,
 ) -> Result<Vec<u8>, InstallError> {
-    let out = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
+    let mut command = Command::new(spec.program);
+    command.args(args).stdin(Stdio::null());
+    match spec.on_line {
+        None if spec.env.is_empty() => run_quiet(spec, command, spawn_error),
+        _ => run_streamed(spec, command, spawn_error),
+    }
+}
+
+fn run_quiet(
+    spec: &Tool<'_>,
+    mut command: Command,
+    spawn_error: impl FnOnce(&io::Error) -> String,
+) -> Result<Vec<u8>, InstallError> {
+    let out = command
         .output()
-        .map_err(|e| InstallError::tool(tool, spawn_error(&e)))?;
+        .map_err(|e| InstallError::tool(spec.tool, spawn_error(&e)))?;
     if out.status.success() {
         return Ok(out.stdout);
     }
@@ -29,9 +65,200 @@ pub(crate) fn run_tool<S: AsRef<OsStr>>(
     let lines: Vec<&str> = stderr.lines().collect();
     let tail = &lines[lines.len().saturating_sub(STDERR_LINES)..];
     let message = if tail.is_empty() {
-        format!("{label} exited with {}", out.status)
+        format!("{} exited with {}", spec.label, out.status)
     } else {
         tail.join("\n")
     };
-    Err(InstallError::tool(tool, message))
+    Err(InstallError::tool(spec.tool, message))
+}
+
+/// Like `run_quiet`, but stderr goes through [`Tail`] while the tool runs. Both pipes are read
+/// to their end, so a grandchild that keeps one open holds this up, as `output()` does.
+fn run_streamed(
+    spec: &Tool<'_>,
+    mut command: Command,
+    spawn_error: impl FnOnce(&io::Error) -> String,
+) -> Result<Vec<u8>, InstallError> {
+    let mut child = command
+        .envs(spec.env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| InstallError::tool(spec.tool, spawn_error(&e)))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let on_line = spec.on_line.unwrap_or(&|_| false);
+    let (out, tail) = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout {
+                pipe.read_to_end(&mut buf)?;
+            }
+            Ok::<_, io::Error>(buf)
+        });
+        let tail = read_tail(stderr, on_line);
+        let out = reader
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the stdout reader panicked")));
+        (out, tail)
+    });
+    let io_error =
+        |e: &io::Error| InstallError::tool(spec.tool, format!("cannot read output: {e}"));
+    let out = out.map_err(|e| io_error(&e))?;
+    let tail = tail.map_err(|e| io_error(&e))?;
+    let status = child.wait().map_err(|e| io_error(&e))?;
+    if status.success() {
+        return Ok(out);
+    }
+    let message = if tail.is_empty() {
+        format!("{} exited with {status}", spec.label)
+    } else {
+        tail.join("\n")
+    };
+    Err(InstallError::tool(spec.tool, message))
+}
+
+fn read_tail(stderr: Option<impl Read>, on_line: &dyn Fn(&str) -> bool) -> io::Result<Vec<String>> {
+    let mut tail = Tail::new(on_line);
+    if let Some(mut pipe) = stderr {
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => tail.feed(chunk.get(..n).unwrap_or_default()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(tail.finish())
+}
+
+/// Splits stderr into pieces and keeps the last lines that are not progress bars.
+///
+/// A piece ends at `\n` or `\r`. A blank piece is kept only when it is a blank line of its own:
+/// the blank piece that `\r\n` or `\r\r` leaves is dropped. The bytes of a piece are converted
+/// once it is complete, so a multi-byte character split between two reads survives.
+struct Tail<'a> {
+    on_line: &'a dyn Fn(&str) -> bool,
+    piece: Vec<u8>,
+    after_cr: bool,
+    kept: VecDeque<String>,
+}
+
+impl<'a> Tail<'a> {
+    fn new(on_line: &'a dyn Fn(&str) -> bool) -> Self {
+        Self {
+            on_line,
+            piece: Vec::new(),
+            after_cr: false,
+            kept: VecDeque::new(),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' || b == b'\r' {
+                self.end_piece(b == b'\r');
+            } else {
+                self.piece.push(b);
+            }
+        }
+    }
+
+    fn end_piece(&mut self, by_cr: bool) {
+        let text = String::from_utf8_lossy(&self.piece).into_owned();
+        self.piece.clear();
+        let blank = text.trim().is_empty();
+        if blank {
+            if !by_cr && !self.after_cr {
+                self.keep(text);
+            }
+        } else if !(self.on_line)(text.trim()) {
+            self.keep(if by_cr {
+                text.trim_end().to_owned()
+            } else {
+                text
+            });
+        }
+        self.after_cr = by_cr;
+    }
+
+    fn keep(&mut self, line: String) {
+        if self.kept.len() == STDERR_LINES {
+            self.kept.pop_front();
+        }
+        self.kept.push_back(line);
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if !self.piece.is_empty() {
+            self.end_piece(false);
+        }
+        self.kept.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn bar(line: &str) -> bool {
+        line.starts_with("Building [")
+    }
+
+    fn tail_of(chunks: &[&[u8]]) -> Vec<String> {
+        let mut tail = Tail::new(&bar);
+        for c in chunks {
+            tail.feed(c);
+        }
+        tail.finish()
+    }
+
+    #[test]
+    fn a_bar_overwritten_by_an_error_leaves_the_error() {
+        let text = b"   Compiling a v1\n    Building [==>   ] 0/1: a   \rerror[E1]: bad\n  --> x\n";
+        assert_eq!(
+            tail_of(&[text]),
+            ["   Compiling a v1", "error[E1]: bad", "  --> x"]
+        );
+    }
+
+    #[test]
+    fn blank_lines_stay_and_crlf_adds_none() {
+        assert_eq!(tail_of(&[b"a\n\nb\r\nc\r\r\nd"]), ["a", "", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_character_split_between_reads_survives() {
+        let bytes = "wür\n".as_bytes();
+        let (a, b) = bytes.split_at(2);
+        assert_eq!(tail_of(&[a, b]), ["wür"]);
+    }
+
+    #[test]
+    fn only_the_last_lines_are_kept() {
+        let text: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        let kept = tail_of(&[text.as_bytes()]);
+        assert_eq!(kept.len(), STDERR_LINES);
+        assert_eq!(kept.first().map(String::as_str), Some("line 11"));
+    }
+
+    #[test]
+    fn invalid_utf8_is_converted_lossily() {
+        assert_eq!(tail_of(&[b"a\xffb\n"]), ["a\u{fffd}b"]);
+    }
+
+    proptest! {
+        #[test]
+        fn chunking_does_not_change_the_result(
+            bytes in prop::collection::vec(any::<u8>(), 0..200),
+            cut in 0_usize..200,
+        ) {
+            let cut = cut.min(bytes.len());
+            let (a, b) = bytes.split_at(cut);
+            prop_assert_eq!(tail_of(&[a, b]), tail_of(&[&bytes]));
+        }
+    }
 }

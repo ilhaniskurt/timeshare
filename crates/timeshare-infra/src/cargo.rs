@@ -1,11 +1,12 @@
 //! The cargo install probe and the cargo-based binary updaters.
 
-use crate::tool::run_tool;
+use crate::tool::{Tool, run_tool};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use timeshare_app::ports::install::{
-    InstallError, InstallProbe, SourceUpdater, UpdatedBinary, UserPaths,
+    Amount, InstallError, InstallObserver, InstallPhase, InstallProbe, InstallProgress,
+    SourceUpdater, UpdatedBinary, UserPaths,
 };
 use timeshare_domain::install::{BinaryStep, InstallSource};
 
@@ -98,12 +99,101 @@ fn parse_source(rest: &str) -> Option<InstallSource> {
     })
 }
 
-/// Runs `program args...` and returns its stdout. A failure carries the last stderr lines.
-fn run(program: &Path, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, InstallError> {
+/// The environment that makes cargo draw its progress bars into a pipe, without color.
+const WATCHED_ENV: &[(&str, &str)] = &[
+    ("CARGO_TERM_PROGRESS_WHEN", "always"),
+    ("CARGO_TERM_PROGRESS_WIDTH", "120"),
+    ("CARGO_TERM_COLOR", "never"),
+];
+
+/// Runs `program args...` and returns its stdout. A failure carries the last stderr lines,
+/// without the lines of a progress bar. A watched run reports what cargo says to `observer`.
+fn run(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    observer: &dyn InstallObserver,
+) -> Result<Vec<u8>, InstallError> {
     let label = program.display().to_string();
-    run_tool(TOOL, program, args, &label, |e| {
-        format!("cannot run {label}: {e}")
-    })
+    let on_line = |line: &str| {
+        if let Some(p) = cargo_progress(line) {
+            observer.progress(p);
+        }
+        is_bar(line)
+    };
+    let mut tool = Tool::quiet(TOOL, program, &label);
+    if observer.watching() {
+        tool.env = WATCHED_ENV;
+        tool.on_line = Some(&on_line);
+    }
+    run_tool(&tool, args, |e| format!("cannot run {label}: {e}"))
+}
+
+/// The progress that one line of cargo's stderr tells, or `None` for any other line.
+pub(crate) fn cargo_progress(line: &str) -> Option<InstallProgress> {
+    let line = line.trim();
+    if let Some((word, rest)) = bar_of(line) {
+        let phase = phase_of(word)?;
+        let (amount, names) = bar_amount(rest);
+        let mut p = InstallProgress::new(phase);
+        p.amount = amount;
+        p.detail = names;
+        return Some(p);
+    }
+    let (word, rest) = line.split_once(' ')?;
+    let phase = phase_of(word)?;
+    let rest = rest.trim();
+    let p = InstallProgress::new(phase);
+    Some(if rest.is_empty() { p } else { p.detail(rest) })
+}
+
+/// True for a line that only redraws a progress bar, such as `Building [==>  ] 5/12: a, b`.
+pub(crate) fn is_bar(line: &str) -> bool {
+    bar_of(line.trim()).is_some_and(|(word, _)| phase_of(word).is_some())
+}
+
+fn phase_of(word: &str) -> Option<InstallPhase> {
+    match word {
+        "Building" | "Compiling" => Some(InstallPhase::Building),
+        "Fetch" | "Updating" => Some(InstallPhase::Fetching),
+        "Downloading" | "Downloaded" => Some(InstallPhase::Downloading),
+        "Installing" | "Replacing" => Some(InstallPhase::Installing),
+        _ => None,
+    }
+}
+
+/// Splits `Word [bar] rest` into the word and the text after the bar.
+fn bar_of(line: &str) -> Option<(&str, &str)> {
+    let (word, after) = line.split_once(" [")?;
+    if word.is_empty() || word.contains(char::is_whitespace) {
+        return None;
+    }
+    let (_, rest) = after.split_once(']')?;
+    Some((word, rest.trim()))
+}
+
+/// The amount and the first name of `5/12: a, b` or `45.20%, 1.2MiB/s`.
+fn bar_amount(rest: &str) -> (Option<Amount>, Option<String>) {
+    let first = rest.split_whitespace().next().unwrap_or_default();
+    if let Some((done, total)) = counts(first) {
+        let names = rest
+            .split_once(':')
+            .and_then(|(_, names)| names.split(',').next())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned);
+        return (Some(Amount::items(done.min(total), total)), names);
+    }
+    let percent = first
+        .split_once('%')
+        .and_then(|(number, _)| number.split('.').next())
+        .and_then(|whole| whole.parse::<u64>().ok());
+    (percent.map(Amount::percent), None)
+}
+
+/// `5/12:` as `(5, 12)`.
+fn counts(token: &str) -> Option<(u64, u64)> {
+    let (done, total) = token.trim_end_matches(':').split_once('/')?;
+    Some((done.parse().ok()?, total.parse().ok()?))
 }
 
 fn os(s: &str) -> &std::ffi::OsStr {
@@ -111,7 +201,11 @@ fn os(s: &str) -> &std::ffi::OsStr {
 }
 
 /// The binary that cargo rebuilt and replaced, even when the version stayed the same.
-fn installed_version(cargo_home: &Path) -> Result<UpdatedBinary, InstallError> {
+fn installed_version(
+    cargo_home: &Path,
+    observer: &dyn InstallObserver,
+) -> Result<UpdatedBinary, InstallError> {
+    observer.progress(InstallProgress::new(InstallPhase::Checking));
     Ok(UpdatedBinary {
         version: bin_version(cargo_home)?,
         changed: true,
@@ -215,9 +309,17 @@ impl SourceUpdater for CargoPathUpdater {
         matches!(step, BinaryStep::CargoPath { .. })
     }
 
-    fn new_state_schema(&self, step: &BinaryStep) -> Result<Option<u32>, InstallError> {
+    fn new_state_schema(
+        &self,
+        step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<Option<u32>, InstallError> {
         let crate_dir = path_checkout(step)?.join("crates").join(CRATE);
         let root = TempRoot::new()?;
+        // The probe build is the long part of the check.
+        observer.progress(
+            InstallProgress::new(InstallPhase::Building).detail("a copy of the new version"),
+        );
         run(
             &self.cargo,
             &[
@@ -228,7 +330,9 @@ impl SourceUpdater for CargoPathUpdater {
                 os("--root"),
                 root.0.as_os_str(),
             ],
+            observer,
         )?;
+        observer.progress(InstallProgress::new(InstallPhase::Checking));
         let bin = root.0.join("bin").join(BIN);
         let out = Command::new(&bin)
             .args(["doctor", "--json"])
@@ -246,8 +350,13 @@ impl SourceUpdater for CargoPathUpdater {
         Ok(Some(schema))
     }
 
-    fn update(&self, step: &BinaryStep) -> Result<UpdatedBinary, InstallError> {
+    fn update(
+        &self,
+        step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<UpdatedBinary, InstallError> {
         let crate_dir = path_checkout(step)?.join("crates").join(CRATE);
+        observer.progress(InstallProgress::new(InstallPhase::Building));
         run(
             &self.cargo,
             &[
@@ -257,8 +366,9 @@ impl SourceUpdater for CargoPathUpdater {
                 os("--locked"),
                 os("--force"),
             ],
+            observer,
         )?;
-        installed_version(&self.cargo_home)
+        installed_version(&self.cargo_home, observer)
     }
 }
 
@@ -275,12 +385,21 @@ impl SourceUpdater for CargoGitUpdater {
         matches!(step, BinaryStep::CargoGit { .. })
     }
 
-    fn new_state_schema(&self, step: &BinaryStep) -> Result<Option<u32>, InstallError> {
+    fn new_state_schema(
+        &self,
+        step: &BinaryStep,
+        _: &dyn InstallObserver,
+    ) -> Result<Option<u32>, InstallError> {
         git_url(step).map(|_| None)
     }
 
-    fn update(&self, step: &BinaryStep) -> Result<UpdatedBinary, InstallError> {
+    fn update(
+        &self,
+        step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<UpdatedBinary, InstallError> {
         let url = git_url(step)?;
+        observer.progress(InstallProgress::new(InstallPhase::Fetching).detail(url));
         run(
             &self.cargo,
             &[
@@ -291,8 +410,9 @@ impl SourceUpdater for CargoGitUpdater {
                 os("--force"),
                 os(CRATE),
             ],
+            observer,
         )?;
-        installed_version(&self.cargo_home)
+        installed_version(&self.cargo_home, observer)
     }
 }
 
@@ -309,15 +429,30 @@ impl SourceUpdater for CratesIoUpdater {
         matches!(step, BinaryStep::CratesIo)
     }
 
-    fn new_state_schema(&self, step: &BinaryStep) -> Result<Option<u32>, InstallError> {
+    fn new_state_schema(
+        &self,
+        step: &BinaryStep,
+        _: &dyn InstallObserver,
+    ) -> Result<Option<u32>, InstallError> {
         crates_io(step).map(|()| None)
     }
 
-    fn update(&self, step: &BinaryStep) -> Result<UpdatedBinary, InstallError> {
+    fn update(
+        &self,
+        step: &BinaryStep,
+        observer: &dyn InstallObserver,
+    ) -> Result<UpdatedBinary, InstallError> {
         crates_io(step)?;
+        observer.progress(InstallProgress::new(InstallPhase::Checking));
         let before = bin_version(&self.cargo_home).ok();
+        observer.progress(InstallProgress::new(InstallPhase::Fetching).detail("crates.io"));
         // Without `--force`, cargo keeps the binary when crates.io has no newer version.
-        run(&self.cargo, &[os("install"), os("--locked"), os(CRATE)])?;
+        run(
+            &self.cargo,
+            &[os("install"), os("--locked"), os(CRATE)],
+            observer,
+        )?;
+        observer.progress(InstallProgress::new(InstallPhase::Checking));
         let version = bin_version(&self.cargo_home)?;
         Ok(UpdatedBinary {
             changed: before.as_deref() != Some(version.as_str()),
@@ -327,11 +462,172 @@ impl SourceUpdater for CratesIoUpdater {
 }
 
 #[cfg(test)]
+mod progress_lines {
+    use super::*;
+    use timeshare_app::ports::install::Unit;
+
+    fn items(done: u64, total: u64) -> Option<Amount> {
+        Some(Amount::items(done, total))
+    }
+
+    #[test]
+    fn a_building_bar_gives_counts_and_the_first_name() {
+        let p = cargo_progress(
+            "    Building [=========>        ] 5/12: zmij, serde_core(build.rs), memchr   ",
+        );
+        let want = InstallProgress {
+            phase: InstallPhase::Building,
+            amount: items(5, 12),
+            detail: Some("zmij".into()),
+        };
+        assert_eq!(p, Some(want));
+    }
+
+    #[test]
+    fn an_empty_bar_still_counts() {
+        let p = cargo_progress("    Building [                  ] 0/1: demo     ");
+        assert_eq!(p.and_then(|p| p.amount), items(0, 1));
+    }
+
+    #[test]
+    fn a_fetch_bar_gives_a_percentage() {
+        let p = cargo_progress("   Fetch [==>      ] 45.20%, 1.50MB/s");
+        let want = InstallProgress::new(InstallPhase::Fetching).amount(Amount::percent(45));
+        assert_eq!(p, Some(want));
+    }
+
+    #[test]
+    fn plain_lines_give_a_phase_and_a_detail() {
+        let cases = [
+            (
+                "   Compiling foo v1.0.0",
+                InstallPhase::Building,
+                Some("foo v1.0.0"),
+            ),
+            (
+                "    Updating crates.io index",
+                InstallPhase::Fetching,
+                Some("crates.io index"),
+            ),
+            (
+                "    Updating git repository `https://h/r`",
+                InstallPhase::Fetching,
+                Some("git repository `https://h/r`"),
+            ),
+            (
+                "  Downloading crates ...",
+                InstallPhase::Downloading,
+                Some("crates ..."),
+            ),
+            (
+                "   Downloaded x v2 (registry `r`)",
+                InstallPhase::Downloading,
+                Some("x v2 (registry `r`)"),
+            ),
+            (
+                "  Installing /h/.cargo/bin/timeshare",
+                InstallPhase::Installing,
+                Some("/h/.cargo/bin/timeshare"),
+            ),
+            (
+                "   Replacing /h/.cargo/bin/timeshare",
+                InstallPhase::Installing,
+                Some("/h/.cargo/bin/timeshare"),
+            ),
+        ];
+        for (line, phase, detail) in cases {
+            let p = cargo_progress(line);
+            assert_eq!(
+                p,
+                Some(InstallProgress {
+                    phase,
+                    amount: None,
+                    detail: detail.map(str::to_owned),
+                }),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_lines_are_not_progress() {
+        for line in [
+            "",
+            "error[E0425]: cannot find function `x` in this scope",
+            "warning: unused variable [E1]",
+            "    Finished `release` profile [optimized] target(s) in 1m",
+            "error: could not compile `demo` (lib) due to 1 previous error",
+        ] {
+            assert_eq!(cargo_progress(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_bar_is_a_bar() {
+        assert!(is_bar("    Building [==>   ] 5/12: a   "));
+        assert!(is_bar("   Fetch [==>   ] 45.20%"));
+        assert!(!is_bar("   Compiling foo v1.0.0"));
+        assert!(!is_bar("error[E0425]: no `x` [here]"));
+        assert!(!is_bar("Foo [bar] baz"));
+    }
+
+    #[test]
+    fn a_count_above_the_total_is_clamped() {
+        let p = cargo_progress("Building [=] 9/4: a");
+        let amount = p.and_then(|p| p.amount);
+        assert_eq!(
+            amount.map(|a| (a.done, a.total, a.unit)),
+            Some((4, Some(4), Unit::Items))
+        );
+    }
+}
+
+#[cfg(test)]
 mod properties {
     use super::*;
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn any_line_gives_progress_without_panic_and_with_done_below_total(line in "\\PC*") {
+            if let Some(Amount { done, total: Some(total), .. }) =
+                cargo_progress(&line).and_then(|p| p.amount)
+            {
+                prop_assert!(done <= total);
+            }
+        }
+
+        #[test]
+        fn a_bar_line_never_gives_done_above_total(
+            word in "(Building|Fetch|Downloading)",
+            fill in "[=> ]{0,20}",
+            done in any::<u64>(),
+            total in any::<u64>(),
+            names in "[ -~]{0,30}",
+        ) {
+            let line = format!("{word} [{fill}] {done}/{total}: {names}");
+            let amount = cargo_progress(&line).and_then(|p| p.amount);
+            prop_assert!(is_bar(&line));
+            let amount = amount.ok_or_else(|| TestCaseError::fail("no amount"))?;
+            prop_assert_eq!(amount.total, Some(total));
+            prop_assert!(amount.done <= total);
+        }
+
+        #[test]
+        fn a_percentage_never_passes_100(percent in any::<u64>()) {
+            let line = format!("Fetch [=>] {percent}.50%, 1MB/s");
+            let amount = cargo_progress(&line).and_then(|p| p.amount);
+            prop_assert!(amount.is_some_and(|a| a.done <= 100 && a.total == Some(100)));
+        }
+
+        #[test]
+        fn a_line_that_is_not_a_bar_is_never_dropped_from_the_error_text(
+            line in "[ -~]{0,60}",
+        ) {
+            prop_assume!(bar_of(line.trim()).is_none());
+            prop_assert!(!is_bar(&line));
+        }
+
         #[test]
         fn text_without_a_source_part_never_parses(rest in ".*") {
             prop_assert!(parse_source(&rest).is_none() || rest.contains(" ("));
