@@ -230,3 +230,50 @@ fn error_for_picks_the_text_by_the_look() {
     assert_eq!(error_for(&Look::PLAIN, &e, plain), "plain service 'x'");
     assert!(error_for(&look(80, false), &e, plain).starts_with("  ✖ "));
 }
+
+fn cargo_failure() -> AppError {
+    AppError::External {
+        tool: "cargo".into(),
+        message: "exited with exit status: 101\n   Compiling a v1.0.0\nerror[E0425]: cannot find `x` in this scope\n --> src/lib.rs:1:1\n  |\n1 | x\n  | ^ not found\n\nerror[E0308]: mismatched types\n --> src/lib.rs:5:1\n\nerror: could not compile `a`".into(),
+    }
+}
+
+#[test]
+fn a_failure_of_cargo_has_the_first_error_line_as_its_headline_and_the_rest_below() {
+    let text = rich_error(&cargo_failure(), &look(80, false));
+    let rows = rows(&text);
+    assert_eq!(
+        rows[0], "  ✖ error[E0425]: cannot find `x` in this scope",
+        "{text}"
+    );
+    assert!(
+        rows.contains(&"    Compiling a v1.0.0") || rows.iter().any(|r| r.contains("Compiling a")),
+        "{text}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("error: could not compile `a`")),
+        "{text}"
+    );
+    assert!(rows.iter().any(|r| r.contains("^ not found")), "{text}");
+}
+
+#[test]
+fn the_blank_line_between_two_diagnostics_stays_and_none_starts_or_ends_the_rows() {
+    let text = rich_error(&cargo_failure(), &look(80, false));
+    let rows = rows(&text);
+    let mismatched = rows.iter().position(|r| r.contains("E0308")).unwrap_or(0);
+    assert_eq!(rows[mismatched - 1], "", "{text}");
+    assert_ne!(rows.last().copied(), Some(""), "{text}");
+    assert!(!rows[1].is_empty(), "{text}");
+}
+
+#[test]
+fn a_message_without_an_error_line_is_as_it_was() {
+    let e = AppError::External {
+        tool: "claude".into(),
+        message: "no network\nsecond line".into(),
+    };
+    let text = rich_error(&e, &look(80, false));
+    assert!(text.starts_with("  ✖ claude: no network\n"), "{text}");
+}

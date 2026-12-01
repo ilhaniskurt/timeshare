@@ -88,13 +88,20 @@ impl Failure {
 
     fn block(&self) -> Block {
         let mut block = Block::new();
-        text_rows(
-            &mut block,
-            0,
-            marked(mark::fail(), Line::new()),
-            2,
-            &self.message,
-        );
+        match error_headline(&self.message) {
+            Some((headline, rest)) => {
+                let prefix = marked(mark::fail(), Line::new());
+                block.wrapped(prefix.append(plain(headline)), 2);
+                diagnostic_rows(&mut block, &rest);
+            }
+            None => text_rows(
+                &mut block,
+                0,
+                marked(mark::fail(), Line::new()),
+                2,
+                &self.message,
+            ),
+        }
         let mut in_log = false;
         for detail in &self.details {
             if detail.trim() == "log:" {
@@ -117,6 +124,53 @@ impl Failure {
 
     fn text(&self, look: &Look) -> String {
         format!("{}\n", self.block().render(look))
+    }
+}
+
+/// A message of several lines that has a line which starts with `error` (the compiler of
+/// `cargo` says what failed there, after the lines of what it was doing): that line, and the
+/// other lines in their order. `None` for any other message.
+fn error_headline(message: &str) -> Option<(&str, Vec<&str>)> {
+    let lines: Vec<&str> = message.lines().collect();
+    let says_error = |line: &str| {
+        let line = line.trim_start();
+        // `cargo: error: ...`: a tool name in front of the line.
+        let after = line
+            .split_once(": ")
+            .filter(|(tool, _)| !tool.contains(' '))
+            .map_or(line, |(_, rest)| rest);
+        line.starts_with("error") || after.starts_with("error")
+    };
+    let at = lines.iter().position(|l| says_error(l))?;
+    if lines.len() < 2 {
+        return None;
+    }
+    let rest = lines
+        .iter()
+        .enumerate()
+        .filter(|(n, _)| *n != at)
+        .map(|(_, l)| *l)
+        .collect();
+    Some((lines[at].trim(), rest))
+}
+
+/// The other lines of an error message, each with the blanks it has of its own. A blank line
+/// between two diagnostics stays one blank row; none starts or ends the rows.
+fn diagnostic_rows(block: &mut Block, lines: &[&str]) {
+    let mut blank = false;
+    let mut any = false;
+    for line in lines {
+        if line.trim().is_empty() {
+            blank = any;
+            continue;
+        }
+        if blank {
+            block.gap();
+        }
+        blank = false;
+        any = true;
+        let own = line.len() - line.trim_start().len();
+        block.wrapped_in(2 + own, plain(line.trim()), 0);
     }
 }
 
