@@ -323,12 +323,31 @@ mode = "here"
 "#;
 
 #[test]
-fn a_failed_dev_up_streams_its_plain_lines_and_ends_with_the_styled_failure() -> TestResult {
+fn a_failed_dev_up_on_a_terminal_leaves_the_styled_failure_and_no_rows() -> TestResult {
     let world = Detached::new(FAILING_DEV, &["boom"])?;
     let pty = Pty::start(&world, &["dev", "up"], &[])?;
     assert_eq!(pty.exit_code(LIMIT)?, 14, "{}", pty.screen());
     let screen = pty.screen();
-    assert!(screen.contains("web  started"), "{screen}");
+    assert!(!screen.contains("web  started"), "no plain line: {screen}");
+    assert!(!screen.contains("starting"), "the rows are gone: {screen}");
+    assert!(
+        screen.contains("  ✖ web did not become ready: exited with code 3"),
+        "{screen}"
+    );
+    assert!(screen.contains("    │ boom"), "{screen}");
+    Ok(())
+}
+
+#[test]
+fn a_failed_dev_up_with_stdout_piped_streams_its_plain_lines_and_ends_with_the_styled_failure()
+-> TestResult {
+    let world = Detached::new(FAILING_DEV, &["boom"])?;
+    let pty = Pty::start_piped(&world, &["dev", "up"], &[])?;
+    assert_eq!(pty.exit_code(LIMIT)?, 14, "{}", pty.screen());
+    let out = String::from_utf8_lossy(&pty.piped_stdout()?).into_owned();
+    assert!(out.contains("web  started"), "{out:?}");
+    assert!(!out.contains('\x1b'), "{out:?}");
+    let screen = pty.screen();
     assert!(
         screen.contains("  ✖ web did not become ready: exited with code 3"),
         "{screen}"

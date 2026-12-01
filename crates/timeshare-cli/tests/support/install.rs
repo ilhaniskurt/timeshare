@@ -6,7 +6,8 @@
 //! config and state dirs, so the real `cargo install --force` and the real Claude Code
 //! config are never reached.
 
-use super::{BIN, TestResult, git_repo, host_path, timeshare, write_script};
+use super::pty::{Pty, SCRIPT};
+use super::{BIN, TestResult, git_repo, host_path, launch, timeshare, write_script};
 use assert_cmd::Command;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -47,6 +48,40 @@ EOF
 fi
 "#;
 
+/// A fake `cargo` that works like [`FAKE_CARGO`] and draws a progress bar as real cargo does
+/// through a pipe: lines with `\r` and no newline, with a pause between them. The bar goes
+/// to 6/6 in about two seconds; `$D/lines` holds the extra first lines of the source.
+pub(crate) const PROGRESS_CARGO: &str = r#"#!/bin/sh
+D='@D@'
+echo "cargo $*" >> "$D/log"
+if [ "$1" = install ]; then
+  prev=""
+  root=""
+  for a in "$@"; do
+    if [ "$prev" = "--root" ]; then root="$a"; fi
+    prev="$a"
+  done
+  if [ -f "$D/lines" ]; then cat "$D/lines" >&2; fi
+  for i in 1 2 3 4 5 6; do
+    printf '    Building [=====>      ] %s/6: crate%s, other   \r' "$i" "$i" >&2
+    sleep 0.35
+  done
+  printf '\n' >&2
+  if [ -n "$root" ]; then
+    mkdir -p "$root/bin"
+    S=$(cat "$D/schema")
+    cat > "$root/bin/timeshare" <<EOF
+#!/bin/sh
+echo '{"ok":true,"data":{"state_schema":$S}}'
+EOF
+    chmod +x "$root/bin/timeshare"
+  elif [ -f "$D/cargo_fail" ]; then
+    echo 'error: could not compile timeshare-cli' >&2
+    exit 101
+  fi
+fi
+"#;
+
 /// A fake `claude` that logs each argv line and prints canned JSON for the two list calls.
 pub(crate) const FAKE_CLAUDE: &str = r#"#!/bin/sh
 D='@D@'
@@ -56,6 +91,18 @@ case "$*" in
   "plugin list --json") cat "$D/plugins.json" ;;
   "plugin marketplace update"*)
     if [ -f "$D/claude_fail" ]; then echo 'no network' >&2; exit 1; fi ;;
+esac
+"#;
+
+/// A fake `claude` like [`FAKE_CLAUDE`] that takes half a second for each command that
+/// changes something.
+pub(crate) const SLOW_CLAUDE: &str = r#"#!/bin/sh
+D='@D@'
+echo "$*" >> "$D/log"
+case "$*" in
+  "plugin marketplace list --json") cat "$D/marketplaces.json" ;;
+  "plugin list --json") cat "$D/plugins.json" ;;
+  *) sleep 0.5 ;;
 esac
 "#;
 
@@ -116,6 +163,40 @@ impl InstallWorld {
     /// The checkout that the cargo install names.
     pub(crate) fn checkout(&self) -> PathBuf {
         self.checkout.clone()
+    }
+
+    /// The install that `cargo` recorded is from `source` (`git+https://…#rev`, `registry+…`).
+    #[track_caller]
+    pub(crate) fn installed_by_cargo_from(&self, source: &str) -> TestResult {
+        let key = format!("timeshare-cli 0.1.0 ({source})");
+        Ok(fs::write(
+            self.cargo_home.path().join(".crates2.json"),
+            serde_json::json!({"installs": {key: {"bins": ["timeshare"]}}}).to_string(),
+        )?)
+    }
+
+    /// Extra lines that [`PROGRESS_CARGO`] prints before its bar.
+    #[track_caller]
+    pub(crate) fn cargo_prints(&self, text: &str) -> TestResult {
+        Ok(fs::write(self.fake.path().join("lines"), text)?)
+    }
+
+    /// `timeshare <args>` on a pty of `size` columns and rows, with the fakes first on PATH.
+    #[track_caller]
+    pub(crate) fn pty(&self, args: &[&str], size: (u16, u16)) -> TestResult<Pty> {
+        let path = self.fakes_first();
+        Pty::start_command(self.home.path(), size, |dir| {
+            let home = self.home.path();
+            let mut cmd = launch("python3", home, self.state.path(), home, &path);
+            cmd.args(["-I", "-c", SCRIPT])
+                .arg(dir)
+                .arg("pty")
+                .arg(BIN)
+                .args(args)
+                .env("CARGO_HOME", self.cargo_home.path())
+                .env("TERM", "xterm-256color");
+            cmd
+        })
     }
 
     /// What `claude plugin marketplace list --json` prints from now on.

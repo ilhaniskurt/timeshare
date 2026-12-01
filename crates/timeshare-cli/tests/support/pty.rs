@@ -14,6 +14,7 @@ use nix::sys::termios::{Termios, tcgetattr};
 use std::fs;
 use std::num::NonZeroU16;
 use std::os::fd::{AsFd, OwnedFd};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -38,7 +39,7 @@ pub(crate) const ENTER: &[u8] = b"\r";
 /// `<dir>/code` (negative: the signal that ended it) and the CPU time it used, in
 /// milliseconds, to `<dir>/cpu`. In mode `pty-nohup` the binary blocks SIGHUP. In mode
 /// `pty-piped` its stdout is a pipe, not the terminal: the bytes go to `<dir>/stdout`.
-const SCRIPT: &str = r#"
+pub(crate) const SCRIPT: &str = r#"
 import fcntl, os, resource, signal, subprocess, sys, termios, time
 d, mode, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
 parent = os.getpid()
@@ -150,7 +151,23 @@ impl Pty {
         mode: &str,
         args: &[&str],
         env: &[(&str, &str)],
+        size: (u16, u16),
+    ) -> TestResult<Self> {
+        Self::start_command(world.home.path(), size, |dir| {
+            let mut cmd = world.command_with(SCRIPT, mode, args, dir);
+            cmd.env("TERM", "xterm-256color").envs(env.iter().copied());
+            cmd
+        })
+    }
+
+    /// Runs the command that `make` builds on a pty. `make` gets the dir of the wrapper
+    /// (inside `parent`) and returns the call of [`SCRIPT`] with that dir, its mode, the
+    /// binary and its arguments, with the environment and the cwd of the test.
+    #[track_caller]
+    pub(crate) fn start_command(
+        parent: &Path,
         (columns, rows): (u16, u16),
+        make: impl FnOnce(&Path) -> std::process::Command,
     ) -> TestResult<Self> {
         let size = libc::winsize {
             ws_row: rows,
@@ -165,15 +182,14 @@ impl Pty {
             fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         }
         let initial = tcgetattr(&pty.master)?;
-        let dir = TempDir::new_in(world.home.path())?;
-        let mut cmd = world.command_with(SCRIPT, mode, args, dir.path());
-        cmd.env("TERM", "xterm-256color").envs(env.iter().copied());
+        let dir = TempDir::new_in(parent)?;
+        let mut cmd = make(dir.path());
         cmd.stdin(Stdio::from(pty.slave.try_clone()?))
             .stdout(Stdio::from(pty.slave.try_clone()?))
             .stderr(Stdio::from(pty.slave.try_clone()?));
         let started = Instant::now();
         if !cmd.status()?.success() {
-            return Err(format!("{args:?} did not start").into());
+            return Err(format!("{cmd:?} did not start").into());
         }
         let (rows, cols) = size_of(columns, rows)?;
         let term = Arc::new(Mutex::new(Term {
