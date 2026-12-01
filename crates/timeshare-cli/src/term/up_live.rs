@@ -10,7 +10,7 @@
 //! ```
 
 use super::block::INDENT;
-use super::live::{Live, Tick};
+use super::live::{Live, Tick, fit_rows};
 use super::look::Look;
 use super::table::mark;
 use super::{Line, Tone};
@@ -249,7 +249,7 @@ impl Board {
         if rows.is_empty() {
             return vec![waiting(label, tick)];
         }
-        rows_lines(&rows, tick.frame, tick.width, now)
+        rows_fitted(&rows, tick, now)
     }
 }
 
@@ -458,19 +458,26 @@ fn shown_for(cells: &[Cells], room: usize) -> Shown {
 /// The rows of the services in columns, for a terminal `width` columns wide. A row that
 /// starts shows the last line of its log under it, so that the area does not change height
 /// when the first line arrives.
-pub(crate) fn rows_lines(rows: &[Row], frame: usize, width: usize, now: Instant) -> Vec<Line> {
+fn row_groups(rows: &[Row], frame: usize, width: usize, now: Instant) -> Vec<(u8, Vec<Line>)> {
     let cells: Vec<Cells> = rows.iter().map(|r| cells_of(r, frame, now)).collect();
     let shown = shown_for(&cells, width.saturating_sub(INDENT + 1));
     let named = cells.iter().map(|c| c.service.width()).max().unwrap_or(0);
     let state = widths(&cells, |c| &c.state);
     let url = widths(&cells, |c| &c.url);
     let action = widths(&cells, |c| &c.action);
-    let mut lines = Vec::new();
+    let mut groups = Vec::new();
     for (row, c) in rows.iter().zip(cells) {
+        let mut lines = Vec::new();
+        let rank = match row.stage {
+            Stage::Done { .. } => 0,
+            Stage::Pending => 1,
+            Stage::Starting { .. } => 2,
+        };
         let mut line = indent().append(c.mark).text(Tone::Plain, " ");
         line = line.append(padded(c.service, named));
         if let Some(only) = c.only {
             lines.push(line.text(Tone::Plain, GAP).append(only));
+            groups.push((rank, lines));
             continue;
         }
         if shown.state {
@@ -493,8 +500,27 @@ pub(crate) fn rows_lines(rows: &[Row], frame: usize, width: usize, now: Instant)
             }
             lines.push(under);
         }
+        groups.push((rank, lines));
     }
-    lines
+    groups
+}
+
+/// The rows of the services, all of them.
+#[cfg(test)]
+pub(crate) fn rows_lines(rows: &[Row], frame: usize, width: usize, now: Instant) -> Vec<Line> {
+    row_groups(rows, frame, width, now)
+        .into_iter()
+        .flat_map(|(_, lines)| lines)
+        .collect()
+}
+
+/// The rows of the services in at most `max` rows: finished services give way first, then
+/// those that wait, and a dim `+N more` row says how many rows went.
+fn rows_fitted(rows: &[Row], tick: &Tick, now: Instant) -> Vec<Line> {
+    fit_rows(
+        row_groups(rows, tick.frame, tick.width, now),
+        tick.rows.saturating_sub(1),
+    )
 }
 
 /// The last line with text of `lines`.

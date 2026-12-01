@@ -11,7 +11,7 @@
 //! building and back. The probe build of a local checkout and the install are two rows.
 
 use super::block::INDENT;
-use super::live::Live;
+use super::live::{Live, Tick, fit_rows};
 use super::look::Look;
 use super::table::{bar, mark};
 use super::up_live::{clock_text, took_text};
@@ -60,6 +60,11 @@ struct Row {
     name: String,
     /// The row keeps its name while it runs, whatever phase the work is in.
     fixed: bool,
+    /// What the row is called when it ends having done nothing but look: a release that has
+    /// nothing newer downloaded nothing.
+    idle: Option<&'static str>,
+    /// Some phase other than checking was reported.
+    worked: bool,
     step: Step,
 }
 
@@ -124,6 +129,9 @@ impl Steps {
             let mut install = row(Kind::Binary, name);
             // After a probe build the phases of the install repeat it: the row is the install.
             install.fixed = !rows.is_empty();
+            if matches!(binary, BinaryStep::Release) {
+                install.idle = Some("Checking for a newer release");
+            }
             rows.push(install);
         }
         if let Some(name) = plugin_name(plugin) {
@@ -202,6 +210,7 @@ impl Steps {
             close(passed, now);
         }
         let target = &mut inner.rows[at];
+        target.worked |= p.phase != InstallPhase::Checking;
         let (since, old) = match &target.step {
             Step::Active {
                 since,
@@ -216,10 +225,7 @@ impl Steps {
             since,
             phase: p.phase,
             amount: p.amount.or_else(|| same.and_then(|(_, a, _)| *a)),
-            detail: p
-                .detail
-                .clone()
-                .or_else(|| same.and_then(|(_, _, d)| d.clone())),
+            detail: detail_after(p, same.and_then(|(_, _, d)| d.as_deref())),
         };
     }
 
@@ -232,25 +238,51 @@ impl Steps {
     }
 
     /// The lines of the area at tick `frame`, for a terminal `width` columns wide.
+    #[cfg(test)]
     pub(crate) fn lines(&self, frame: usize, width: usize, now: Instant) -> Vec<Line> {
+        self.groups(frame, width, now)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    /// The lines of the area in at most `tick.rows` less one rows: finished steps give way
+    /// first, then the ones that wait, with a dim `+N more` row.
+    pub(crate) fn fitted(&self, tick: &Tick, now: Instant) -> Vec<Line> {
+        let groups = self
+            .groups(tick.frame, tick.width, now)
+            .into_iter()
+            .map(|(rank, line)| (rank, vec![line]))
+            .collect();
+        fit_rows(groups, tick.rows.saturating_sub(1))
+    }
+
+    fn groups(&self, frame: usize, width: usize, now: Instant) -> Vec<(u8, Line)> {
         let inner = locked(&self.inner);
-        let label_w = inner.rows.iter().map(label_width).max().unwrap_or(0);
+        let cols = Cols::of(&inner.rows, width, now);
         inner
             .rows
             .iter()
-            .map(|r| row_line(r, label_w, frame, width, now))
+            .map(|r| {
+                let rank = match r.step {
+                    Step::Done { .. } => 0,
+                    Step::Pending => 1,
+                    Step::Active { .. } => 2,
+                };
+                (rank, row_line(r, &cols, frame, now))
+            })
             .collect()
     }
 
     /// The finished steps as `✔ name  time` lines, for the screen above an error.
     pub(crate) fn done_lines(&self) -> Vec<Line> {
         let inner = locked(&self.inner);
-        let label_w = inner.rows.iter().map(label_width).max().unwrap_or(0);
+        let cols = Cols::of(&inner.rows, usize::MAX, Instant::now());
         inner
             .rows
             .iter()
             .filter(|r| matches!(r.step, Step::Done { took: Some(_) }))
-            .map(|r| row_line(r, label_w, 0, usize::MAX, Instant::now()))
+            .map(|r| row_line(r, &cols, 0, Instant::now()))
             .collect()
     }
 }
@@ -265,11 +297,24 @@ impl InstallObserver for Steps {
     }
 }
 
+/// The detail after report `p` in the phase that had `old`. A bar of cargo names the crates
+/// in flight, which change with each redraw and would alternate with the `Compiling` lines:
+/// once a phase has a detail, a report with an amount does not replace it.
+fn detail_after(p: &InstallProgress, old: Option<&str>) -> Option<String> {
+    match (&p.detail, old) {
+        (Some(_), Some(old)) if p.amount.is_some() => Some(old.to_owned()),
+        (Some(new), _) => Some(new.clone()),
+        (None, old) => old.map(str::to_owned),
+    }
+}
+
 fn row(kind: Kind, name: &str) -> Row {
     Row {
         kind,
         name: name.to_owned(),
         fixed: kind != Kind::Binary,
+        idle: None,
+        worked: false,
         step: Step::Pending,
     }
 }
@@ -281,6 +326,11 @@ fn close(row: &mut Row, now: Instant) {
         Step::Pending => None,
         Step::Done { .. } => return,
     };
+    if let (Some(idle), false) = (row.idle, row.worked) {
+        if took.is_some() {
+            row.name = idle.to_owned();
+        }
+    }
     row.step = Step::Done { took };
 }
 
@@ -303,9 +353,16 @@ fn label_width(row: &Row) -> usize {
     }
 }
 
-fn pad(text: &str, cells: usize) -> String {
-    let room = cells.saturating_sub(text.chars().count());
-    format!("{text}{}", " ".repeat(room))
+/// `text` in exactly `cells` cells: cut with `…` or padded with blanks.
+fn fixed_width(text: &str, cells: usize) -> String {
+    let look = Look {
+        rich: true,
+        color: false,
+        width: cells,
+    };
+    let cut = Line::new().text(Tone::Plain, text).render(&look);
+    let room = cells.saturating_sub(cut.chars().count());
+    format!("{cut}{}", " ".repeat(room))
 }
 
 /// How much was done, as text: `214/331`, `45%`, `3.1/8.4 MB`, `3.1 MB`.
@@ -345,12 +402,88 @@ fn indent() -> Line {
     Line::new().text(Tone::Plain, " ".repeat(INDENT))
 }
 
-fn row_line(row: &Row, label_w: usize, frame: usize, width: usize, now: Instant) -> Line {
+/// The columns that every row shares.
+struct Cols {
+    /// The cells of the label column.
+    label_w: usize,
+    /// The cells that the amount column takes, with the blanks before it; 0 when no row has one.
+    amount_w: usize,
+    /// Whether the time shows on an active row.
+    time: bool,
+    /// The cells that a row may take.
+    room: usize,
+}
+
+/// A label is never shorter than this, so that a step can be told from the next.
+const LABEL_MIN: usize = 8;
+
+impl Cols {
+    fn of(rows: &[Row], width: usize, now: Instant) -> Self {
+        let room = width.saturating_sub(1);
+        let wanted = rows.iter().map(label_width).max().unwrap_or(0);
+        let amount_w = rows
+            .iter()
+            .filter_map(|r| match &r.step {
+                Step::Active {
+                    amount: Some(a), ..
+                } => Some(amount_cells(a)),
+                Step::Active { .. } | Step::Pending | Step::Done { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let time_w = rows
+            .iter()
+            .map(|r| match &r.step {
+                Step::Active { since, .. } => clock_text(now.saturating_duration_since(*since))
+                    .chars()
+                    .count(),
+                Step::Done { took: Some(took) } => took_text(*took).chars().count(),
+                Step::Done { took: None } | Step::Pending => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        let base = INDENT + 2;
+        let amount_part = if amount_w > 0 {
+            GAP.len() + amount_w
+        } else {
+            0
+        };
+        let with_time = room.saturating_sub(base + amount_part + GAP.len() + time_w);
+        // The label gives way before the amount and the time; with no room for both the
+        // time goes first.
+        let (label_w, time) = if with_time >= LABEL_MIN.min(wanted) {
+            (wanted.min(with_time), true)
+        } else {
+            let without = room.saturating_sub(base + amount_part);
+            (wanted.min(without.max(LABEL_MIN)), false)
+        };
+        Self {
+            label_w,
+            amount_w,
+            time,
+            room,
+        }
+    }
+}
+
+/// The cells that `a` takes when it is as far as it goes.
+fn amount_cells(a: &Amount) -> usize {
+    let most = Amount {
+        done: a.total.unwrap_or(a.done),
+        ..*a
+    };
+    amount_text(&most)
+        .chars()
+        .count()
+        .max(amount_text(a).chars().count())
+}
+
+fn row_line(row: &Row, cols: &Cols, frame: usize, now: Instant) -> Line {
     let head = |mark: Line, tone: Tone, label: &str| {
         indent()
             .append(mark)
             .text(Tone::Plain, " ")
-            .text(tone, pad(label, label_w))
+            .text(tone, fixed_width(label, cols.label_w))
     };
     match &row.step {
         Step::Pending => indent()
@@ -374,13 +507,12 @@ fn row_line(row: &Row, label_w: usize, frame: usize, width: usize, now: Instant)
         } => {
             let line = head(mark::spinner(frame), Tone::Plain, &label_of(row));
             let time = clock_text(now.saturating_duration_since(*since));
-            let used = INDENT + 2 + label_w;
             let tail = Tail {
                 amount: amount.as_ref(),
                 detail: detail.as_deref(),
                 time: &time,
             };
-            active_tail(line, used, width, &tail)
+            active_tail(line, INDENT + 2 + cols.label_w, cols, &tail)
         }
     }
 }
@@ -393,35 +525,47 @@ struct Tail<'a> {
     time: &'a str,
 }
 
-/// The rest of an active row after its label: the bar, the amount, the detail and the time.
-/// In a narrow terminal the detail is cut first, then the bar shrinks and goes. The time and
-/// the amount stay.
-fn active_tail(mut line: Line, used: usize, width: usize, tail: &Tail<'_>) -> Line {
+/// The rest of an active row after its label: the bar, the amount, the time, then the
+/// detail. The amount and the time sit at the same place in each frame. When the row is
+/// too narrow the detail goes first, then the bar shrinks and goes, then the time.
+fn active_tail(mut line: Line, used: usize, cols: &Cols, tail: &Tail<'_>) -> Line {
     let Tail {
         amount,
         detail,
         time,
     } = *tail;
-    let room = width.saturating_sub(1);
-    let text = amount.map(amount_text);
-    let fixed = used
-        + GAP.len() * (1 + usize::from(text.is_some()))
-        + time.chars().count()
-        + text.as_ref().map_or(0, |t| t.chars().count());
+    let amount_part = if cols.amount_w > 0 {
+        GAP.len() + cols.amount_w
+    } else {
+        0
+    };
+    let time_part = if cols.time {
+        GAP.len() + time.chars().count()
+    } else {
+        0
+    };
+    let essential = used + amount_part + time_part;
     let bar_of = amount.and_then(|a| a.total.map(|t| (a.done, t)));
     let cells = [BAR, BAR_NARROW]
         .into_iter()
-        .find(|cells| fixed + GAP.len() + cells <= room);
-    let mut taken = fixed;
+        .find(|cells| essential + GAP.len() + cells <= cols.room);
+    let mut taken = essential;
     if let (Some((done, total)), Some(cells)) = (bar_of, cells) {
         line = line.text(Tone::Plain, GAP).append(bar(done, total, cells));
         taken += GAP.len() + cells;
     }
-    if let Some(text) = &text {
-        line = line.text(Tone::Plain, GAP).text(Tone::Plain, text.as_str());
+    if cols.amount_w > 0 {
+        let text = amount.map(amount_text).unwrap_or_default();
+        let pad = cols.amount_w.saturating_sub(text.chars().count());
+        line = line
+            .text(Tone::Plain, GAP)
+            .text(Tone::Plain, format!("{text}{}", " ".repeat(pad)));
+    }
+    if cols.time {
+        line = line.text(Tone::Plain, GAP).text(Tone::Dim, time);
     }
     if let Some(detail) = detail.filter(|d| !d.trim().is_empty()) {
-        let space = room.saturating_sub(taken + GAP.len());
+        let space = cols.room.saturating_sub(taken + GAP.len());
         if space >= DETAIL_MIN {
             let look = Look {
                 rich: true,
@@ -432,7 +576,7 @@ fn active_tail(mut line: Line, used: usize, width: usize, tail: &Tail<'_>) -> Li
             line = line.text(Tone::Plain, GAP).text(Tone::Dim, cut);
         }
     }
-    line.text(Tone::Plain, GAP).text(Tone::Dim, time)
+    line
 }
 
 /// Steps drawn on stderr while this value lives. Dropping it erases them: do it before
@@ -446,7 +590,7 @@ impl Area {
     pub(crate) fn start(look: Look, steps: &Steps) -> Self {
         let steps = steps.clone();
         let live = Live::start(look, Duration::from_millis(120), move |tick| {
-            steps.lines(tick.frame, tick.width, Instant::now())
+            steps.fitted(&tick, Instant::now())
         });
         Self { live }
     }

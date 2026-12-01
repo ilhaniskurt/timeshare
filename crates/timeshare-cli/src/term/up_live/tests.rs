@@ -45,6 +45,7 @@ fn tick(frame: usize, elapsed: Duration, columns: usize) -> Tick {
         frame,
         elapsed,
         width: columns,
+        rows: 24,
     }
 }
 
@@ -392,4 +393,53 @@ fn a_dev_run_line_keeps_the_note_too() {
         Instant::now(),
     );
     assert_eq!(board.rows()[0].note.as_deref(), Some("main"));
+}
+
+fn many(done: usize, starting: usize, pending: usize) -> Board {
+    let start = Instant::now();
+    let board = Board::new();
+    let names: Vec<String> = (0..done + starting + pending)
+        .map(|n| format!("s{n}"))
+        .collect();
+    for (n, service) in names.iter().enumerate() {
+        board.plan(&[(service.clone(), vec![])]);
+        if n < done + starting {
+            board.commit((service, &id(service)), "http://x", "started", start);
+        }
+        if n < done {
+            board.settle(service, ReadinessOutcome::Answered, None, start);
+        }
+    }
+    board
+}
+
+#[test]
+fn a_terminal_that_is_too_short_loses_finished_rows_first_and_says_how_many() {
+    let board = many(3, 1, 2);
+    let now = Instant::now();
+    let rows = |height: usize| -> Vec<String> {
+        let t = Tick {
+            rows: height,
+            ..tick(0, Duration::ZERO, 80)
+        };
+        texts(&rows_fitted(&board.rows(), &t, now), 80)
+    };
+    // 3 done + 1 starting (2 rows) + 2 pending = 7 rows: fits in 8 (a row is kept free).
+    assert_eq!(rows(8).len(), 7);
+    let six = rows(6);
+    assert!(
+        six.iter()
+            .any(|r| r.contains("s3") && r.contains("starting")),
+        "{six:?}"
+    );
+    assert!(
+        six.iter().any(|r| r.contains("s4")) && six.iter().any(|r| r.contains("s5")),
+        "{six:?}"
+    );
+    assert!(!six.iter().any(|r| r.contains("s0")), "{six:?}");
+    assert_eq!(six.last().map(String::as_str), Some("  +3 more"), "{six:?}");
+    let four = rows(4);
+    assert!(four.iter().any(|r| r.contains("starting")), "{four:?}");
+    assert!(four.len() <= 3, "{four:?}");
+    assert!(four.last().is_some_and(|r| r.contains("more")), "{four:?}");
 }

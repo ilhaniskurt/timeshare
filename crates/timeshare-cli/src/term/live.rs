@@ -43,6 +43,8 @@ pub(crate) struct Tick {
     pub elapsed: Duration,
     /// The columns of the terminal now.
     pub width: usize,
+    /// The rows of the terminal now.
+    pub rows: usize,
 }
 
 /// A live area. It owns the bottom of stderr from its start until it is dropped: no other
@@ -205,6 +207,7 @@ fn draw_loop(
                 frame: count,
                 elapsed,
                 width: look.width,
+                rows,
             };
             // A frame that panics ends the area where it is: the panic hook has written
             // below it, and the message must stay whole.
@@ -280,6 +283,42 @@ pub(crate) fn paint(prev: &[usize], lines: &[Line], look: &Look, term_rows: usiz
         bytes.push_str(&Clear(ClearType::FromCursorDown).to_string());
     }
     Painted { bytes, widths }
+}
+
+/// `groups` of lines in at most `max` rows. A group is kept or dropped whole: while they do not
+/// fit, the group of the lowest rank goes first (the first of them), and a dim `+N more` row
+/// at the end says how many rows went. The groups of the highest rank are never dropped, only
+/// cut at `max` rows if they must be.
+pub(crate) fn fit_rows(groups: Vec<(u8, Vec<Line>)>, max: usize) -> Vec<Line> {
+    let total = |g: &[(u8, Vec<Line>)]| g.iter().map(|(_, l)| l.len()).sum::<usize>();
+    let all = total(&groups);
+    if all <= max {
+        return groups.into_iter().flat_map(|(_, l)| l).collect();
+    }
+    let top = groups.iter().map(|(rank, _)| *rank).max().unwrap_or(0);
+    let mut kept: Vec<Option<(u8, Vec<Line>)>> = groups.into_iter().map(Some).collect();
+    // One row is for the `+N more` line.
+    let room = max.saturating_sub(1);
+    let mut left = all;
+    while left > room {
+        let lowest = kept
+            .iter()
+            .enumerate()
+            .filter_map(|(at, g)| g.as_ref().map(|(rank, _)| (*rank, at)))
+            .filter(|(rank, _)| *rank < top)
+            .min();
+        let Some((_, at)) = lowest else { break };
+        if let Some((_, lines)) = kept[at].take() {
+            left -= lines.len();
+        }
+    }
+    let mut out: Vec<Line> = kept.into_iter().flatten().flat_map(|(_, l)| l).collect();
+    out.truncate(room);
+    let hidden = all.saturating_sub(out.len());
+    if max > 0 && hidden > 0 {
+        out.push(Line::new().text(Tone::Dim, format!("  +{hidden} more")));
+    }
+    out
 }
 
 /// Runs `f`; with a rich `look`, a spinner and `label` show under the cursor once it takes

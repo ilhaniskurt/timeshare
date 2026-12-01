@@ -146,7 +146,13 @@ pub(crate) fn cargo_progress(line: &str) -> Option<InstallProgress> {
     if let Some(amount) = fetch_counts(word, rest) {
         return Some(p.amount(amount));
     }
-    Some(if rest.is_empty() { p } else { p.detail(rest) })
+    // `Compiling x v1.0.0 (/path)` is the crate `x`; the version and the path are noise.
+    let detail = if word == "Compiling" {
+        rest.split_whitespace().next().unwrap_or_default()
+    } else {
+        rest
+    };
+    Some(if detail.is_empty() { p } else { p.detail(detail) })
 }
 
 /// True for a line that only redraws a progress bar, such as `Building [==>  ] 5/12: a, b`.
@@ -514,9 +520,9 @@ mod progress_lines {
     fn plain_lines_give_a_phase_and_a_detail() {
         let cases = [
             (
-                "   Compiling foo v1.0.0",
+                "   Compiling foo v1.0.0 (/work/foo)",
                 InstallPhase::Building,
-                Some("foo v1.0.0"),
+                Some("foo"),
             ),
             (
                 "    Updating crates.io index",
