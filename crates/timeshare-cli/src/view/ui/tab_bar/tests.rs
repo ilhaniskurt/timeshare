@@ -1,8 +1,9 @@
 use super::super::support::*;
+use super::label;
 use crate::view::fixtures::*;
 use crate::view::model::{Msg, Snapshot};
 use crossterm::event::KeyCode;
-use ratatui::style::{Color, Modifier};
+use ratatui::style::{Color, Modifier, Style};
 use std::collections::BTreeMap;
 use timeshare_app::testing::TestResult;
 use timeshare_app::usecases::project_view::{ProjectView, Relation, RunState};
@@ -45,13 +46,13 @@ fn marks_and_colors() -> TestResult {
     let (x, y) = *ring.first().ok_or("no view only mark")?;
     assert_eq!(shot.style_at(x, y).fg, Some(Color::Green));
     assert!(
-        shot.style_at(x, y).add_modifier.contains(Modifier::DIM),
-        "dim for view only"
+        !shot.style_at(x, y).add_modifier.contains(Modifier::DIM),
+        "no dim on a mark"
     );
     let (x, y) = shot.find("api@feat-map").ok_or("no foreign tab")?;
-    assert!(shot.style_at(x, y).add_modifier.contains(Modifier::DIM));
-    let (x, y) = shot.find("api ").ok_or("no tab")?;
     assert!(!shot.style_at(x, y).add_modifier.contains(Modifier::DIM));
+    let (x, y) = shot.find("api ").ok_or("no tab")?;
+    assert!(shot.style_at(x, y).add_modifier.contains(Modifier::BOLD));
 
     // A crash while another tab is selected: red mark, a red `!` after the name.
     let mut crashed = marks_view(InstanceState::Crashed);
@@ -219,6 +220,130 @@ fn the_selected_tab_is_reversed() -> TestResult {
             .add_modifier
             .contains(Modifier::REVERSED)
     );
+    Ok(())
+}
+
+/// The style that the whole selected label has.
+fn selected_style() -> Style {
+    Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+}
+
+/// Every cell of the label of tab `index` on row 0 has one style, and it is `selected_style`.
+fn assert_uniform(shot: &Shot, index: usize) -> TestResult {
+    let (columns, _) = shot
+        .hits
+        .cells
+        .iter()
+        .find(|(_, t)| *t == index)
+        .ok_or("the tab has no label")?;
+    assert!(columns.end > columns.start);
+    let first = shot.style_at(columns.start, 0);
+    assert_eq!(first.add_modifier, Modifier::REVERSED | Modifier::BOLD);
+    assert!(matches!(first.fg, None | Some(Color::Reset)), "{first:?}");
+    assert!(matches!(first.bg, None | Some(Color::Reset)), "{first:?}");
+    for x in columns.clone() {
+        assert_eq!(
+            shot.style_at(x, 0),
+            first,
+            "cell {x} of tab {index}: {}",
+            shot.row(0)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_whole_label_of_a_selected_tab_has_one_style() -> TestResult {
+    // started, joined, view only (this and another checkout)
+    for index in 1..=4 {
+        let mut model = model_of(marks_view(InstanceState::Ready), (124, 30));
+        press(
+            &mut model,
+            KeyCode::Char(char::from_digit(index, 10).ok_or("digit")?),
+        );
+        let shot = render(&model, 124, 30)?;
+        assert_uniform(&shot, usize::try_from(index)?)?;
+    }
+    // crashed
+    let mut model = model_of(marks_view(InstanceState::Crashed), (124, 30));
+    press(&mut model, KeyCode::Char('4'));
+    assert_uniform(&render(&model, 124, 30)?, 4)?;
+    // gone
+    let mut model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let mut without = marks_view(InstanceState::Ready);
+    without.worktrees[0]
+        .instances
+        .retain(|r| r.instance.key.service.0 != "web");
+    model.update(Msg::View(Ok(snapshot(without))));
+    press(&mut model, KeyCode::Char('2'));
+    assert_uniform(&render(&model, 124, 30)?, 2)?;
+    // planned, with a run that plans it
+    let mut v = marks_view(InstanceState::Ready);
+    v.worktrees.truncate(1);
+    v.worktrees[0].instances.truncate(1);
+    v.services = vec![svc("api"), svc("web")];
+    v.runs = vec![run(HERE, &["web"], RunState::Running, vec![plan("web")])];
+    let mut model = model_of(v, (124, 30));
+    press(&mut model, KeyCode::Char('2'));
+    assert_uniform(&render(&model, 124, 30)?, 2)?;
+    Ok(())
+}
+
+#[test]
+fn the_pieces_of_a_selected_label_do_not_keep_their_colors() -> TestResult {
+    // A selected tab never has the unread or crash signs; the label draws them the same
+    // way if the model ever kept them, so ask the label itself.
+    let model = model_of(marks_view(InstanceState::Crashed), (124, 30));
+    let mut tab = model.tabs().get(4).ok_or("no tab 4")?.clone();
+    tab.unread = true;
+    tab.crash_unseen = true;
+    let mut model = model;
+    press(&mut model, KeyCode::Char('4'));
+    let label = label(&model, 4, &tab);
+    assert!(label.pieces.iter().any(|p| p.text.contains('!')));
+    assert!(label.pieces.iter().any(|p| p.text.contains('•')));
+    for piece in &label.pieces {
+        assert_eq!(piece.style, selected_style(), "{:?}", piece.text);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tab_that_is_not_selected_has_no_dim_on_a_name_or_a_mark() -> TestResult {
+    let model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let shot = render(&model, 124, 30)?;
+    for needle in ["api@feat-map", "○", "◆", "◇"] {
+        let style = shot.style_of(needle)?;
+        assert!(
+            !style.add_modifier.contains(Modifier::DIM),
+            "{needle}: {}",
+            shot.row(0)
+        );
+    }
+    // Held names are bold, view-only names are normal.
+    assert!(shot.style_of("api ")?.add_modifier.contains(Modifier::BOLD));
+    assert!(
+        !shot
+            .style_of("api@feat-map")?
+            .add_modifier
+            .contains(Modifier::BOLD)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_gap_before_and_after_the_bar_is_the_same() -> TestResult {
+    let model = model_of(marks_view(InstanceState::Ready), (124, 30));
+    let shot = render(&model, 124, 30)?;
+    let row = shot.row(0);
+    let chars: Vec<char> = row.chars().collect();
+    let at = chars.iter().position(|c| *c == '┊').ok_or("no bar")?;
+    let blanks = |range: &mut dyn Iterator<Item = usize>| {
+        range.take_while(|i| chars.get(*i) == Some(&' ')).count()
+    };
+    let before = blanks(&mut (0..at).rev());
+    let after = blanks(&mut (at + 1..chars.len()));
+    assert_eq!(before, after, "{row}");
     Ok(())
 }
 

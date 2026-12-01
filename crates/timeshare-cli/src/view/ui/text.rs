@@ -134,15 +134,9 @@ pub(crate) fn colored(color: Color) -> Style {
     Style::new().fg(color)
 }
 
-/// The style of the mark and the name of an instance: the color of its state, and dim for
-/// a view-only one.
+/// The style of the mark of an instance: the color of its state.
 pub(crate) fn instance_style(row: &InstanceRow, gone: bool) -> Style {
-    let style = colored(state_color(row.instance.state, gone));
-    if row.relation == Relation::ViewOnly {
-        style.add_modifier(Modifier::DIM)
-    } else {
-        style
-    }
+    colored(state_color(row.instance.state, gone))
 }
 
 /// The label of the session that is the caller, when the view has it.

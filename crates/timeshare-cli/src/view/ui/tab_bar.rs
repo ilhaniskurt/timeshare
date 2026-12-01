@@ -5,7 +5,7 @@
 use crate::view::ansi::Piece;
 use crate::view::model::{HitMap, Model, newest_run};
 use crate::view::tabs::Tab;
-use crate::view::ui::text::{self, cells, colored, dim, line_of, piece, plain};
+use crate::view::ui::text::{self, bold, cells, colored, dim, line_of, piece, plain};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -89,9 +89,9 @@ fn label(model: &Model, index: usize, tab: &Tab) -> Label {
             ));
             pieces.push(plain(" "));
             if row.relation == Relation::ViewOnly {
-                dim()
-            } else {
                 Style::default()
+            } else {
+                bold()
             }
         }
         None if tab.service.is_some() => planned_style(model, tab),
@@ -112,7 +112,7 @@ fn label(model: &Model, index: usize, tab: &Tab) -> Label {
     pieces.push(plain(" "));
     if index == model.tabs().selected() {
         for p in &mut pieces {
-            p.style = p.style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+            p.style = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
         }
     }
     Label {
