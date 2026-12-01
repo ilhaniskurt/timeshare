@@ -6,9 +6,9 @@
 //! - `Refresh` is answered by one `View`; at most one is in flight. The snapshot has the
 //!   end offset of the log of every instance of the view (`deps.logs.end_offset`).
 //! - `BeginRun`, `Restart`, `Join`, `LeaveAndQuit` and `LeaveStopAndQuit` are answered by
-//!   one `Done` each. It
-//!   names the action and the target of the effect (`Effect::target`), and the model removes
-//!   exactly that pending entry, so answers may come in any order. `Renew` has no answer.
+//!   one `Done` each. It names the action and the target of the effect (`Effect::target`),
+//!   and the model removes exactly that pending entry, so answers may come in any order.
+//!   `Renew` has no answer.
 //! - `Done { action: Leave, result: Ok(text), .. }` quits, and `farewell` has the text for
 //!   the normal screen.
 

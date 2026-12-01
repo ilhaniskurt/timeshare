@@ -501,7 +501,8 @@ fn leave_and_quit(s: &Shared, stop: bool) -> Result<String, AppError> {
                 owned: true,
                 only: None,
             },
-        )?
+        )
+        .map_err(in_stop)?
     } else {
         DownReport::default()
     };
@@ -509,17 +510,40 @@ fn leave_and_quit(s: &Shared, stop: bool) -> Result<String, AppError> {
     Ok(farewell(s, &stopped))
 }
 
-/// The lines of the leave, then one `stopped <name>` line for each instance stopped, or
+fn in_stop(e: AppError) -> AppError {
+    let led = |m: String| format!("stop: {m}");
+    match e {
+        AppError::Usage(m) => AppError::Usage(led(m)),
+        AppError::Forbidden(m) => AppError::Forbidden(led(m)),
+        AppError::NoIdentity(m) => AppError::NoIdentity(led(m)),
+        AppError::NotFound(m) => AppError::NotFound(led(m)),
+        AppError::Busy(m) => AppError::Busy(led(m)),
+        AppError::Internal(m) => AppError::Internal(led(m)),
+        AppError::UnknownInstall(m) => AppError::UnknownInstall(led(m)),
+        AppError::NeedsYes(m) => AppError::NeedsYes(led(m)),
+        AppError::SourceConflict(m) => AppError::SourceConflict(led(m)),
+        e @ (AppError::Config(_)
+        | AppError::Unresolved { .. }
+        | AppError::Capacity { .. }
+        | AppError::TakeRefused { .. }
+        | AppError::Readiness { .. }
+        | AppError::AgentSession { .. }
+        | AppError::Cancelled
+        | AppError::StateSchema { .. }
+        | AppError::External { .. }) => e,
+    }
+}
+
+/// The lines of the leave, then one `stopped <service>` line for each instance stopped, or
 /// "nothing to leave" when there are none; then one `  warning: …` line for each warning of
 /// the stop.
 fn farewell(s: &Shared, stopped: &DownReport) -> String {
     let mut lines = left_lines(s);
-    let known = s.known();
     lines.extend(
         stopped
             .stopped
             .iter()
-            .map(|t| format!("stopped {}", known.name_of(&t.instance))),
+            .map(|t| format!("stopped {}", t.service.0)),
     );
     if lines.is_empty() {
         lines.push("nothing to leave".to_owned());

@@ -4,13 +4,16 @@ use crate::view::fixtures::FakeLog;
 use crate::view::history::{Dir, LogPos};
 use crate::view::log_pane::{Anchor, Held, PageRequest, SearchRequest};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use timeshare_app::config::{ProjectConfig, ServiceConfig};
 use timeshare_app::ports::config::{ConfigError, ConfigLoader, LoadedConfig};
 use timeshare_app::ports::dev_runs::DevRunStore;
 use timeshare_app::ports::git::CheckoutInfo;
-use timeshare_app::ports::session::{CallerIdentity, IdSourceKind};
+use timeshare_app::ports::session::{
+    CallerHint, CallerIdentity, IdSourceKind, IdentityError, SessionResolver,
+};
 use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{self, TestResult, World, dev_run, expect_err};
 use timeshare_domain::claim::Claim;
@@ -718,6 +721,58 @@ fn leave_stop_and_quit_keeps_an_instance_an_agent_holds() -> TestResult {
     Ok(())
 }
 
+/// A session resolver that, when armed, fails the caller of the next human-only use case
+/// (`human_caller` asks for the agent environment first, then resolves). The leave does
+/// not ask for the environment, so the stop of `X` is the first to fail.
+struct RefusesTheStop {
+    inner: Arc<dyn SessionResolver>,
+    armed: AtomicBool,
+    fail_next: AtomicBool,
+}
+
+impl SessionResolver for RefusesTheStop {
+    fn resolve(&self, hint: &CallerHint) -> Result<CallerIdentity, IdentityError> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(IdentityError::NotFound("no caller".into()));
+        }
+        self.inner.resolve(hint)
+    }
+    fn agent_session_detected(&self) -> bool {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.fail_next.store(true, Ordering::SeqCst);
+        }
+        self.inner.agent_session_detected()
+    }
+}
+
+#[test]
+fn a_stop_that_fails_after_a_good_leave_names_the_stop_and_keeps_the_left_lines() -> TestResult {
+    let world = world();
+    let web = supervised(&world, held_web(&world)?, 1000, human())?;
+    let mut deps = world.deps();
+    let sessions = Arc::new(RefusesTheStop {
+        inner: Arc::clone(&deps.sessions),
+        armed: AtomicBool::new(false),
+        fail_next: AtomicBool::new(false),
+    });
+    deps.sessions = Arc::<RefusesTheStop>::clone(&sessions);
+    let (worker, mut probe) = start(deps);
+    first_view(&worker, &mut probe)?;
+    sessions.armed.store(true, Ordering::SeqCst);
+
+    worker.run(Effect::LeaveStopAndQuit);
+    let e = expect_err(leave_done(&mut probe)?)?;
+
+    assert_eq!(e, AppError::NoIdentity("stop: no caller".into()));
+    let stored = world.stored(&web.id)?;
+    assert_eq!(stored.state, InstanceState::Ready);
+    assert!(!stored.held_by(&human()), "the leave was done");
+    // The retry stops web, and its answer names what the first leave left too.
+    worker.run(Effect::LeaveStopAndQuit);
+    assert_eq!(leave_done(&mut probe)??, "left web\nstopped web");
+    Ok(())
+}
+
 /// A config loader that waits, when told, before it answers: an action that is in flight.
 struct Blocking {
     inner: Arc<dyn ConfigLoader>,
@@ -920,7 +975,7 @@ fn after_a_failed_leave_new_actions_start_again() -> TestResult {
 /// A dev run store that panics once when the runs are listed (a cancel reads them).
 struct PanicsOnce {
     inner: Arc<dyn DevRunStore>,
-    armed: std::sync::atomic::AtomicBool,
+    armed: AtomicBool,
 }
 
 impl DevRunStore for PanicsOnce {
@@ -931,7 +986,7 @@ impl DevRunStore for PanicsOnce {
         self.inner.get(p, id)
     }
     fn list(&self, p: &ProjectId) -> Result<Vec<DevRunRecord>, StoreError> {
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if self.armed.swap(false, Ordering::SeqCst) {
             std::panic::resume_unwind(Box::new("the store blew up"));
         }
         self.inner.list(p)
@@ -957,12 +1012,12 @@ fn a_panic_in_a_leave_opens_the_gate_again() -> TestResult {
     let mut deps = world.deps();
     let store = Arc::new(PanicsOnce {
         inner: Arc::clone(&deps.dev_runs),
-        armed: std::sync::atomic::AtomicBool::new(false),
+        armed: AtomicBool::new(false),
     });
     deps.dev_runs = Arc::<PanicsOnce>::clone(&store);
     let (worker, mut probe) = start(deps);
     first_view(&worker, &mut probe)?;
-    store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    store.armed.store(true, Ordering::SeqCst);
 
     worker.run(Effect::LeaveAndQuit);
     let e = expect_err(leave_done(&mut probe)?)?;
@@ -1007,7 +1062,7 @@ fn a_second_pass_that_fails_keeps_what_the_first_one_left_for_the_next_answer() 
     assert!(s.gate.enter(Action::BeginRun));
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let failing_second = || {
-        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
             s.gate.exit(Action::BeginRun);
             Ok(vec![InstanceId("demo.web.1.0".into())])
         } else {
@@ -1035,18 +1090,25 @@ fn the_farewell_lists_the_left_then_the_stopped_then_the_warnings() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(web.clone());
+    // api was not in the last view: its line still names the service, not the id.
     let report = DownReport {
-        stopped: vec![timeshare_app::usecases::dev::DownTarget {
-            service: ServiceName("web".into()),
-            instance: web,
-        }],
+        stopped: vec![
+            timeshare_app::usecases::dev::DownTarget {
+                service: ServiceName("web".into()),
+                instance: web,
+            },
+            timeshare_app::usecases::dev::DownTarget {
+                service: ServiceName("api".into()),
+                instance: InstanceId("demo.api.1.0".into()),
+            },
+        ],
         warnings: vec!["could not notify".into()],
         ..DownReport::default()
     };
 
     assert_eq!(
         farewell(&s, &report),
-        "left web\nstopped web\n  warning: could not notify"
+        "left web\nstopped web\nstopped api\n  warning: could not notify"
     );
 }
 
