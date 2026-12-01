@@ -10,6 +10,7 @@ use timeshare_app::usecases::dev_run::ProfileView;
 use timeshare_app::usecases::project_view::{ProjectView, Relation, RunState};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunStep};
 use timeshare_domain::event::EventKind;
+use timeshare_domain::instance::{InstanceState, StopReason};
 use timeshare_domain::resolution::Mode as ResolveMode;
 use timeshare_domain::session::{Activity, HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
@@ -153,8 +154,7 @@ fn the_header_has_the_project_in_bold_and_the_path_dim() -> TestResult {
 #[test]
 fn the_mark_of_a_row_has_the_color_of_the_state() -> TestResult {
     let mut v = spec_view();
-    v.worktrees[0].instances[1].instance.state =
-        timeshare_domain::instance::InstanceState::Starting;
+    v.worktrees[0].instances[1].instance.state = InstanceState::Starting;
     let model = model_of(v, (124, 32));
     let shot = render(&model, 124, 32)?;
     let (x, y) = shot.find("◇").ok_or("no mark")?;
@@ -459,13 +459,7 @@ fn a_view_with_a_second_instance_shows_its_ordinal() -> TestResult {
         &["web"],
         [
             ready("web", HERE, Relation::Started),
-            row_at(
-                "web",
-                HERE,
-                1,
-                Relation::ViewOnly,
-                timeshare_domain::instance::InstanceState::Ready,
-            ),
+            row_at("web", HERE, 1, Relation::ViewOnly, InstanceState::Ready),
         ],
         Vec::new(),
     );
@@ -507,7 +501,7 @@ fn an_event_of_another_checkout_names_it_and_the_kinds_have_words() -> TestResul
         ),
         (
             EventKind::Stopped {
-                reason: timeshare_domain::instance::StopReason::LingerEnded,
+                reason: StopReason::LingerEnded,
             },
             "stopped (linger ended)",
         ),
@@ -527,8 +521,28 @@ fn an_event_of_another_checkout_names_it_and_the_kinds_have_words() -> TestResul
     for (_, words) in kinds {
         assert!(shot.has(words), "{words}\n{}", shot.text());
     }
-    let row = shot.row(body_row(&shot, "web@feat-map")?);
-    assert!(row.contains("started"), "{}", shot.text());
+    let row = shot.row(body_row(&shot, "@feat-map")?);
+    assert!(
+        row.contains("web") && row.contains("started"),
+        "{}",
+        shot.text()
+    );
+    assert!(!shot.has("web@feat-map") || shot.row(0).contains("web@feat-map"));
+    let (x, y) = shot
+        .find_all("@feat-map")
+        .into_iter()
+        .find(|(_, y)| *y >= 2)
+        .ok_or("no suffix")?;
+    assert!(
+        shot.style_at(x, y).add_modifier.contains(Modifier::DIM),
+        "the checkout is a dim suffix\n{}",
+        shot.text()
+    );
+    let started = shot.row(y);
+    assert!(
+        started.find("started") < started.find("@feat-map"),
+        "the suffix follows the message: {started}"
+    );
     Ok(())
 }
 
@@ -539,7 +553,7 @@ fn a_run_whose_starter_died_is_red() -> TestResult {
     let model = model_of(v, (124, 32));
     let shot = render(&model, 124, 32)?;
     assert_eq!(
-        shot.style_of("lost its starter")?.fg,
+        shot.style_of("lost starter")?.fg,
         Some(Color::Red),
         "{}",
         shot.text()
@@ -552,8 +566,7 @@ fn the_state_column_keeps_its_width_when_a_state_changes() -> TestResult {
     let mut v = spec_view();
     let ready_model = model_of(v.clone(), (124, 32));
     let ready = render(&ready_model, 124, 32)?;
-    v.worktrees[0].instances[0].instance.state =
-        timeshare_domain::instance::InstanceState::Starting;
+    v.worktrees[0].instances[0].instance.state = InstanceState::Starting;
     let starting_model = model_of(v, (124, 32));
     let starting = render(&starting_model, 124, 32)?;
     let url = ready.find("https://localhost:7078");
@@ -618,13 +631,17 @@ fn an_event_of_a_gone_instance_keeps_its_checkout_only_when_a_tab_knows_it() -> 
     without.events = vec![e];
     model.update(Msg::View(Ok(snapshot(without.clone()))));
     let shot = render(&model, 124, 32)?;
-    let row = shot.row(body_row(&shot, "web@feat-map")?);
-    assert!(row.contains("started"), "a tab knows it\n{}", shot.text());
+    let row = shot.row(body_row(&shot, "@feat-map")?);
+    assert!(
+        row.contains("web") && row.contains("started"),
+        "a tab knows it\n{}",
+        shot.text()
+    );
     // No tab knows an instance that was never seen: no guess.
     let fresh = model_of(without, (124, 32));
     let shot = render(&fresh, 124, 32)?;
     let row = shot.row(body_row(&shot, "started")?);
-    assert!(row.contains("web") && !shot.has("web@"), "{}", shot.text());
+    assert!(row.contains("web") && !shot.has("@feat"), "{}", shot.text());
     Ok(())
 }
 
@@ -780,18 +797,18 @@ fn every_box_has_the_same_columns_at_every_width() -> TestResult {
         let a = column(&shot, &["service ", "you@pts/3", "default ", "27m ago"])?;
         let b = column(&shot, &["state", "kind", "running"])?;
         assert!(b > a, "{width}");
-        // The services of the events are in B too.
-        let events = shot
-            .find_all("worker@feat-worker")
-            .into_iter()
-            .filter(|(_, y)| *y >= 3)
-            .map(|(x, _)| x)
-            .collect::<Vec<_>>();
-        assert!(
-            events.iter().all(|x| *x == b),
-            "{events:?} {b}\n{}",
-            shot.text()
-        );
+        // The services of the events are in B too, and only the service.
+        let mut services = 0;
+        for row in shot.rows().iter().filter(|r| r.contains(" ago ")) {
+            let from: String = row.chars().skip(usize::from(b)).collect();
+            let word: String = from.chars().take_while(|c| *c != ' ').collect();
+            assert!(
+                ["api", "web", "worker"].contains(&word.as_str()),
+                "{width}: {row}"
+            );
+            services += 1;
+        }
+        assert_eq!(services, 10, "{width}\n{}", shot.text());
         // C, from 110 columns: url, activity, the steps of a run and the text of an event.
         let spans = column(&shot, &["api queued", "crashed,"])?;
         if width >= 110 {
@@ -1001,7 +1018,7 @@ fn no_name_or_state_of_home_is_dim_and_held_names_are_bold() -> TestResult {
         "api ",
         "web ",
         "ready",
-        "crashed (exit 137)",
+        "crashed (137)",
         "s-cb87",
         "you@pts/3",
     ] {
@@ -1123,4 +1140,93 @@ fn home_lines_fit_every_width_and_the_boxes_close_at_the_same_column() {
             assert_lines_fit(&model_of(view, (width, 40)), width);
         }
     }
+}
+
+#[test]
+fn an_event_names_another_checkout_in_a_dim_suffix_and_only_then() -> TestResult {
+    let model = model_of(busy_view(), (124, 60));
+    let shot = render(&model, 124, 60)?;
+    let rows = shot.rows();
+    let crashed = rows
+        .iter()
+        .find(|r| r.contains("crashed, exit 137"))
+        .ok_or("no crashed event")?;
+    assert!(
+        crashed.contains("crashed, exit 137  @feat-worker"),
+        "{crashed}"
+    );
+    // Three events of the worktree, none of this checkout.
+    assert_eq!(shot.count("@feat-worker"), 3 + 1 + 1, "{}", shot.text());
+    assert!(!shot.has("@main"), "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn home_says_crashed_with_the_code_in_short_and_stopped_without_the_reason() -> TestResult {
+    let model = model_of(busy_view(), (124, 60));
+    let shot = render(&model, 124, 60)?;
+    assert!(shot.has("crashed (137)"), "{}", shot.text());
+    assert!(!shot.has("(exit"), "{}", shot.text());
+    let mut v = busy_view();
+    v.events.clear();
+    v.worktrees[1].instances[1].instance.exit_code = None;
+    v.worktrees[0].instances[1].instance.state = InstanceState::Stopped {
+        reason: StopReason::LingerEnded,
+    };
+    let model = model_of(v, (124, 60));
+    let shot = render(&model, 124, 60)?;
+    let rows = shot.rows();
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("worker") && r.contains("crashed") && !r.contains('(')),
+        "{}",
+        shot.text()
+    );
+    let stopped = rows
+        .iter()
+        .find(|r| r.contains("stopped"))
+        .ok_or("no stopped state")?;
+    assert!(
+        !stopped.contains("linger") && !stopped.contains('('),
+        "{stopped}"
+    );
+    // The panel keeps the long words.
+    let mut model = model_of(busy_view(), (124, 40));
+    open(&mut model, 5, &FakeLog::numbered(3));
+    assert!(render(&model, 124, 40)?.has("crashed (exit 137)"));
+    Ok(())
+}
+
+/// `busy_view` with an event whose service has a long name.
+fn long_event_view() -> ProjectView {
+    let mut v = busy_view();
+    v.events[0].service = svc(&"s".repeat(40));
+    v
+}
+
+#[test]
+fn the_state_column_is_14_cells_at_most_from_110_columns_and_16_below() -> TestResult {
+    for (width, most) in [(190_u16, 14_u16), (124, 14), (110, 14), (100, 16), (80, 16)] {
+        let model = model_of(long_event_view(), (width, 60));
+        let shot = render(&model, width, 60)?;
+        let b = column(&shot, &["state", "kind"])?;
+        let next = if width >= 110 {
+            column(&shot, &["url", "activity"])?
+        } else {
+            column(&shot, &["started by  ", "time left"])?
+        };
+        assert_eq!(next - b, most + 3, "{width}\n{}", shot.text());
+        let service = shot
+            .rows()
+            .into_iter()
+            .find(|r| r.contains("sssss"))
+            .ok_or("no long service")?;
+        assert!(service.contains('…'), "{width}: {service}");
+    }
+    // With short words the column is as wide as its longest cell: `crashed (137)`.
+    let model = model_of(busy_view(), (124, 60));
+    let shot = render(&model, 124, 60)?;
+    let b = column(&shot, &["state", "kind"])?;
+    assert_eq!(column(&shot, &["url", "activity"])? - b, 13 + 3);
+    Ok(())
 }

@@ -21,7 +21,7 @@ use timeshare_app::usecases::project_view::{
 };
 use timeshare_domain::dev_run::{DevRunFailure, DevRunStep};
 use timeshare_domain::event::{Event, EventKind};
-use timeshare_domain::instance::ReadinessOutcome;
+use timeshare_domain::instance::{InstanceState, ReadinessOutcome};
 use timeshare_domain::session::{Activity, HolderKind, Liveness};
 
 /// How many failed dev runs Home lists.
@@ -164,7 +164,7 @@ fn run_profile(view: &ProjectView, run: &RunRow) -> Vec<Piece> {
 fn run_row(view: &ProjectView, run: &RunRow) -> Row {
     let (word, color) = match run.state {
         RunState::Running => ("running", Color::Yellow),
-        RunState::Dead | RunState::Ended => ("lost its starter", Color::Red),
+        RunState::Dead | RunState::Ended => ("lost starter", Color::Red),
     };
     let latest = run.record.latest();
     let steps: Vec<String> = run
@@ -287,7 +287,7 @@ fn instance_row(model: &Model, view: &ProjectView, row: &InstanceRow, digits: us
     } else {
         bold()
     };
-    let state = state_word(row.instance.state, row.instance.exit_code);
+    let state = state_cell(row.instance.state, row.instance.exit_code);
     Row::Table {
         lead: vec![
             plain(format!("{number} ")),
@@ -302,6 +302,20 @@ fn instance_row(model: &Model, view: &ProjectView, row: &InstanceRow, digits: us
             e: held_by(row),
         },
         header: false,
+    }
+}
+
+/// The state in the room of column B: `crashed (137)`, `stopped` without its reason.
+fn state_cell(state: InstanceState, exit_code: Option<i32>) -> String {
+    match state {
+        InstanceState::Crashed => {
+            exit_code.map_or_else(|| "crashed".to_owned(), |code| format!("crashed ({code})"))
+        }
+        InstanceState::Stopped { .. } => "stopped".to_owned(),
+        InstanceState::Starting
+        | InstanceState::Ready
+        | InstanceState::Restarting
+        | InstanceState::Stopping { .. } => state_word(state, exit_code),
     }
 }
 
@@ -436,25 +450,29 @@ fn events(model: &Model, view: &ProjectView) -> Section {
         .events
         .iter()
         .map(|e| {
+            let mut text = vec![plain(event_text(model, e))];
+            if let Some(place) = event_place(model, view, e) {
+                text.push(piece(format!("  @{place}"), dim()));
+            }
             span_row(
                 vec![piece(ago(model.now().since(e.at)), dim())],
-                vec![plain(event_name(model, view, e))],
-                vec![plain(event_text(model, e))],
+                vec![plain(e.service.0.clone())],
+                text,
             )
         })
         .collect();
     titled("recent events", rows)
 }
 
-/// The service, with the checkout when the instance runs in another one. An instance that
-/// is not in the view any more is placed by the tab that kept its last row; with none, the
-/// checkout is not guessed.
-fn event_name(model: &Model, view: &ProjectView, e: &Event) -> String {
+/// The checkout when the instance runs in another one than this. An instance that is not in
+/// the view any more is placed by the tab that kept its last row; with none, the checkout is
+/// not guessed.
+fn event_place(model: &Model, view: &ProjectView, e: &Event) -> Option<String> {
     let in_view = view
         .worktrees
         .iter()
         .find(|w| w.instances.iter().any(|i| i.instance.id == e.instance));
-    let place = match in_view {
+    match in_view {
         Some(w) => (!w.is_here).then(|| {
             w.branch
                 .clone()
@@ -473,10 +491,6 @@ fn event_name(model: &Model, view: &ProjectView, e: &Event) -> String {
                     .clone()
                     .unwrap_or_else(|| r.instance.key.checkout.display().to_string())
             }),
-    };
-    match place {
-        Some(place) => format!("{}@{place}", e.service.0),
-        None => e.service.0.clone(),
     }
 }
 

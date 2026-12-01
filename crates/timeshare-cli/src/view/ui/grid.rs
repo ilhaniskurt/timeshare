@@ -9,9 +9,11 @@ use crate::view::ui::text::{cells, clip, dim, hanging, line_of, piece, plain};
 use ratatui::text::Line;
 
 const GAP: usize = 3;
-/// The least and the most cells of the columns A, B, C and D.
+/// The least and the most cells of the columns A, B, C and D (B: see `B_SHARED_MAX`).
 const A: (usize, usize) = (10, 24);
-const B: (usize, usize) = (8, 20);
+const B: (usize, usize) = (8, 14);
+/// The most cells of B when the activity shares it with the kind.
+const B_SHARED_MAX: usize = 16;
 const C: (usize, usize) = (8, 34);
 const D: (usize, usize) = (10, 18);
 /// The least width of the last column.
@@ -141,12 +143,13 @@ impl Grid {
             .iter()
             .flat_map(|s| &s.rows)
             .for_each(|row| widest.see(row));
+        let mode = Mode::of(limit);
         let mut grid = Self {
-            mode: Mode::of(limit),
+            mode,
             content: usize::from(limit).saturating_sub(2 * INDENT),
             lead: widest.lead.max(LEAD_MIN),
             a: widest.a.clamp(A.0, A.1),
-            b: widest.b.clamp(B.0, B.1),
+            b: widest.b.clamp(B.0, if mode.c { B.1 } else { B_SHARED_MAX }),
             c: widest.c.clamp(C.0, C.1),
             d: widest.d.clamp(D.0, D.1),
         };
