@@ -156,3 +156,15 @@ fn every_row_fits_at_40_80_and_120() {
         );
     }
 }
+
+#[test]
+fn a_binary_that_update_refuses_to_replace_is_a_failed_row() {
+    let mut c = check();
+    c.plan.binary = BinaryStep::Refuse("cannot tell how it was installed".into());
+    let out = text(&check_block(&c), 100);
+    assert!(out.starts_with("  ✖ binary"), "{out}");
+    assert!(
+        out.contains("update: refused: cannot tell how it was installed"),
+        "{out}"
+    );
+}

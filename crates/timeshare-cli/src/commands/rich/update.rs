@@ -10,7 +10,7 @@ use crate::term::table::mark;
 use crate::term::{Line, Tone};
 use timeshare_app::usecases::setup::describe_source;
 use timeshare_app::usecases::update::{UpdateCheck, UpdateReport};
-use timeshare_domain::install::{HarnessStatus, PluginStep, SchemaCheck};
+use timeshare_domain::install::{BinaryStep, HarnessStatus, PluginStep, SchemaCheck};
 
 /// The width of the label of a part, and the blanks in front of what is under it.
 const KEY: usize = 9;
@@ -28,9 +28,14 @@ fn part(block: &mut Block, mark: Line, name: &str, now: Line, update: Option<Str
 /// The parts of the install and what `update` would do to each.
 pub(crate) fn check_block(check: &UpdateCheck) -> Block {
     let mut block = Block::new();
+    let binary_mark = if matches!(check.plan.binary, BinaryStep::Refuse(_)) {
+        mark::fail()
+    } else {
+        mark::ok()
+    };
     part(
         &mut block,
-        mark::ok(),
+        binary_mark,
         "binary",
         plain(&check.install_line).append(dim(format!("   {}", check.version))),
         Some(binary_action(&check.plan.binary)),
