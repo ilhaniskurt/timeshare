@@ -263,7 +263,7 @@ impl fmt::Display for AppError {
             ),
             Self::AgentSession { instead } => write!(
                 f,
-                "`dev` and `view` cannot run inside an agent session; use `timeshare {instead}`"
+                "this command is for humans; in an agent session use `timeshare {instead}`"
             ),
         }
     }
@@ -458,7 +458,7 @@ mod tests {
         );
         assert_eq!(
             AppError::AgentSession { instead: "up" }.to_string(),
-            "`dev` and `view` cannot run inside an agent session; use `timeshare up`"
+            "this command is for humans; in an agent session use `timeshare up`"
         );
     }
 

@@ -223,7 +223,8 @@ fn down_one(
     request_stop(deps, &mut inst, StopReason::Requested).map(Down::Stopped)
 }
 
-/// The caller of a command that only a human may run (`dev` commands, `join_instance`).
+/// The caller of a command that only a human may run (`dev` commands, `join_instance`,
+/// `stop_many`).
 /// An agent session, or a caller that is not a human, is refused with `AgentSession` and
 /// `instead`, the command an agent uses. The environment check comes first, so nothing else
 /// is read. Only a `label` (`--as`) reaches the resolver: a session id in the hint would

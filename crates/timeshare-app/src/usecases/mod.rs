@@ -25,6 +25,7 @@ mod scene;
 pub mod session_hooks;
 pub mod setup;
 pub mod stop;
+pub mod stop_many;
 pub mod supervise;
 pub mod sweep;
 pub mod take;
