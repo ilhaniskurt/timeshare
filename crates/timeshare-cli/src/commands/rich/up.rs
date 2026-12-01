@@ -33,7 +33,7 @@ pub(crate) fn summary(v: &UpView, look: &Look, took: &Took) -> String {
 
 /// The rows of the services. What a narrow terminal drops (the time, the state word, the
 /// action, a URL that does not fit beside the name) moves to the dim row under the service,
-/// or goes: the time goes first of the ones that stay on the row.
+/// or goes; the time is the last to go.
 pub(crate) fn block_with(services: &[ServiceView], look: &Look, took: &Took) -> Block {
     let mut block = Block::new();
     let room = look.width.saturating_sub(INDENT);
