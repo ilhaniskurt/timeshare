@@ -59,6 +59,12 @@ timeshare update          # update the binary and the plugin from where they cam
 timeshare update --check  # show what would change, change nothing
 ```
 
+With a binary that cargo built from a local checkout, `update` builds what is checked out
+there now, with uncommitted changes, and does not pull. It leaves out the binary when the
+installed commit is the one checked out and nothing is uncommitted, and the plugin when its
+files are the same; `--force` installs both again. `update --check` and `doctor` show the
+branch and commit, and the installed commit when it is another.
+
 `update` asks first (`--yes` skips the question). `--binary-only` and `--plugin-only` limit
 it to one part. It updates through the source the binary was installed from: a release
 (the installer above), crates.io (`cargo install timeshare-cli`), `cargo install --path`, or
@@ -187,7 +193,7 @@ instance shows as "repeat ups" and is left out of the share rate.
 | `timeshare init` | Write a commented `timeshare.toml` template |
 | `timeshare schema` | Print the JSON schema |
 | `timeshare setup cc [--yes] [--force] [--remove\|--status]` | Install the Claude Code plugin (asks first) |
-| `timeshare update [--check] [--binary-only\|--plugin-only] [--yes]` | Update the binary and the plugin from the install source (asks first) |
+| `timeshare update [--check] [--binary-only\|--plugin-only] [--force] [--yes]` | Update the binary and the plugin from the install source (asks first) |
 | `timeshare mcp` | Run the stdio MCP server (Claude Code starts it) |
 | `timeshare dev up [profile]` | Start or join a profile's services as a human holder: prints one line for each step as it happens; with a terminal on stderr it draws live rows there instead, and with a terminal on stdout too it ends with a summary (a stdout that is not a terminal still gets the lines) and returns when all are ready (humans only; needs no terminal). Ctrl+C ends only the wait, and the start goes on |
 | `timeshare dev down [profile\|--all]` | Cancel an unfinished `dev up`, leave the services of a profile (or all of yours), and stop those that no live holder keeps. Prints `cancelled N launches` when it cancelled one, then one line for each service: stopped, or kept and for whom, then one line for each dependency outside the profile that you still hold. `--json` adds `cancelled` (run ids) and `still_held` (service names) |

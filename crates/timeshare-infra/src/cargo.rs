@@ -305,6 +305,7 @@ fn path_checkout(step: &BinaryStep) -> Result<&Path, InstallError> {
         BinaryStep::CargoGit { .. }
         | BinaryStep::CratesIo
         | BinaryStep::Release
+        | BinaryStep::Current
         | BinaryStep::Skip
         | BinaryStep::Refuse(_) => Err(unsupported("path", step)),
     }
@@ -316,6 +317,7 @@ fn git_url(step: &BinaryStep) -> Result<&str, InstallError> {
         BinaryStep::CargoPath { .. }
         | BinaryStep::CratesIo
         | BinaryStep::Release
+        | BinaryStep::Current
         | BinaryStep::Skip
         | BinaryStep::Refuse(_) => Err(unsupported("git", step)),
     }
@@ -327,6 +329,7 @@ fn crates_io(step: &BinaryStep) -> Result<(), InstallError> {
         BinaryStep::CargoPath { .. }
         | BinaryStep::CargoGit { .. }
         | BinaryStep::Release
+        | BinaryStep::Current
         | BinaryStep::Skip
         | BinaryStep::Refuse(_) => Err(unsupported("crates.io", step)),
     }

@@ -17,6 +17,8 @@ fn check() -> UpdateCheck {
             plugin: PluginStep::Skip,
         },
         install_line: "local checkout (58a4870)".into(),
+        checkout: None,
+        build: crate::build_info(),
         version: "0.1.0".into(),
         harness: None,
         harness_error: None,

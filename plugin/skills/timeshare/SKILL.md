@@ -68,7 +68,8 @@ Other sessions, and the user, depend on the instances you see.
 
 `timeshare setup cc` installs the Claude Code plugin. `timeshare update` updates the
 binary and the plugin from the source the binary came from (`--check` only reports,
-`--binary-only` and `--plugin-only` limit it). They change the user's Claude Code config
+`--binary-only` and `--plugin-only` limit it, `--force` installs again what a local
+checkout install has already). They change the user's Claude Code config
 or binary, so run `timeshare setup` and `timeshare update` only when the user asks. Never
 run them on your own because a version looks old. Without a terminal they exit 22
 (`needs_yes`) and change nothing; in an agent session pass `--yes`, and only after the

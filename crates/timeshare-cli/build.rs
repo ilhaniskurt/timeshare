@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// What a build of the workspace reads, relative to this crate.
+const SOURCES: [&str; 3] = ["../../crates", "../../Cargo.toml", "../../Cargo.lock"];
+
 // The names of `timeshare_domain::install::BuildKind`; a build script cannot use the crate.
 const KINDS: [&str; 4] = ["local", "cargo-git", "crates-io", "release"];
 
@@ -22,17 +25,18 @@ fn main() {
         git(&manifest, &["rev-parse", "--short=7", "HEAD"])
     }
     .unwrap_or_default();
-    // Untracked files do not count: dist writes `dist-manifest.json` and cargo writes
-    // `.cargo-ok` into the checkout before the build. A release or crates.io build is never
-    // dirty.
-    let tracked_changes = || {
-        git(
-            &manifest,
-            &["status", "--porcelain", "--untracked-files=no"],
-        )
-        .is_some_and(|s| !s.is_empty())
+    // Only what goes into the build counts, as in `watch_sources`: another change would stay
+    // in the binary after it is gone from the tree. `update` trusts a clean local build to be
+    // the commit, so an untracked source counts there. Cargo writes `.cargo-ok` into its
+    // own checkouts. A release or crates.io build is never dirty.
+    let untracked = if kind == "local" { "normal" } else { "no" };
+    let changes = || {
+        let untracked = format!("--untracked-files={untracked}");
+        let mut args = vec!["status", "--porcelain", untracked.as_str(), "--"];
+        args.extend(SOURCES);
+        git(&manifest, &args).is_some_and(|s| !s.is_empty())
     };
-    let dirty = kind != "release" && !packaged && tracked_changes();
+    let dirty = kind != "release" && !packaged && changes();
     println!("cargo:rustc-env=TIMESHARE_BUILD_SHA={sha}");
     println!("cargo:rustc-env=TIMESHARE_BUILD_DIRTY={}", u8::from(dirty));
     watch_head(&manifest);
@@ -112,7 +116,7 @@ fn watch_head(manifest: &Path) {
 /// Rebuild when a workspace source changes, so `dirty` follows uncommitted edits. Cargo
 /// scans a directory recursively. A path that is missing (a packaged crate) is skipped.
 fn watch_sources(manifest: &Path) {
-    for rel in ["../../crates", "../../Cargo.toml", "../../Cargo.lock"] {
+    for rel in SOURCES {
         let path = manifest.join(rel);
         if path.exists() {
             println!("cargo:rerun-if-changed={}", path.display());

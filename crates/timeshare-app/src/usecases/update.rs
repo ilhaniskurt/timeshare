@@ -2,6 +2,7 @@
 
 use crate::deps::{Deps, InstallDeps};
 use crate::error::AppError;
+use crate::ports::git::CheckoutInfo;
 use crate::ports::install::{
     Amount, InstallError, InstallObserver, InstallPhase, InstallProgress, UpdatedBinary,
 };
@@ -11,8 +12,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use timeshare_domain::ids::InstanceId;
 use timeshare_domain::install::{
-    BinaryStep, HarnessStatus, InstallSource, MarketplaceSource, PluginStep, SchemaCheck,
-    UpdatePlan, UpdateScope, plan_update,
+    BinaryStep, BuildInfo, HarnessStatus, InstallSource, MarketplaceSource, PluginStep,
+    SchemaCheck, UpdatePlan, UpdateScope, plan_update,
 };
 use timeshare_domain::instance::StopReason;
 
@@ -21,11 +22,32 @@ const POLL: Duration = Duration::from_millis(200);
 /// Time on top of the stop grace that a supervisor gets to finish a stop.
 const STOP_SLACK: Duration = Duration::from_secs(5);
 
+/// What an `update` is asked to do. An [`UpdateScope`] alone does not force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateOptions {
+    pub scope: UpdateScope,
+    /// Install again what is there already.
+    pub force: bool,
+}
+
+impl From<UpdateScope> for UpdateOptions {
+    fn from(scope: UpdateScope) -> Self {
+        Self {
+            scope,
+            force: false,
+        }
+    }
+}
+
 /// What `update` would do, and what it would affect. Nothing has changed yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateCheck {
     pub plan: UpdatePlan,
     pub install_line: String,
+    /// The local checkout as it is now, for a local-path install.
+    pub checkout: Option<CheckoutInfo>,
+    /// How the running binary was built.
+    pub build: BuildInfo,
     /// The version of the running binary.
     pub version: String,
     /// The first harness that has the plugin or its marketplace, with its state.
@@ -54,12 +76,15 @@ pub struct UpdateReport {
 }
 
 /// Reads the install source, the plugin state and the running instances. Changes nothing
-/// and builds nothing: `schema` is `Unknown` until [`probe_schema`] runs.
+/// and builds nothing: `schema` is `Unknown` until [`probe_schema`] runs, unless the
+/// binary stays. A local-path install leaves out a step that would install again what is
+/// there, unless `options` forces it.
 pub fn update_check(
     deps: &Deps,
     install: &InstallDeps,
-    scope: UpdateScope,
+    options: impl Into<UpdateOptions>,
 ) -> Result<UpdateCheck, AppError> {
+    let UpdateOptions { scope, force } = options.into();
     let detected = detect_install(install)?;
     // `--binary-only` never reads the plugin state: `claude` need not work for it.
     let (harness, harness_error) = if scope == UpdateScope::BinaryOnly {
@@ -80,6 +105,17 @@ pub fn update_check(
     if harness_error.is_some() {
         plan.plugin = PluginStep::Skip;
     }
+    // Only a local-path install has a checkout, so no other install compares anything.
+    if detected.checkout.is_some() && !force {
+        let plugin_current =
+            plan.plugin == PluginStep::Reinstall && plugin_is_current(install, harness.as_ref());
+        plan.leave_out(detected.is_current(), plugin_current);
+    }
+    let schema = if plan.binary == BinaryStep::Current {
+        SchemaCheck::Same(install.state_schema)
+    } else {
+        SchemaCheck::Unknown
+    };
     let running = deps
         .store
         .instances()?
@@ -93,15 +129,30 @@ pub fn update_check(
     }
     Ok(UpdateCheck {
         install_line: install_line(&detected),
+        checkout: detected.checkout,
+        build: install.build.clone(),
         version: install.build.version.clone(),
         plan,
         harness,
         harness_error,
-        schema: SchemaCheck::Unknown,
+        schema,
         running,
         other_schema,
         state_schema: install.state_schema,
     })
+}
+
+fn plugin_is_current(
+    install: &InstallDeps,
+    harness: Option<&(&'static str, HarnessStatus)>,
+) -> bool {
+    let Some((name, HarnessStatus::Installed { marketplace, .. })) = harness else {
+        return false;
+    };
+    install
+        .harnesses
+        .get(name)
+        .is_some_and(|h| h.is_current(marketplace))
 }
 
 fn installed_harness(
@@ -128,6 +179,9 @@ pub fn probe_schema(
     observer: &dyn InstallObserver,
 ) -> Result<UpdateCheck, AppError> {
     let step = &check.plan.binary;
+    if *step == BinaryStep::Current {
+        return Ok(check.clone());
+    }
     let schema = match install.updaters.iter().find(|u| u.handles(step)) {
         None => SchemaCheck::Unknown,
         Some(updater) => match updater.new_state_schema(step, observer)? {
@@ -228,7 +282,7 @@ pub fn update_apply(
         check.running.clone()
     };
     let binary = match &check.plan.binary {
-        BinaryStep::Skip => None,
+        BinaryStep::Skip | BinaryStep::Current => None,
         step @ (BinaryStep::CargoPath { .. }
         | BinaryStep::CargoGit { .. }
         | BinaryStep::CratesIo
@@ -257,7 +311,7 @@ fn plugin_target(
 ) -> Result<Option<(&'static str, &MarketplaceSource)>, AppError> {
     if matches!(
         check.plan.plugin,
-        PluginStep::NotSetUp | PluginStep::Unfinished | PluginStep::Skip
+        PluginStep::NotSetUp | PluginStep::Unfinished | PluginStep::Skip | PluginStep::Current
     ) {
         return Ok(None);
     }
@@ -304,15 +358,16 @@ fn update_plugin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::git::CheckoutInfo;
+    use crate::ports::git::{GitError, GitInfo};
     use crate::ports::install::{Amount, InstallError, InstallPhase, InstallProgress, Unobserved};
     use crate::ports::store::StateStore;
     use crate::testing::{
         CallbackLog, FAKE_BOOT, HarnessCall, InstallWorld, RecordingObserver, TestResult, World,
         expect_err, install_world,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use timeshare_domain::ids::{InstanceKey, ProjectId, ServiceName};
     use timeshare_domain::install::{BuildKind, MarketplaceSource};
@@ -381,6 +436,143 @@ mod tests {
         };
         world.store().put_instance(&inst)?;
         Ok(inst)
+    }
+
+    /// A local world whose checkout is at `a1b2c3d…`, with a binary of that commit and a
+    /// plugin that is current.
+    fn current_world() -> InstallWorld {
+        let mut world = local_world();
+        world.build.sha = Some("a1b2c3d".into());
+        at_head(&world, false);
+        world.harness().set_status(Ok(installed(dir("/src/ts"))));
+        world.harness().set_current(true);
+        world
+    }
+
+    fn at_head(world: &InstallWorld, dirty: bool) {
+        world.git().set(
+            "/src/ts",
+            CheckoutInfo {
+                root: "/src/ts".into(),
+                common_dir: Some("/src/ts/.git".into()),
+                is_primary: true,
+                branch: Some("main".into()),
+                head: Some("a1b2c3d4e5".into()),
+                dirty,
+            },
+        );
+    }
+
+    #[test]
+    fn a_current_local_install_has_nothing_to_do() -> TestResult {
+        let core = World::new();
+        let world = current_world();
+        let check = update_check(&core.deps(), &world.deps(), UpdateScope::All)?;
+        assert_eq!(check.plan.binary, BinaryStep::Current);
+        assert_eq!(check.plan.plugin, PluginStep::Current);
+        assert_eq!(check.schema, SchemaCheck::Same(1));
+        assert_eq!(check.install_line, "local checkout /src/ts (main a1b2c3d)");
+        // Neither step runs, even when a caller goes on.
+        let check = probe_schema(&world.deps(), &check, &Unobserved)?;
+        let report = update_apply(&core.deps(), &world.deps(), &check, false, &Unobserved)?;
+        assert_eq!(report.binary, None);
+        assert_eq!(world.updater().schema_calls(), vec![]);
+        assert_eq!(world.updater().steps(), vec![]);
+        assert_eq!(world.harness().calls(), vec![]);
+        Ok(())
+    }
+
+    #[test]
+    fn changes_in_the_checkout_rebuild_the_binary_and_keep_the_plugin() -> TestResult {
+        let core = World::new();
+        let world = current_world();
+        at_head(&world, true);
+        let check = update_check(&core.deps(), &world.deps(), UpdateScope::All)?;
+        assert_eq!(check.plan.binary, cargo_path());
+        assert_eq!(check.plan.plugin, PluginStep::Current);
+        assert_eq!(
+            check.install_line,
+            "local checkout /src/ts (main a1b2c3d, dirty; installed a1b2c3d)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn another_plugin_is_reinstalled_and_the_binary_stays() -> TestResult {
+        let core = World::new();
+        let world = current_world();
+        world.harness().set_current(false);
+        let check = update_check(&core.deps(), &world.deps(), UpdateScope::All)?;
+        assert_eq!(check.plan.binary, BinaryStep::Current);
+        assert_eq!(check.plan.plugin, PluginStep::Reinstall);
+        Ok(())
+    }
+
+    #[test]
+    fn force_installs_what_is_there_again() -> TestResult {
+        let core = World::new();
+        let world = current_world();
+        let options = UpdateOptions {
+            scope: UpdateScope::All,
+            force: true,
+        };
+        let check = update_check(&core.deps(), &world.deps(), options)?;
+        assert_eq!(check.plan.binary, cargo_path());
+        assert_eq!(check.plan.plugin, PluginStep::Reinstall);
+        assert_eq!(check.schema, SchemaCheck::Unknown);
+        assert_eq!(world.harness().current_calls(), 0);
+        Ok(())
+    }
+
+    /// Counts how often git is asked.
+    #[derive(Default)]
+    struct CountingGit(AtomicUsize);
+
+    impl GitInfo for CountingGit {
+        fn checkout(&self, _: &Path) -> Result<CheckoutInfo, GitError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(GitError::NotARepo)
+        }
+        fn root(&self, _: &Path) -> Result<Option<PathBuf>, GitError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn an_install_that_is_not_local_compares_nothing() -> TestResult {
+        let gh = MarketplaceSource::GitHub {
+            repo: "o/ts".into(),
+            git_ref: None,
+        };
+        for source in [
+            InstallSource::CratesIo {
+                version: "0.1.0".into(),
+            },
+            InstallSource::CargoGit {
+                url: "https://x.test/ts.git".into(),
+                rev: Some("a1b2c3d".into()),
+            },
+        ] {
+            for marketplace in [gh.clone(), dir("/src/ts")] {
+                let core = World::new();
+                let mut world = install_world();
+                world.build.sha = Some("a1b2c3d".into());
+                world.add_probe("cargo", Ok(Some(source.clone())));
+                let status = installed(marketplace);
+                world.harness().set_status(Ok(status.clone()));
+                world.harness().set_current(true);
+                let git = Arc::new(CountingGit::default());
+                let mut deps = world.deps();
+                deps.git = Arc::<CountingGit>::clone(&git);
+                let check = update_check(&core.deps(), &deps, UpdateScope::All)?;
+                assert_eq!(check.plan, plan_update(&source, &status, UpdateScope::All));
+                assert_eq!(check.checkout, None);
+                assert_eq!(world.harness().current_calls(), 0);
+                assert_eq!(git.0.load(Ordering::SeqCst), 0, "{source:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub(super) fn run(ctx: &Ctx, args: &UpdateArgs) -> Done {
 fn execute(ctx: &Ctx, install: &InstallDeps, args: &UpdateArgs) -> Result<Outcome, AppError> {
     let yes = args.yes;
     let check = wait(&ctx.screen.err, "Checking install", || {
-        update_check(&ctx.deps, install, args.scope())
+        update_check(&ctx.deps, install, args.options())
     })?;
     let block = check_block(&check).join("\n");
     let mut view = view_of(&check);
@@ -243,7 +243,7 @@ fn say_what_runs(step: &BinaryStep) {
             say("building timeshare with cargo; this can take a minute\n");
         }
         BinaryStep::Release => say("downloading the latest release\n"),
-        BinaryStep::Skip | BinaryStep::Refuse(_) => {}
+        BinaryStep::Current | BinaryStep::Skip | BinaryStep::Refuse(_) => {}
     }
 }
 
@@ -319,8 +319,14 @@ pub(super) fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
             ));
     let mut lines = Vec::new();
     match (&report.binary, &new_version) {
-        (_, Some(new)) => lines.push(format!("binary: {} → {new}", check.version)),
+        (_, Some(new)) => lines.push(match rebuilt(check, new) {
+            Rebuilt::Same(commit) => format!("binary: rebuilt, same commit ({commit})"),
+            Rebuilt::FromTo(from, to) => format!("binary: {from} → {to}"),
+        }),
         (Some(b), None) => lines.push(format!("binary: already up to date ({})", b.version)),
+        (None, None) if check.plan.binary == BinaryStep::Current => {
+            lines.push(format!("binary: already up to date ({})", check.version));
+        }
         (None, None) => lines.push("binary: not changed".into()),
     }
     if !matches!(check.schema, SchemaCheck::Unknown) {
@@ -329,6 +335,7 @@ pub(super) fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
     match (&plugin_error, &check.plan.plugin) {
         (Some(e), _) => lines.push(format!("plugin: failed: {e}")),
         (None, PluginStep::Reinstall) => lines.push("plugin: reinstalled".into()),
+        (None, PluginStep::Current) => lines.push("plugin: already up to date".into()),
         (None, PluginStep::Update { .. }) => lines.push("plugin: updated".into()),
         (None, PluginStep::NotSetUp) => {
             lines.push("plugin: not set up (run timeshare setup cc)".into());
@@ -368,6 +375,36 @@ pub(super) fn summarize(check: &UpdateCheck, report: &UpdateReport) -> Summary {
         plugin_error,
         failed_after_binary,
     }
+}
+
+/// What a new binary replaced.
+pub(super) enum Rebuilt {
+    /// The commit of both: only uncommitted changes can make a difference.
+    Same(String),
+    FromTo(String, String),
+}
+
+/// Names both binaries. The versions say nothing between two builds of a checkout, so its
+/// builds are named by their commits too.
+pub(super) fn rebuilt(check: &UpdateCheck, new: &str) -> Rebuilt {
+    let head = check.checkout.as_ref().and_then(|c| c.head.as_ref());
+    let Some(head) = head else {
+        return Rebuilt::FromTo(check.version.clone(), new.to_owned());
+    };
+    let dirty = check.checkout.as_ref().is_some_and(|c| c.dirty);
+    let mut to: String = head.chars().take(7).collect();
+    let same = check.build.sha.as_ref() == Some(&to);
+    if dirty {
+        to.push_str(", dirty");
+    }
+    if same && check.version == new {
+        return Rebuilt::Same(to);
+    }
+    let from = check.build.commit().map_or_else(
+        || check.version.clone(),
+        |commit| format!("{} ({commit})", check.version),
+    );
+    Rebuilt::FromTo(from, format!("{new} ({to})"))
 }
 
 /// What to do about the running instances before the binary changes.
@@ -437,6 +474,7 @@ pub(super) fn binary_action(step: &BinaryStep) -> String {
         BinaryStep::CargoGit { url } => format!("cargo install from {url}"),
         BinaryStep::CratesIo => "cargo install the newest version from crates.io".into(),
         BinaryStep::Release => "download the latest release".into(),
+        BinaryStep::Current => "up to date".into(),
         BinaryStep::Skip => "skipped".into(),
         BinaryStep::Refuse(msg) => format!("refused: {msg}"),
     }
@@ -448,6 +486,7 @@ pub(super) fn plugin_action(step: &PluginStep) -> String {
         PluginStep::Update { .. } => "marketplace update, then plugin update".into(),
         PluginStep::NotSetUp => "nothing to update (run timeshare setup cc)".into(),
         PluginStep::Unfinished => format!("nothing to update ({FINISH})"),
+        PluginStep::Current => "up to date".into(),
         PluginStep::Skip => "skipped".into(),
     }
 }
@@ -538,12 +577,12 @@ pub(super) fn running_parts(check: &UpdateCheck) -> Vec<String> {
 /// What the prompt lists: the parts that change.
 fn changes(check: &UpdateCheck) -> Vec<String> {
     let mut lines = Vec::new();
-    if !matches!(check.plan.binary, BinaryStep::Skip) {
+    if !matches!(check.plan.binary, BinaryStep::Skip | BinaryStep::Current) {
         lines.push(format!("binary: {}", binary_action(&check.plan.binary)));
     }
     if !matches!(
         check.plan.plugin,
-        PluginStep::Skip | PluginStep::NotSetUp | PluginStep::Unfinished
+        PluginStep::Skip | PluginStep::Current | PluginStep::NotSetUp | PluginStep::Unfinished
     ) {
         lines.push(format!("plugin: {}", plugin_action(&check.plan.plugin)));
     }
@@ -557,6 +596,7 @@ fn changes(check: &UpdateCheck) -> Vec<String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use timeshare_app::ports::git::CheckoutInfo;
     use timeshare_app::ports::install::UpdatedBinary;
     use timeshare_domain::ids::InstanceId;
     use timeshare_domain::install::{InstallSource, UpdatePlan};
@@ -573,6 +613,8 @@ mod tests {
                 plugin: PluginStep::Skip,
             },
             install_line: "local checkout /src/ts".into(),
+            checkout: None,
+            build: crate::build_info(),
             version: "0.1.0".into(),
             harness: None,
             harness_error: None,
@@ -605,6 +647,54 @@ mod tests {
         assert!(!s.restart);
         assert_eq!(s.new_version, None);
         assert!(!s.failed_after_binary);
+    }
+
+    fn at(c: &mut UpdateCheck, built: &str, head: &str, dirty: bool) {
+        c.build.sha = Some(built.into());
+        c.build.dirty = false;
+        c.checkout = Some(CheckoutInfo {
+            root: "/src/ts".into(),
+            common_dir: None,
+            is_primary: true,
+            branch: Some("main".into()),
+            head: Some(head.into()),
+            dirty,
+        });
+    }
+
+    #[test]
+    fn a_rebuild_of_a_checkout_names_the_commits() {
+        let line = |built, head, dirty| {
+            let mut c = check(SchemaCheck::Unknown, 0);
+            at(&mut c, built, head, dirty);
+            summarize(&c, &report("0.1.0", true)).lines.remove(0)
+        };
+        assert_eq!(
+            line("a1b2c3d", "9f02ab1cc", false),
+            "binary: 0.1.0 (a1b2c3d) → 0.1.0 (9f02ab1)"
+        );
+        assert_eq!(
+            line("a1b2c3d", "a1b2c3dff", true),
+            "binary: rebuilt, same commit (a1b2c3d, dirty)"
+        );
+    }
+
+    #[test]
+    fn what_is_current_is_not_a_change() {
+        let mut c = check(SchemaCheck::Same(1), 0);
+        c.plan.binary = BinaryStep::Current;
+        c.plan.plugin = PluginStep::Current;
+        assert_eq!(changes(&c), Vec::<String>::new());
+        let block = check_block(&c).join("\n");
+        assert!(block.contains("update: up to date"), "{block}");
+        c.plan.plugin = PluginStep::Reinstall;
+        assert_eq!(
+            changes(&c),
+            [
+                "timeshare will update:",
+                "plugin: marketplace update, then reinstall"
+            ]
+        );
     }
 
     #[test]

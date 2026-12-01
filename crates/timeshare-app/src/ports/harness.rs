@@ -6,6 +6,9 @@ use timeshare_domain::install::{HarnessStatus, MarketplaceSource, PluginStep};
 pub trait Harness: Send + Sync {
     fn name(&self) -> &'static str;
     fn status(&self) -> Result<HarnessStatus, InstallError>;
+    /// Whether the installed plugin has the same files as its source `m`. False when that
+    /// cannot be told, and for every source that is not a local directory.
+    fn is_current(&self, m: &MarketplaceSource) -> bool;
     /// The commands `install` would run, one argv per command, for the confirmation prompt.
     fn install_commands(&self, m: &MarketplaceSource) -> Vec<Vec<String>>;
     fn install(

@@ -160,7 +160,10 @@ impl FakeUpdater {
 
 impl SourceUpdater for FakeUpdater {
     fn handles(&self, step: &BinaryStep) -> bool {
-        !matches!(step, BinaryStep::Skip | BinaryStep::Refuse(_))
+        !matches!(
+            step,
+            BinaryStep::Skip | BinaryStep::Current | BinaryStep::Refuse(_)
+        )
     }
     fn new_state_schema(
         &self,
@@ -209,6 +212,8 @@ pub struct FakeHarness {
     status: Mutex<Result<HarnessStatus, InstallError>>,
     failure: Mutex<Option<InstallError>>,
     calls: Mutex<Vec<HarnessCall>>,
+    current: Mutex<bool>,
+    current_calls: Mutex<usize>,
 }
 
 impl FakeHarness {
@@ -219,7 +224,17 @@ impl FakeHarness {
             status: Mutex::new(Ok(HarnessStatus::NotInstalled)),
             failure: Mutex::new(None),
             calls: Mutex::default(),
+            current: Mutex::default(),
+            current_calls: Mutex::default(),
         }
+    }
+    /// What `is_current` says of a directory source (false by default).
+    pub fn set_current(&self, current: bool) {
+        *lock_of(&self.current) = current;
+    }
+    /// How often `is_current` was asked.
+    pub fn current_calls(&self) -> usize {
+        *lock_of(&self.current_calls)
     }
     pub fn set_status(&self, status: Result<HarnessStatus, InstallError>) {
         *lock_of(&self.status) = status;
@@ -268,6 +283,10 @@ impl Harness for FakeHarness {
     }
     fn status(&self) -> Result<HarnessStatus, InstallError> {
         lock_of(&self.status).clone()
+    }
+    fn is_current(&self, m: &MarketplaceSource) -> bool {
+        *lock_of(&self.current_calls) += 1;
+        matches!(m, MarketplaceSource::Directory(_)) && *lock_of(&self.current)
     }
     fn install_commands(&self, m: &MarketplaceSource) -> Vec<Vec<String>> {
         vec![vec![self.name.to_owned(), "install".into(), describe(m)]]

@@ -251,7 +251,8 @@ fn source_checkout(root: &str) -> CheckoutInfo {
 #[test]
 fn doctor_reports_install_and_binary() {
     let world = world(&[svc("web")], &[]);
-    let install = install_world();
+    let mut install = install_world();
+    install.build.sha = Some("a1b2c3d".into());
     install.add_probe(
         "cargo",
         Ok(Some(InstallSource::LocalPath {
@@ -269,7 +270,7 @@ fn doctor_reports_install_and_binary() {
 
     assert_eq!(
         report.install,
-        Ok("local checkout /src/ts (a1b2c3d)".to_owned())
+        Ok("local checkout /src/ts (main a1b2c3d)".to_owned())
     );
     assert_eq!(report.binary, "/home/u/.cargo/bin/timeshare");
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);

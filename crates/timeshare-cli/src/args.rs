@@ -7,6 +7,7 @@ use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::take::Take;
+use timeshare_app::usecases::update::UpdateOptions;
 use timeshare_domain::ids::InstanceId;
 use timeshare_domain::install::UpdateScope;
 use timeshare_domain::resolution::Mode;
@@ -362,14 +363,25 @@ pub(crate) struct UpdateArgs {
     /// Update the plugin only.
     #[arg(long)]
     pub plugin_only: bool,
+    /// Install again what a local checkout install has already.
+    #[arg(long)]
+    pub force: bool,
     /// Do not ask before changing anything.
     #[arg(long)]
     pub yes: bool,
 }
 
 impl UpdateArgs {
+    /// What the flags ask for.
+    pub(crate) const fn options(&self) -> UpdateOptions {
+        UpdateOptions {
+            scope: self.scope(),
+            force: self.force,
+        }
+    }
+
     /// The parts the flags ask to update.
-    pub(crate) const fn scope(&self) -> UpdateScope {
+    const fn scope(&self) -> UpdateScope {
         match (self.binary_only, self.plugin_only) {
             (true, _) => UpdateScope::BinaryOnly,
             (false, true) => UpdateScope::PluginOnly,

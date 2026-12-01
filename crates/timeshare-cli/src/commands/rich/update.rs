@@ -7,7 +7,7 @@ use super::{
 };
 use crate::commands::plural;
 use crate::commands::update::{
-    RERUN, Summary, binary_action, plugin_action, running_parts, schema_text,
+    RERUN, Rebuilt, Summary, binary_action, plugin_action, rebuilt, running_parts, schema_text,
 };
 use crate::term::block::Block;
 use crate::term::look::Look;
@@ -182,18 +182,24 @@ pub(crate) fn summary(
 ) -> Block {
     let mut parts = Parts::new(width);
     match (&report.binary, &s.new_version) {
-        (_, Some(new)) => parts.part(
-            mark::ok(),
-            "binary",
-            dim(format!("{} → ", check.version)).append(bold(new)),
-            None,
-        ),
+        (_, Some(new)) => {
+            let now = match rebuilt(check, new) {
+                Rebuilt::Same(commit) => {
+                    plain("rebuilt, same commit").append(dim(format!(" ({commit})")))
+                }
+                Rebuilt::FromTo(from, to) => dim(format!("{from} → ")).append(bold(&to)),
+            };
+            parts.part(mark::ok(), "binary", now, None);
+        }
         (Some(b), None) => parts.part(
             mark::ok(),
             "binary",
             plain("already up to date").append(dim(format!(" ({})", b.version))),
             None,
         ),
+        (None, None) if check.plan.binary == BinaryStep::Current => {
+            parts.part(mark::ok(), "binary", plain("already up to date"), None);
+        }
         (None, None) => parts.part(mark::pending(), "binary", dim("not changed"), None),
     }
     if !matches!(check.schema, SchemaCheck::Unknown) {
@@ -241,6 +247,9 @@ fn plugin_part(parts: &mut Parts, check: &UpdateCheck, s: &Summary) {
     match &check.plan.plugin {
         PluginStep::Reinstall => parts.part(mark::ok(), "plugin", plain("reinstalled"), None),
         PluginStep::Update { .. } => parts.part(mark::ok(), "plugin", plain("updated"), None),
+        PluginStep::Current => {
+            parts.part(mark::ok(), "plugin", plain("already up to date"), None);
+        }
         PluginStep::NotSetUp => {
             parts.part(mark::pending(), "plugin", dim("not set up"), None);
             parts.line(indented(parts.under(), try_row("timeshare setup cc")));

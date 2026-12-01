@@ -1,8 +1,9 @@
 //! The Claude Code harness: the plugin is managed through the `claude plugin` commands.
 
 use crate::tool::{Tool, run_tool};
+use crate::tree::same_tree;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use timeshare_app::ports::harness::Harness;
 use timeshare_app::ports::install::{
     InstallError, InstallObserver, InstallPhase, InstallProgress, Unobserved,
@@ -10,6 +11,8 @@ use timeshare_app::ports::install::{
 use timeshare_domain::install::{HarnessStatus, MarketplaceSource, PluginStep};
 
 const TOOL: &str = "claude";
+/// What Claude Code adds to its copy of a plugin.
+const MARKERS: [&str; 2] = [".in_use", ".orphaned_at"];
 
 /// Installs the plugin into Claude Code with `claude plugin ...`.
 pub struct ClaudeCodeHarness {
@@ -24,6 +27,8 @@ pub struct ClaudeCodeHarness {
 /// The plugin as `claude plugin list` shows it.
 struct InstalledPlugin {
     version: Option<String>,
+    /// Where Claude Code keeps its copy of the files.
+    path: Option<PathBuf>,
 }
 
 impl ClaudeCodeHarness {
@@ -104,6 +109,10 @@ impl ClaudeCodeHarness {
             .find(|p| p.get("id").and_then(Value::as_str) == Some(&id))
             .map(|p| InstalledPlugin {
                 version: p.get("version").and_then(Value::as_str).map(str::to_owned),
+                path: p
+                    .get("installPath")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
             }))
     }
 
@@ -120,6 +129,17 @@ impl ClaudeCodeHarness {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run(&args, observer)?;
         Ok(())
+    }
+
+    /// The directory of the plugin in the marketplace directory `dir`.
+    fn source_dir(&self, dir: &Path) -> Option<PathBuf> {
+        let text = std::fs::read(dir.join(".claude-plugin/marketplace.json")).ok()?;
+        let doc: Value = serde_json::from_slice(&text).ok()?;
+        let plugins = doc.get("plugins")?.as_array()?;
+        let entry = plugins
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(&self.plugin))?;
+        Some(dir.join(entry.get("source")?.as_str()?))
     }
 
     fn marketplace_add(
@@ -240,6 +260,17 @@ impl Harness for ClaudeCodeHarness {
         })
     }
 
+    fn is_current(&self, m: &MarketplaceSource) -> bool {
+        let MarketplaceSource::Directory(dir) = m else {
+            return false;
+        };
+        let installed = self.plugin_entry().ok().flatten().and_then(|p| p.path);
+        match (self.source_dir(dir), installed) {
+            (Some(source), Some(installed)) => same_tree(&source, &installed, &MARKERS),
+            _ => false,
+        }
+    }
+
     fn install_commands(&self, m: &MarketplaceSource) -> Vec<Vec<String>> {
         vec![command_line(add_args(m)), command_line(self.install_args())]
     }
@@ -268,7 +299,10 @@ impl Harness for ClaudeCodeHarness {
         observer: &dyn InstallObserver,
     ) -> Result<(), InstallError> {
         match step {
-            PluginStep::Skip | PluginStep::NotSetUp | PluginStep::Unfinished => Ok(()),
+            PluginStep::Current
+            | PluginStep::Skip
+            | PluginStep::NotSetUp
+            | PluginStep::Unfinished => Ok(()),
             PluginStep::Reinstall => {
                 self.marketplace_update(observer)?;
                 self.plugin_uninstall(observer)?;

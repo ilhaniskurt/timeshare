@@ -104,7 +104,7 @@ fn binary_name(step: &BinaryStep) -> Option<&'static str> {
         BinaryStep::CargoPath { .. } => Some("Installing"),
         BinaryStep::CargoGit { .. } | BinaryStep::CratesIo => Some("Building"),
         BinaryStep::Release => Some("Downloading"),
-        BinaryStep::Skip | BinaryStep::Refuse(_) => None,
+        BinaryStep::Current | BinaryStep::Skip | BinaryStep::Refuse(_) => None,
     }
 }
 
@@ -113,7 +113,9 @@ fn plugin_name(step: &PluginStep) -> Option<&'static str> {
     match step {
         PluginStep::Reinstall => Some("Reinstalling plugin"),
         PluginStep::Update { .. } => Some("Updating plugin"),
-        PluginStep::NotSetUp | PluginStep::Unfinished | PluginStep::Skip => None,
+        PluginStep::Current | PluginStep::NotSetUp | PluginStep::Unfinished | PluginStep::Skip => {
+            None
+        }
     }
 }
 

@@ -73,7 +73,10 @@ fn update_of_a_local_checkout_shows_the_probe_then_the_install_and_ends_calm() -
     assert_a_bar_with_counts(&pty);
     assert_calm(&pty);
     let screen = pty.screen();
-    assert!(screen.contains("✔ binary   0.1.1 → 0.1.1"), "{screen}");
+    assert!(
+        screen.contains("✔ binary   0.1.1 (") && screen.contains(" → 0.1.1 ("),
+        "{screen}"
+    );
     assert!(screen.contains("restart Claude Code"), "{screen}");
     Ok(())
 }

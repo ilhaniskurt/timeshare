@@ -247,6 +247,71 @@ fn install_runs_add_then_install() -> TestResult {
     Ok(())
 }
 
+/// A marketplace directory with the plugin in `plugin/`, and Claude Code's copy of it.
+#[track_caller]
+fn plugin_copy(fake: &Fake) -> TestResult<(PathBuf, PathBuf)> {
+    let (source, copy) = (fake.dir.path().join("src"), fake.dir.path().join("copy"));
+    fs::create_dir_all(source.join(".claude-plugin"))?;
+    fs::write(
+        source.join(".claude-plugin/marketplace.json"),
+        r#"{"plugins": [{"name": "other", "source": "./x"}, {"name": "timeshare", "source": "./plugin"}]}"#,
+    )?;
+    for dir in [source.join("plugin"), copy.clone()] {
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("SKILL.md"), "text")?;
+    }
+    fs::write(
+        fake.dir.path().join("plugins.json"),
+        format!(
+            r#"[{{"id": "timeshare@timeshare", "version": "0.1.0", "installPath": "{}"}}]"#,
+            copy.display()
+        ),
+    )?;
+    Ok((source, copy))
+}
+
+#[test]
+fn a_plugin_with_the_files_of_its_directory_is_current() -> TestResult {
+    let fake = Fake::new(DIR_MARKETPLACE, "[]")?;
+    let (source, copy) = plugin_copy(&fake)?;
+    let m = MarketplaceSource::Directory(source.clone());
+    assert!(fake.harness().is_current(&m));
+    fs::create_dir(copy.join(".in_use"))?;
+    assert!(fake.harness().is_current(&m));
+    fs::write(source.join("plugin/SKILL.md"), "other")?;
+    assert!(!fake.harness().is_current(&m));
+    assert_eq!(fake.mutations(), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_plugin_that_cannot_be_compared_is_not_current() -> TestResult {
+    let fake = Fake::new(DIR_MARKETPLACE, "[]")?;
+    let (source, _) = plugin_copy(&fake)?;
+    // No entry, no path, no marketplace file.
+    for plugins in ["[]", PLUGINS, r#"[{"id": "timeshare@timeshare"}]"#] {
+        fs::write(fake.dir.path().join("plugins.json"), plugins)?;
+        let m = MarketplaceSource::Directory(source.clone());
+        assert!(!fake.harness().is_current(&m), "{plugins}");
+    }
+    plugin_copy(&fake)?;
+    fs::remove_file(source.join(".claude-plugin/marketplace.json"))?;
+    assert!(
+        !fake
+            .harness()
+            .is_current(&MarketplaceSource::Directory(source))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_github_plugin_is_never_compared() -> TestResult {
+    let fake = Fake::new(GITHUB_MARKETPLACE, PLUGINS)?;
+    assert!(!fake.harness().is_current(&github(None)));
+    assert!(!fake.dir.path().join("log").exists());
+    Ok(())
+}
+
 #[test]
 fn local_update_reinstalls() -> TestResult {
     let fake = Fake::new(DIR_MARKETPLACE, PLUGINS)?;

@@ -20,6 +20,7 @@ mod schema;
 mod store_json;
 mod telemetry_json;
 mod tool;
+mod tree;
 mod user_config;
 
 pub use cargo::{CargoGitUpdater, CargoPathUpdater, CargoProbe, CratesIoUpdater};
