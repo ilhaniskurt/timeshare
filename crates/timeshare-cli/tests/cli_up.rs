@@ -190,6 +190,14 @@ fn answers(port: u16) -> bool {
     s.read_exact(&mut buf).is_ok() && buf.starts_with(b"HTTP/1.")
 }
 
+/// The child of `inst` as the store recorded it.
+#[track_caller]
+fn recorded_child(inst: &Instance) -> TestResult<Seen> {
+    Ok(Seen::from_identity(
+        inst.child.clone().ok_or("a child is recorded")?,
+    ))
+}
+
 #[track_caller]
 fn child_pid(inst: &Instance) -> TestResult<u32> {
     Ok(inst.child.as_ref().ok_or("a child is recorded")?.pid)
@@ -341,10 +349,7 @@ fn crash_is_reported_and_next_up_restarts_in_place() -> TestResult {
     let world = World::new()?;
     world.ok("sess-ab12", &["up", "api"])?;
     let before = world.api()?;
-    let killed = Command::new("kill")
-        .args(["-9", &child_pid(&before)?.to_string()])
-        .status()?;
-    assert!(killed.success());
+    assert!(recorded_child(&before)?.signal("KILL", false)?);
     assert!(
         try_wait_until(|| Ok(world.ls_state()? == "crashed"))?,
         "ls shows crashed"
@@ -396,17 +401,12 @@ fn early_sigusr1_does_not_kill_the_supervisor() -> TestResult {
     // Signal the supervisor as soon as `up` records it, before it can be ready.
     let mut supervisor = None;
     assert!(try_wait_for(RUN_WAIT, || {
-        supervisor = world
-            .instances()?
-            .iter()
-            .find_map(|i| i.supervisor.as_ref().map(|s| s.pid));
+        supervisor = world.instances()?.iter().find_map(|i| i.supervisor.clone());
         Ok(supervisor.is_some())
     })?);
-    let supervisor = supervisor.ok_or("no supervisor is recorded")?;
-    let sent = Command::new("kill")
-        .args(["-USR1", &supervisor.to_string()])
-        .status()?;
-    assert!(sent.success());
+    let seen = Seen::from_identity(supervisor.ok_or("no supervisor is recorded")?);
+    assert!(seen.signal("USR1", false)?);
+    let supervisor = seen.pid();
 
     let out = finish(&up).ok_or("up finishes")?;
     assert_eq!(
@@ -445,16 +445,10 @@ fn sigterm_to_supervisor_stops_the_instance() -> TestResult {
     let world = World::new()?;
     world.ok("sess-ab12", &["up", "api"])?;
     let api = world.api()?;
-    let supervisor = api
-        .supervisor
-        .as_ref()
-        .ok_or("no supervisor is recorded")?
-        .pid;
+    let seen = Seen::from_identity(api.supervisor.clone().ok_or("no supervisor is recorded")?);
+    let supervisor = seen.pid();
 
-    let sent = Command::new("kill")
-        .args(["-TERM", &supervisor.to_string()])
-        .status()?;
-    assert!(sent.success());
+    assert!(seen.signal("TERM", false)?);
     assert!(try_wait_until(|| Ok(world.instances()?.is_empty()))?);
     assert!(try_wait_until(|| Ok(!alive(child_pid(&api)?)))?);
     assert!(wait_until(|| !alive(supervisor)));

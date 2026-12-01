@@ -82,9 +82,10 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
     ctx.emit_with(&result, human, up_error_text)
 }
 
-/// Stores the checkout of `call` as the working directory of the caller's session after an
-/// `up` or `restart` that reached its services: it succeeded, or the instance runs but is
-/// not ready. A failure to store it is dropped: the viewer only loses a hint.
+/// Stores the directory of `call` (its cwd, not the checkout root) as the working directory
+/// of the caller's session after an `up` or `restart` that reached its services: it
+/// succeeded, or the instance runs but is not ready. A failure to store it is dropped: the
+/// viewer only loses a hint.
 pub(crate) fn note_work_dir<T>(call: &Call<'_>, result: &Result<T, AppError>) {
     if result.is_ok() || matches!(result, Err(AppError::Readiness { .. })) {
         #[expect(

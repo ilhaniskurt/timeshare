@@ -79,8 +79,8 @@ struct Compared {
     mismatch: Option<Vec<String>>,
 }
 
-/// Joins under the project lock. Returns false, with nothing written, when the run is not
-/// the one that `compared` describes.
+/// Joins under the project lock. Returns false, with no claim written, when the run is not
+/// the one that `compared` describes. The caller's session is touched first.
 fn join_locked(
     deps: &Deps,
     loaded: &LoadedConfig,

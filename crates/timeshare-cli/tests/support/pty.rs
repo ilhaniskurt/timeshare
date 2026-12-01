@@ -349,19 +349,31 @@ impl Pty {
     /// the bytes may be read and not yet parsed: a test must not need more than that.
     #[track_caller]
     pub(crate) fn wait_input_taken(&self) -> TestResult {
+        let failed = std::cell::Cell::new(None);
         let waiting = || {
             let mut waiting: libc::c_int = 0;
             // SAFETY: the slave is open and `waiting` is an int, as FIONREAD wants.
-            unsafe {
+            let asked = unsafe {
                 bytes_waiting(
                     std::os::fd::AsRawFd::as_raw_fd(&self.slave),
                     &raw mut waiting,
                 )
+            };
+            match asked {
+                Ok(_) => waiting,
+                Err(e) => {
+                    failed.set(Some(e));
+                    // Both waits end at once.
+                    1
+                }
             }
-            .map_or(0, |_| waiting)
         };
         wait_for(Duration::from_millis(200), || waiting() > 0);
-        if wait_for(SHOW, || waiting() == 0) {
+        let taken = wait_for(SHOW, || failed.get().is_some() || waiting() == 0);
+        if let Some(e) = failed.get() {
+            return Err(format!("FIONREAD on the terminal failed: {e}").into());
+        }
+        if taken {
             return Ok(());
         }
         Err("the binary did not read its input".into())

@@ -16,6 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use support::KillOnDrop;
+use support::detached::Seen;
 use tempfile::TempDir;
 use timeshare_app::ports::process::ProcessIdentityProbe;
 use timeshare_app::ports::store::StateStore;
@@ -327,26 +328,28 @@ async fn bad_claude_project_dir_falls_back_to_the_cwd() -> TestResult {
     Ok(())
 }
 
-/// Kills the supervisors and child groups of every stored instance when it drops.
+/// Kills the supervisors and child groups of every stored instance when it drops, each only
+/// while it is still the process the store recorded.
 struct KillStarted<'a>(&'a World);
 
 impl Drop for KillStarted<'_> {
     fn drop(&mut self) {
         for inst in self.0.store().instances().unwrap_or_default() {
-            if let Some(pgid) = inst.child_pgid {
-                kill_now(&format!("-{pgid}"));
+            if let Some(child) = inst.child {
+                kill_seen(&Seen::from_identity(child), true);
             }
             if let Some(sup) = inst.supervisor {
-                kill_now(&sup.pid.to_string());
+                kill_seen(&Seen::from_identity(sup), false);
             }
         }
     }
 }
 
-/// `kill -9` of a pid or of a group (`-pgid`). It cannot fail, so that `Drop` can use it.
-fn kill_now(target: &str) {
-    if let Err(e) = StdCommand::new("kill").args(["-9", "--", target]).status() {
-        eprintln!("kill -9 {target}: {e}");
+/// SIGKILLs the process (or its group) while it is the one that was seen. It cannot fail,
+/// so that `Drop` can use it.
+fn kill_seen(seen: &Seen, group: bool) {
+    if let Err(e) = seen.signal("KILL", group) {
+        eprintln!("kill {}: {e:?}", seen.pid());
     }
 }
 

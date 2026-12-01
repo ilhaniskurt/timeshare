@@ -86,13 +86,14 @@ fn defer_panic(thread: &str, info: &str) {
 }
 
 /// The deferred texts, and the list empty again.
-pub(crate) fn take_deferred() -> Vec<String> {
+fn take_deferred() -> Vec<String> {
     DEFERRED
         .lock()
         .map_or_else(|_| Vec::new(), |mut list| std::mem::take(&mut *list))
 }
 
-/// What goes on stderr after the restore: each text, as the panic hook prints it.
+/// What goes on stderr after the restore: one line for each text, in the order the panics came;
+/// nothing for no text.
 fn deferred_text(texts: &[String]) -> String {
     texts.iter().fold(String::new(), |mut out, text| {
         out.push_str("timeshare: a panic while the viewer was open: ");
@@ -113,7 +114,9 @@ pub(crate) fn mark_viewer_thread() {
     VIEWER_THREAD.with(|mark| mark.set(true));
 }
 
-/// The most panics of other threads that wait for the restore: the rest are counted.
+/// The most panics of other threads that wait for the restore. A library that panics in a loop
+/// must not fill the memory while the screen is up: the one entry after the last says that
+/// more came.
 const DEFERRED_MAX: usize = 8;
 
 /// The texts of the panics of threads that are none of the viewer's, kept while the screen
@@ -361,11 +364,16 @@ mod tests {
             .map_err(|_| "the thread panicked outside its guard")?;
 
         assert_eq!(kept, None);
-        let deferred = take_deferred();
+        // Under `cargo test` other tests of the crate may panic on their own threads.
+        let ours = |list: Vec<String>| -> Vec<String> {
+            list.into_iter()
+                .filter(|text| text.contains("thread 'a-library'"))
+                .collect()
+        };
+        let deferred = ours(take_deferred());
         assert_eq!(deferred.len(), 1, "{deferred:?}");
-        assert!(deferred[0].contains("thread 'a-library'"), "{deferred:?}");
         assert!(deferred[0].contains("from a library"), "{deferred:?}");
-        assert_eq!(take_deferred().len(), 0, "taken once");
+        assert_eq!(ours(take_deferred()).len(), 0, "taken once");
         Ok(())
     }
 

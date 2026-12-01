@@ -942,7 +942,10 @@ impl ConfigLoader for GitBackedConfig {
         cwd: &Path,
         registry: &RuntimeRegistry,
     ) -> Result<Option<LoadedConfig>, ConfigError> {
-        drop(self.git.checkout(cwd));
+        match self.git.checkout(cwd) {
+            Ok(_) | Err(GitError::NotARepo) => {}
+            Err(e) => return Err(ConfigError::message(e.to_string())),
+        }
         self.inner.load(cwd, registry)
     }
 

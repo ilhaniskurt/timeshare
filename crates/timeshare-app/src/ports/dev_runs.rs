@@ -5,8 +5,9 @@ use timeshare_domain::ids::ProjectId;
 /// The records of dev runs. The starter of a run writes its record; anyone may ask for a
 /// cancel. The request is kept apart from the record, so a `put` never undoes it.
 ///
-/// The store takes no locks. A project id or run id that is not a plain file name, or that
-/// starts with `.`, is refused with `StoreError::Io`.
+/// The store takes no locks. A project id or run id that is not a plain file name, or a run
+/// id that starts with `.`, is refused with `StoreError::Io`: a scan skips hidden files, so
+/// such a record would be lost. A project id that starts with `.` is not refused.
 pub trait DevRunStore: Send + Sync {
     /// Replaces the record. Like every write of the stores, it never replaces a file that a
     /// newer build wrote: that is `StoreError::Schema`.

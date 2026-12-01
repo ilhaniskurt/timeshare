@@ -89,6 +89,11 @@ impl Seen {
         LinuxIdentityProbe::new().current(pid).map(Self)
     }
 
+    /// A process that the state store proved: its recorded identity.
+    pub(crate) fn from_identity(identity: ProcessIdentity) -> Self {
+        Self(identity)
+    }
+
     pub(crate) fn pid(&self) -> u32 {
         self.0.pid
     }

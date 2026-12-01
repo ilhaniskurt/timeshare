@@ -3,6 +3,7 @@
 //! stop signal. The model decides everything else; this loop only carries messages in and
 //! effects out, and draws after a message that can have changed the screen.
 
+use crate::output::say;
 use crate::signals::StopSignals;
 use crate::view::model::{Effect, HitMap, Model, Msg};
 use crate::view::screen::Screen;
@@ -270,10 +271,12 @@ fn crash_a_stranger_for_the_test() {
     if cfg!(debug_assertions)
         && std::env::var_os("TIMESHARE_TEST_VIEW_PANIC").is_some_and(|v| v == "thread")
     {
-        thread::Builder::new()
+        let started = thread::Builder::new()
             .name("stranger".into())
-            .spawn(|| panic!("TIMESHARE_TEST_VIEW_PANIC is thread"))
-            .ok();
+            .spawn(|| panic!("TIMESHARE_TEST_VIEW_PANIC is thread"));
+        if let Err(e) = started {
+            say(&format!("timeshare: the test thread did not start: {e}\n"));
+        }
     }
 }
 

@@ -143,6 +143,7 @@ fn join_fails_before_the_lock_when_a_fingerprint_fails() -> TestResult {
         "{err:?}"
     );
     assert_eq!(claim_count(&world, &wt.id)?, 0);
+    assert!(!world.event_kinds(&wt.id).contains(&EventKind::HolderJoined));
     assert_eq!(world.lock().project_count(&project()), 0);
     Ok(())
 }
@@ -165,6 +166,7 @@ fn join_of_a_stopping_instance_is_busy() -> TestResult {
     };
     assert!(text.contains("stopping"), "{text}");
     assert_eq!(claim_count(&world, &wt.id)?, 0);
+    assert!(!world.event_kinds(&wt.id).contains(&EventKind::HolderJoined));
     Ok(())
 }
 
@@ -183,6 +185,7 @@ fn join_of_a_crashed_instance_is_busy() -> TestResult {
     };
     assert!(text.contains("crashed"), "{text}");
     assert_eq!(claim_count(&world, &wt.id)?, 0);
+    assert!(!world.event_kinds(&wt.id).contains(&EventKind::HolderJoined));
     Ok(())
 }
 
@@ -255,6 +258,7 @@ fn join_by_an_agent_is_refused() -> TestResult {
     let err = expect_err(join_instance(&world.deps(), "/nowhere".as_ref(), &wt.id))?;
     assert_eq!(err, refused);
     assert_eq!(claim_count(&world, &wt.id)?, 0);
+    assert!(!world.event_kinds(&wt.id).contains(&EventKind::HolderJoined));
     assert_eq!(world.store().sessions()?, vec![]);
     Ok(())
 }
@@ -301,6 +305,7 @@ fn join_of_a_dead_supervisor_with_a_live_group_is_busy() -> TestResult {
 
     assert!(matches!(err, AppError::Busy(_)), "{err:?}");
     assert_eq!(claim_count(&world, &wt.id)?, 0);
+    assert!(!world.event_kinds(&wt.id).contains(&EventKind::HolderJoined));
     Ok(())
 }
 
@@ -409,6 +414,7 @@ fn join_of_an_instance_replaced_on_every_attempt_is_busy() -> TestResult {
     log.check()?;
     assert!(matches!(err, AppError::Busy(_)), "{err:?}");
     assert_eq!(claim_count(&world, &wt.id)?, 0);
+    assert!(!world.event_kinds(&wt.id).contains(&EventKind::HolderJoined));
     Ok(())
 }
 

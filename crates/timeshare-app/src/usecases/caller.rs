@@ -24,10 +24,12 @@ pub(crate) fn parse_note(text: Option<&str>) -> Result<Option<Note>, AppError> {
 
 /// Reads the caller's session (a new Active one when it is missing), sets its id and
 /// label (for an anchor key only from a hook), applies `f`, writes it and returns
-/// it, all under the sessions lock. `up`, `hold` and `note` write sessions only through
-/// this function, so no update is lost.
+/// it, all under the sessions lock. `up`, `hold` and `note` create or change sessions only
+/// through this function, so no update is lost.
 ///
-/// A session that `f` leaves as it was is not written again.
+/// A session that `f` leaves as it was is not written again. `record_work_dir` and
+/// `renew_live_session` also write a session, each under the same lock, but only an existing
+/// one: they never create it.
 ///
 /// The lock is held only for this sequence. Take the project lock first when you need it.
 pub(crate) fn update_session(
