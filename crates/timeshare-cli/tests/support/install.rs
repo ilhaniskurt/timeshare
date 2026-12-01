@@ -67,6 +67,10 @@ if [ "$1" = install ]; then
     sleep 0.35
   done
   printf '\n' >&2
+  if [ -n "$root" ] && [ -f "$D/probe_fail" ]; then
+    echo 'error: could not compile the probe' >&2
+    exit 101
+  fi
   if [ -n "$root" ]; then
     mkdir -p "$root/bin"
     S=$(cat "$D/schema")
@@ -102,7 +106,9 @@ echo "$*" >> "$D/log"
 case "$*" in
   "plugin marketplace list --json") cat "$D/marketplaces.json" ;;
   "plugin list --json") cat "$D/plugins.json" ;;
-  *) sleep 0.5 ;;
+  *)
+    sleep 0.5
+    if [ -f "$D/claude_fail" ]; then echo 'no network' >&2; exit 1; fi ;;
 esac
 "#;
 

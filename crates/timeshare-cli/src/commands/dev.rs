@@ -3,14 +3,12 @@
 
 use super::dev_text::{UpLines, down_text, down_view, run_view};
 use super::rich::error::rich_recorded;
-use super::rich::up::Took;
-use super::up::{ServiceView, up_error_text};
+use super::up::{rows_summary, say_settled, up_error_text};
 use super::{Ctx, rich};
 use crate::args::{DevAction, DevArgs};
 use crate::output::{Done, emit_recorded_failure, error_text, finish, print_line};
 use crate::term::live::wait;
-use crate::term::look::Look;
-use crate::term::up_live::{Area, Board, Row, Stage, took_of};
+use crate::term::up_live::{Area, Board, took_of};
 use std::time::Instant;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::dev::dev_down;
@@ -80,30 +78,19 @@ fn up_live(ctx: &Ctx, run: &DevRun) -> Done {
                 ctx.emit_rich(
                     &Ok(run_view(&record)),
                     |_| String::new(),
-                    |_, look| run_summary(&rows, look, &took),
+                    |_, look| rows_summary(&rows, look, &took),
                 )
             }
-            _ => ended(ctx, &record),
+            _ => {
+                say_settled(&ctx.screen.err, &rows);
+                ended(ctx, &record)
+            }
         },
-        Err(e) => fail(ctx, &e, error_text),
+        Err(e) => {
+            say_settled(&ctx.screen.err, &rows);
+            fail(ctx, &e, error_text)
+        }
     }
-}
-
-/// The summary of a run that went well, as `up` prints it.
-fn run_summary(rows: &[Row], look: &Look, took: &Took) -> String {
-    let services: Vec<ServiceView> = rows
-        .iter()
-        .filter_map(|row| match &row.stage {
-            Stage::Done {
-                outcome,
-                url,
-                action,
-                ..
-            } => Some(ServiceView::of_run(&row.service, url, action, *outcome)),
-            Stage::Pending | Stage::Starting { .. } => None,
-        })
-        .collect();
-    rich::up::block_with(&services, look, took).render(look)
 }
 
 /// What the finished `record` says: its services, its recorded failure, or a cancel.

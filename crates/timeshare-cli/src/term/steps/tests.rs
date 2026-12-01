@@ -153,7 +153,7 @@ fn the_probe_and_the_install_are_two_rows() {
     let steps = Steps::for_update(&path(), &PluginStep::Skip);
     assert!(steps.begin_probe());
     steps.apply(&building(3, 10, "a"), now);
-    steps.end_probe(now + Duration::from_secs(52));
+    steps.end_probe(now + Duration::from_secs(52), true);
     steps.apply(
         &P::new(InstallPhase::Installing),
         now + Duration::from_secs(53),
@@ -254,7 +254,7 @@ fn no_row_is_wider_than_the_terminal_at_any_width() {
     let steps = Steps::for_update(&path(), &update_plugin());
     assert!(steps.begin_probe());
     steps.apply(&building(214, 331, "serde_json"), now);
-    steps.end_probe(now + Duration::from_secs(5));
+    steps.end_probe(now + Duration::from_secs(5), true);
     steps.apply(
         &P::new(InstallPhase::Plugin).detail("claude plugin marketplace update timeshare"),
         now + Duration::from_secs(6),
@@ -278,7 +278,7 @@ fn the_finished_steps_stay_as_lines_for_the_error_above_which_they_print() {
     let steps = Steps::for_update(&path(), &update_plugin());
     assert!(steps.begin_probe());
     steps.apply(&building(3, 10, "a"), now);
-    steps.end_probe(now + Duration::from_secs(52));
+    steps.end_probe(now + Duration::from_secs(52), true);
     steps.apply(
         &P::new(InstallPhase::Installing),
         now + Duration::from_secs(53),
@@ -324,4 +324,30 @@ fn setup_has_one_step_for_the_plugin() {
         rows[0].contains("Setting up plugin  claude plugin marketplace add /x"),
         "{rows:?}"
     );
+}
+
+#[test]
+fn a_probe_that_failed_is_not_a_finished_step() {
+    let now = Instant::now();
+    let steps = Steps::for_update(&path(), &update_plugin());
+    assert!(steps.begin_probe());
+    steps.apply(&building(3, 10, "a"), now);
+    steps.end_probe(now + Duration::from_secs(5), false);
+    assert!(steps.done_lines().is_empty());
+}
+
+#[test]
+fn an_install_that_failed_leaves_only_the_steps_that_finished() {
+    let now = Instant::now();
+    let steps = Steps::for_update(&path(), &update_plugin());
+    assert!(steps.begin_probe());
+    steps.apply(&building(3, 10, "a"), now);
+    steps.end_probe(now + Duration::from_secs(5), true);
+    steps.apply(&building(1, 10, "b"), now + Duration::from_secs(6));
+    let done: Vec<String> = steps
+        .done_lines()
+        .iter()
+        .map(|l| l.render(&look(100)))
+        .collect();
+    assert_eq!(done, ["  ✔ Building the new version  5.0s"]);
 }

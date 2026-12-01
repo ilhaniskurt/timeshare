@@ -347,3 +347,49 @@ fn times_read_as_tenths_then_minutes() {
     assert_eq!(clock_text(Duration::from_millis(12_900)), "12s");
     assert_eq!(clock_text(Duration::from_secs(125)), "2m 05s");
 }
+
+#[test]
+fn the_note_of_a_service_is_who_started_a_joined_instance_else_the_branch() -> TestResult {
+    let board = Board::new();
+    let joined = CommittedStep {
+        action: UpAction::Joined,
+        started_by: Some("s-ab12".into()),
+        branch: Some("main".into()),
+        ..step("api", "http://a")
+    };
+    board.committed(&joined)?;
+    let started = CommittedStep {
+        branch: Some("feature".into()),
+        started_by: Some("ignored".into()),
+        ..step("web", "http://w")
+    };
+    board.committed(&started)?;
+    let notes: Vec<Option<String>> = board.rows().into_iter().map(|r| r.note).collect();
+    assert_eq!(
+        notes,
+        [
+            Some("started by s-ab12".to_owned()),
+            Some("feature".to_owned())
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_dev_run_line_keeps_the_note_too() {
+    let board = Board::new();
+    board.apply(
+        &DevRunLine {
+            service: name("api"),
+            step: DevRunStep::Committed {
+                instance: id("api"),
+                url: "http://a".into(),
+                branch: Some("main".into()),
+                verb: DevRunVerb::Started,
+                started_by: None,
+            },
+        },
+        Instant::now(),
+    );
+    assert_eq!(board.rows()[0].note.as_deref(), Some("main"));
+}

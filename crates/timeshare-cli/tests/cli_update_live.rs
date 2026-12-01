@@ -148,12 +148,51 @@ fn a_failed_build_leaves_the_finished_steps_above_the_error_and_no_bar() -> Test
         !screen.contains("Building ["),
         "no progress line in the error: {screen}"
     );
+    assert!(
+        !screen.contains("✔ Installing"),
+        "a failed step is not done: {screen}"
+    );
     let done = screen.find("✔ Building the new version");
     let error = screen.find("✖");
     assert!(
         done.is_some() && done < error,
         "the finished step is above: {screen}"
     );
+    Ok(())
+}
+
+#[test]
+fn a_failed_probe_build_is_not_shown_as_done() -> TestResult {
+    let world = InstallWorld::new(FAKES)?;
+    world.installed_from(&world.checkout())?;
+    world.flag("probe_fail")?;
+    let pty = world.pty(&["update", "--yes"], SIZE)?;
+    assert_ne!(pty.exit_code(support::pty::SHOW)?, 0, "{}", pty.screen());
+    let screen = pty.screen();
+    assert!(!has_spinner(&screen), "{screen}");
+    assert!(screen.contains("✖"), "{screen}");
+    assert!(screen.contains("could not compile the probe"), "{screen}");
+    for gone in [
+        "✔ Building the new version",
+        "✔ Installing",
+        "━",
+        "○ Installing",
+    ] {
+        assert!(!screen.contains(gone), "{gone}: {screen}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_plugin_command_of_setup_is_not_shown_as_done() -> TestResult {
+    let world = InstallWorld::new(SLOW_FAKES)?;
+    world.flag("claude_fail")?;
+    let pty = world.pty(&["setup", "cc", "--yes"], SIZE)?;
+    let code = pty.exit_code(support::pty::SHOW)?;
+    let screen = pty.screen();
+    assert_ne!(code, 0, "{screen}");
+    assert!(!screen.contains("✔ Setting up plugin"), "{screen}");
+    assert!(!has_spinner(&screen), "{screen}");
     Ok(())
 }
 

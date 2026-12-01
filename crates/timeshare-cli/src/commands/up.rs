@@ -3,8 +3,9 @@
 use super::rich::up::Took;
 use super::{Call, Ctx, HolderView, holders_text, names, rich};
 use crate::args::UpArgs;
-use crate::output::{Done, hint_lines, lines_text};
-use crate::term::up_live::{Area, Board, took_of};
+use crate::output::{Done, hint_lines, lines_text, say};
+use crate::term::look::Look;
+use crate::term::up_live::{Area, Board, Row, Stage, took_of};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use timeshare_app::deps::Deps;
@@ -37,6 +38,9 @@ pub(crate) struct ServiceView {
     pub(super) capabilities: BTreeMap<String, bool>,
     pub(super) stale: Option<Vec<String>>,
     pub(super) warnings: Vec<String>,
+    /// Who started the instance, or its branch: for the summary of a dev run.
+    #[serde(skip)]
+    pub(super) note: Option<String>,
 }
 
 impl From<&ServiceReport> for ServiceView {
@@ -65,6 +69,7 @@ impl From<&ServiceReport> for ServiceView {
                 .collect(),
             stale: r.stale.clone(),
             warnings: r.warnings.clone(),
+            note: None,
         }
     }
 }
@@ -72,7 +77,7 @@ impl From<&ServiceReport> for ServiceView {
 impl ServiceView {
     /// A service as a dev run ended it: the run records no holders, capabilities or port.
     pub(super) fn of_run(
-        service: &str,
+        row: &Row,
         url: &str,
         action: &'static str,
         outcome: ReadinessOutcome,
@@ -83,7 +88,7 @@ impl ServiceView {
             Vec::new()
         };
         Self {
-            service: service.to_owned(),
+            service: row.service.clone(),
             instance: String::new(),
             url: url.to_owned(),
             port: 0,
@@ -94,7 +99,50 @@ impl ServiceView {
             capabilities: BTreeMap::new(),
             stale: None,
             warnings,
+            note: row.note.clone(),
         }
+    }
+}
+
+/// The rows of a run as `up` prints its summary: every service that reached an outcome. A
+/// row that waits or still starts is left out.
+pub(super) fn rows_summary(rows: &[Row], look: &Look, took: &Took) -> String {
+    let services: Vec<ServiceView> = rows
+        .iter()
+        .filter_map(|row| match &row.stage {
+            Stage::Done {
+                outcome,
+                url,
+                action,
+                ..
+            } => Some(ServiceView::of_run(row, url, action, *outcome)),
+            Stage::Pending | Stage::Starting { .. } => None,
+        })
+        .collect();
+    rich::up::block_with(&services, look, took).render(look)
+}
+
+/// On a rich stderr, the services of a run that are up, above the error that the caller
+/// prints next: what stays up when a later service fails. Prints nothing when none is.
+pub(super) fn say_settled(look: &Look, rows: &[Row]) {
+    if !look.rich {
+        return;
+    }
+    let up: Vec<Row> = rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.stage,
+                Stage::Done {
+                    outcome: ReadinessOutcome::Answered | ReadinessOutcome::Listening,
+                    ..
+                }
+            )
+        })
+        .cloned()
+        .collect();
+    if !up.is_empty() {
+        say(&format!("{}\n\n", rows_summary(&up, look, &took_of(&up))));
     }
 }
 
@@ -135,7 +183,11 @@ fn view_live(ctx: &Ctx, req: &UpRequest) -> (Result<UpView, AppError>, Took) {
         wait_on_join: false,
     };
     let result = up_with(&ctx.deps, req, &watch).map(|r| to_view(&r));
-    (result, took_of(&area.finish()))
+    let rows = area.finish();
+    if result.is_err() {
+        say_settled(&look, &rows);
+    }
+    (result, took_of(&rows))
 }
 
 fn to_view(r: &UpReport) -> UpView {

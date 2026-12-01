@@ -171,7 +171,9 @@ fn watched<T>(
     let steps = Steps::for_plugin(name);
     let area = Area::start(*look, &steps);
     let result = work(&steps);
-    steps.finish(Instant::now());
+    if result.is_ok() {
+        steps.finish(Instant::now());
+    }
     area.end();
     result
 }

@@ -34,6 +34,27 @@ cmd = ["sh", "-c", "echo boom-from-api; exit 3"]
 ready = { http = "/" }
 "#;
 
+/// `api` is fine; `web` waits for it and then exits at once.
+const WEB_FAILS: &str = r#"name = "demo"
+
+[services.api]
+runtime = "command"
+cmd = ["sh", "-c", "sleep 0.5; exec python3 -I -m http.server $0 --bind 127.0.0.1", "{port}"]
+ready = { http = "/" }
+linger = "1s"
+
+[services.web]
+runtime = "command"
+cmd = ["sh", "-c", "echo boom-from-web; exit 3"]
+ready = { http = "/" }
+depends_on = ["api"]
+linger = "1s"
+
+[profiles.default]
+services = ["web"]
+mode = "here"
+"#;
+
 const NEEDLES: &[&str] = &["http.server"];
 const LIMIT: Duration = Duration::from_secs(30);
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -183,5 +204,55 @@ fn dev_up_with_stdout_piped_streams_the_plain_lines_and_draws_no_area() -> TestR
     assert!(out.contains("started"), "{out:?}");
     assert!(!out.contains('\x1b'), "{out:?}");
     assert!(!has_spinner(&text(&pty.raw())), "{:?}", text(&pty.raw()));
+    Ok(())
+}
+
+/// The rows of services that are up come above the error of the one that failed.
+#[track_caller]
+fn assert_settled_above_the_error(pty: &Pty) {
+    let screen = pty.screen();
+    let up = screen.find("✔ api  ready");
+    let error = screen.find("✖ web");
+    assert!(up.is_some() && error.is_some() && up < error, "{screen}");
+    assert!(screen.contains("http://localhost:"), "{screen}");
+    assert!(!has_spinner(&screen), "{screen}");
+    for gone in ["starting", "○", "waits"] {
+        assert!(!screen.contains(gone), "{gone}: {screen}");
+    }
+}
+
+#[test]
+fn dev_up_that_fails_shows_the_services_that_are_up_above_the_error() -> TestResult {
+    let world = Detached::new(WEB_FAILS, NEEDLES)?;
+    let pty = Pty::start(&world, &["dev", "up"], &[])?;
+    assert_ne!(pty.exit_code(LIMIT)?, 0, "{}", pty.screen());
+    assert_settled_above_the_error(&pty);
+    assert!(pty.screen().contains("boom-from-web"), "{}", pty.screen());
+    Ok(())
+}
+
+#[test]
+fn up_that_fails_in_a_later_layer_shows_the_services_that_are_up_above_the_error() -> TestResult {
+    let world = Detached::new(WEB_FAILS, NEEDLES)?;
+    let pty = Pty::start(&world, &["up", "web"], &[])?;
+    assert_ne!(pty.exit_code(LIMIT)?, 0, "{}", pty.screen());
+    assert_settled_above_the_error(&pty);
+    Ok(())
+}
+
+#[test]
+fn dev_up_keeps_the_branch_of_a_started_service_in_its_summary() -> TestResult {
+    let world = world()?;
+    let branch = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(world.repo.path())
+        .output()?;
+    let branch = text(&branch.stdout).trim().to_owned();
+    assert!(!branch.is_empty());
+    let pty = Pty::start(&world, &["dev", "up"], &[])?;
+    assert_eq!(pty.exit_code(LIMIT)?, 0, "{}", pty.screen());
+    let screen = pty.screen();
+    let notes = screen.lines().filter(|l| l.trim() == branch).count();
+    assert_eq!(notes, 2, "one dim note row for each service: {screen}");
     Ok(())
 }

@@ -51,6 +51,7 @@ pub(crate) fn block_with(services: &[ServiceView], look: &Look, took: &Took) -> 
             facts.push(link(&service.url));
         }
         let mut texts = Vec::new();
+        texts.extend(service.note.clone());
         if !state {
             texts.push(readiness(service).to_owned());
         }

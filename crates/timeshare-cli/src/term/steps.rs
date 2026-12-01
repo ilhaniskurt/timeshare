@@ -154,11 +154,14 @@ impl Steps {
         inner.probing
     }
 
-    /// The probe is over.
-    pub(crate) fn end_probe(&self, now: Instant) {
+    /// The probe is over. Its step is done only when it `worked`: a step that failed is
+    /// not shown as finished.
+    pub(crate) fn end_probe(&self, now: Instant, worked: bool) {
         let mut inner = locked(&self.inner);
         inner.probing = false;
-        if let Some(at) = inner.rows.iter().position(|r| r.kind == Kind::Probe) {
+        if let Some(at) = inner.rows.iter().position(|r| r.kind == Kind::Probe)
+            && worked
+        {
             close(&mut inner.rows[at], now);
         }
     }
@@ -220,7 +223,8 @@ impl Steps {
         };
     }
 
-    /// The work is over: what runs is done.
+    /// The work went well: what runs is done. After a failure call nothing: the step that
+    /// was running stays unfinished and is not listed by [`Steps::done_lines`].
     pub(crate) fn finish(&self, now: Instant) {
         for row in &mut locked(&self.inner).rows {
             close(row, now);

@@ -22,7 +22,7 @@ use timeshare_app::error::AppError;
 use timeshare_app::usecases::logs::tail_of;
 use timeshare_app::usecases::up::UpAction;
 use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver};
-use timeshare_domain::dev_run::{DevRunLine, DevRunStep};
+use timeshare_domain::dev_run::{DevRunLine, DevRunStep, DevRunVerb};
 use timeshare_domain::ids::{InstanceId, ServiceName};
 use timeshare_domain::instance::ReadinessOutcome;
 
@@ -65,6 +65,8 @@ pub(crate) enum Stage {
 pub(crate) struct Row {
     pub service: String,
     pub waits_for: Vec<String>,
+    /// Who started a joined instance, else the branch it runs.
+    pub note: Option<String>,
     pub stage: Stage,
 }
 
@@ -80,6 +82,7 @@ impl State {
             self.rows.push(Row {
                 service: service.to_owned(),
                 waits_for: Vec::new(),
+                note: None,
                 stage: Stage::Pending,
             });
             self.rows.len() - 1
@@ -140,6 +143,13 @@ impl Board {
         }
     }
 
+    fn set_note(&self, service: &str, started_by: Option<&str>, branch: Option<&str>) {
+        let note = started_by
+            .map(|by| format!("started by {by}"))
+            .or_else(|| branch.map(str::to_owned));
+        locked(&self.state).row(service).note = note;
+    }
+
     /// `took` is how long the wait lasted when it is known (a dev run says it); else the
     /// time since the commit.
     fn settle(
@@ -181,8 +191,15 @@ impl Board {
                 instance,
                 url,
                 verb,
-                ..
-            } => self.commit((service, instance), url, verb.as_str(), now),
+                branch,
+                started_by,
+            } => {
+                self.commit((service, instance), url, verb.as_str(), now);
+                let by = started_by
+                    .as_deref()
+                    .filter(|_| *verb == DevRunVerb::Joined);
+                self.set_note(service, by, branch.as_deref());
+            }
             DevRunStep::Ready {
                 outcome, after_ms, ..
             } => self.settle(
@@ -249,6 +266,12 @@ impl UpObserver for Board {
     fn committed(&self, step: &CommittedStep) -> Result<(), AppError> {
         let id = (step.service.0.as_str(), &step.instance);
         self.commit(id, &step.url, action_word(&step.action), Instant::now());
+        let joined = matches!(
+            step.action,
+            UpAction::Joined | UpAction::JoinedDespiteMismatch { .. }
+        );
+        let by = step.started_by.as_deref().filter(|_| joined);
+        self.set_note(&step.service.0, by, step.branch.as_deref());
         Ok(())
     }
 

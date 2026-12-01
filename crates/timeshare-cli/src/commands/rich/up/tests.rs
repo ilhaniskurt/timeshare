@@ -245,3 +245,15 @@ fn the_time_is_the_last_column_to_stay_when_the_terminal_is_narrow() {
         "{narrow}"
     );
 }
+
+#[test]
+fn the_note_of_a_dev_run_service_is_a_dim_fact_before_the_rest() {
+    let ready = Some(ReadinessOutcome::Answered);
+    let mut api = service("api", UpAction::Started, ready);
+    api.holders.clear();
+    api.capabilities.clear();
+    api.note = Some("started by s-ab12".into());
+    let out = text(&[api], 100);
+    let row = out.lines().nth(1).unwrap_or_default();
+    assert_eq!(row.trim(), "started by s-ab12", "{out}");
+}

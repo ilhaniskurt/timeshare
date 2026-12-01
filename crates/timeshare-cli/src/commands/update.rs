@@ -187,7 +187,7 @@ fn install_binary_and_plugin(
         Some(steps) if steps.begin_probe() => {
             area = Some(Area::start(look, steps));
             let probed = probe_schema(install, check, steps);
-            steps.end_probe(Instant::now());
+            steps.end_probe(Instant::now(), probed.is_ok());
             probed
         }
         Some(_) => wait(&look, "Checking the new version", || {
@@ -222,7 +222,7 @@ fn install_binary_and_plugin(
         }
     }
     let applied = update_apply(&ctx.deps, install, &check, stop_running, observer);
-    if let Some(steps) = &steps {
+    if let Some(steps) = steps.as_ref().filter(|_| applied.is_ok()) {
         steps.finish(Instant::now());
     }
     match applied {
