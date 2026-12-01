@@ -260,7 +260,7 @@ fn the_bottom_panel_shrinks_to_one_row_under_12_rows_and_goes_under_6() -> TestR
     assert_eq!(
         shot.rows()
             .iter()
-            .filter(|r| r.starts_with("line "))
+            .filter(|r| r.starts_with(" line "))
             .count(),
         5
     );
@@ -276,7 +276,7 @@ fn the_bottom_panel_shrinks_to_one_row_under_12_rows_and_goes_under_6() -> TestR
         "{}",
         shot.text()
     );
-    assert!(shot.rows().iter().any(|r| r.starts_with("line ")));
+    assert!(shot.rows().iter().any(|r| r.starts_with(" line ")));
 
     // From 7 rows the one row is there, with a row of log; at 6 rows the log keeps the room.
     let model = opened(spec_view(), (80, 7), &log);
@@ -285,7 +285,7 @@ fn the_bottom_panel_shrinks_to_one_row_under_12_rows_and_goes_under_6() -> TestR
     assert_eq!(
         shot.rows()
             .iter()
-            .filter(|r| r.starts_with("line "))
+            .filter(|r| r.starts_with(" line "))
             .count(),
         1
     );
@@ -295,7 +295,7 @@ fn the_bottom_panel_shrinks_to_one_row_under_12_rows_and_goes_under_6() -> TestR
     assert_eq!(
         shot.rows()
             .iter()
-            .filter(|r| r.starts_with("line "))
+            .filter(|r| r.starts_with(" line "))
             .count(),
         2
     );
@@ -310,12 +310,18 @@ fn a_line_that_is_cut_at_the_top_shows_its_last_rows() -> TestResult {
     let shot = render(&model, 80, 11)?;
     assert_eq!(
         shot.row(2),
-        wide_line.chars().skip(80).take(80).collect::<String>(),
+        format!(
+            " {}",
+            wide_line.chars().skip(79).take(79).collect::<String>()
+        ),
         "{}",
         shot.text()
     );
-    assert_eq!(shot.row(3), wide_line.chars().skip(160).collect::<String>());
-    assert_eq!(shot.row(4), "b");
+    assert_eq!(
+        shot.row(3),
+        format!(" {}", wide_line.chars().skip(158).collect::<String>())
+    );
+    assert_eq!(shot.row(4), " b");
     Ok(())
 }
 
@@ -547,7 +553,7 @@ fn pane_height(shot: &Shot) -> u16 {
     u16::try_from(
         shot.rows()
             .iter()
-            .filter(|r| r.starts_with("line "))
+            .filter(|r| r.starts_with(" line "))
             .count(),
     )
     .unwrap_or(0)
@@ -591,9 +597,10 @@ fn long_lines_wrap() -> TestResult {
     let rows: Vec<String> = (first..first + 3).map(|y| shot.row(y)).collect();
     assert_eq!(
         rows.iter().map(|r| r.chars().count()).collect::<Vec<_>>(),
-        [80, 80, 40]
+        [80, 80, 43]
     );
-    assert_eq!(rows.concat(), text);
+    let letters: String = rows.iter().map(|r| r.trim_start()).collect();
+    assert_eq!(letters, text);
     Ok(())
 }
 
@@ -807,7 +814,7 @@ fn the_url_is_never_clipped_without_a_sign() -> TestResult {
     let shot = render(&model, 60, 20)?;
     let row = shot.row(shot.row_of("https://localhost:7078")?);
     assert!(
-        row.starts_with("url"),
+        row.starts_with(" url"),
         "the url has a row of its own: {row}"
     );
     assert!(shot.has("state") && shot.has("holders"), "{}", shot.text());
@@ -942,7 +949,7 @@ fn the_full_bottom_panel_leaves_half_of_a_small_body_to_the_log() -> TestResult 
     let log_rows = shot
         .rows()
         .iter()
-        .filter(|r| r.starts_with("line "))
+        .filter(|r| r.starts_with(" line "))
         .count();
     assert_eq!(log_rows, 4, "{}", shot.text());
     Ok(())
@@ -1132,5 +1139,112 @@ fn a_search_inside_a_cluster_draws_the_rows_the_model_counted() -> TestResult {
             "selected: {needle} in {text}"
         );
     }
+    Ok(())
+}
+
+/// The column of the first cell of every row that holds `needle`.
+fn columns_of(shot: &Shot, needle: &str) -> Vec<u16> {
+    shot.find_all(needle).into_iter().map(|(x, _)| x).collect()
+}
+
+#[test]
+fn the_log_the_failure_the_panel_and_the_footer_start_in_column_one() -> TestResult {
+    for (w, h) in [(124, 32), (80, 24)] {
+        let model = opened(failed_view(), (w, h), &FakeLog::numbered(100));
+        let shot = render(&model, w, h)?;
+        assert_eq!(columns_of(&shot, "line 9").first(), Some(&1), "{w}x{h}");
+        for needle in [
+            "running instances differ from this checkout: web",
+            "←→ 0-9 tabs",
+        ] {
+            assert_eq!(
+                columns_of(&shot, needle).first(),
+                Some(&1),
+                "{needle} at {w}x{h}\n{}",
+                shot.text()
+            );
+        }
+        // Every row of the body leaves column 0 blank, except the rules.
+        for y in 2..h - 1 {
+            let row = shot.row(y);
+            let first = row.chars().next();
+            assert!(
+                matches!(first, None | Some(' ' | '─')),
+                "row {y} at {w}x{h}: {row}"
+            );
+        }
+    }
+    let model = opened(spec_view(), (80, 24), &FakeLog::numbered(100));
+    let shot = render(&model, 80, 24)?;
+    for label in ["state", "holders"] {
+        assert_eq!(
+            columns_of(&shot, label).first(),
+            Some(&1),
+            "{label}\n{}",
+            shot.text()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_holders_of_the_side_panel_use_the_value_column() -> TestResult {
+    let v = api_with(|r| {
+        r.holders[1].line.note = Some("testing the map stream with a long note".into());
+        r.holders[1].line.mismatch = Some(vec![
+            "api".into(),
+            "config".into(),
+            "dependencies".into(),
+            "something-long".into(),
+        ]);
+    });
+    let model = opened(v, (124, 40), &FakeLog::numbered(5));
+    let shot = render(&model, 124, 40)?;
+    let (value, _) = shot.find("ready").ok_or("no state value")?;
+    let (label, _) = shot.find("state").ok_or("no state label")?;
+    let (holders, heading_row) = shot.find("holders").ok_or("no heading")?;
+    assert_eq!(holders, label, "the heading is at the label column");
+    let above: String = shot
+        .row(heading_row - 1)
+        .chars()
+        .skip(usize::from(label))
+        .collect();
+    assert!(
+        above.trim().is_empty(),
+        "a blank row above the heading\n{}",
+        shot.text()
+    );
+    assert!(
+        shot.style_of("holders")?
+            .add_modifier
+            .contains(Modifier::DIM),
+        "dim like a header of Home"
+    );
+    let cb = shot.row_of("s-cb87")?;
+    let (status, _) = shot.find("live · hold 22m left").ok_or("no status")?;
+    assert_eq!(status, value, "the status is at the value column");
+    let first_row = usize::from(cb) + 1;
+    let rows = shot.rows();
+    // The note and the differs list wrap, and every row keeps the value column.
+    let mut seen = 0;
+    for row in rows.iter().skip(first_row).take(6) {
+        let cells: Vec<char> = row.chars().collect();
+        let start = usize::from(value);
+        if cells.iter().take(start).any(|c| *c != ' ' && *c != '│') {
+            break;
+        }
+        if cells.iter().skip(start).all(|c| *c == ' ') {
+            break;
+        }
+        assert_eq!(cells.get(start - 1), Some(&' '), "{row}");
+        assert_ne!(cells.get(start), Some(&' '), "{row}");
+        seen += 1;
+    }
+    assert!(
+        seen >= 3,
+        "the note and the list wrap over rows\n{}",
+        shot.text()
+    );
+    assert!(shot.has("differs: api"), "{}", shot.text());
     Ok(())
 }

@@ -85,7 +85,7 @@ fn the_side_panel_has_a_rule_to_its_left_and_the_bottom_panel_above() -> TestRes
 fn log_rows(shot: &Shot) -> Vec<String> {
     shot.rows()
         .into_iter()
-        .filter(|row| row.starts_with("line "))
+        .filter(|row| row.starts_with(" line "))
         .collect()
 }
 
@@ -107,11 +107,16 @@ fn the_model_and_the_screen_agree_on_the_log_area() -> TestResult {
         let shot = render(&model, w, h)?;
         let rows = log_rows(&shot);
         assert_eq!(rows.len(), usize::from(pane_h), "{w}x{h}\n{}", shot.text());
-        let log_part = |r: &String| r.chars().take(usize::from(pane_w)).collect::<String>();
+        let log_part = |r: &String| {
+            r.chars()
+                .skip(1)
+                .take(usize::from(pane_w))
+                .collect::<String>()
+        };
         let last = rows.last().map(|r| log_part(r).trim_end().to_owned());
         assert_eq!(last.as_deref(), Some("line 299"), "{w}x{h}");
         for row in &rows {
-            let rest: String = row.chars().skip(usize::from(pane_w)).collect();
+            let rest: String = row.chars().skip(usize::from(pane_w) + 1).collect();
             assert!(
                 rest.trim().is_empty() || rest.trim_start().starts_with('│'),
                 "{rest}"
@@ -151,27 +156,27 @@ fn a_failure_text_takes_rows_from_the_log() {
 #[test]
 fn a_tab_without_an_instance_has_the_whole_body() {
     let (w, h) = pane_size((124, 32), false, None);
-    assert_eq!((w, h), (124, areas((124, 32)).body.height));
+    assert_eq!((w, h), (124 - GUTTER, areas((124, 32)).body.height));
 }
 
 #[test]
 fn the_panel_comes_at_110_columns() {
     assert_eq!(SIDE_PANEL_MIN, 110);
-    assert_eq!(pane_size((110, 30), true, None).0, 110 - 38);
-    assert_eq!(pane_size((109, 30), true, None).0, 109);
+    assert_eq!(pane_size((110, 30), true, None).0, 110 - 38 - GUTTER);
+    assert_eq!(pane_size((109, 30), true, None).0, 109 - GUTTER);
 }
 
 #[test]
 fn the_footer_shows_the_status_in_place_of_the_keys() -> TestResult {
     let mut model = model_of(spec_view(), (100, 24));
     let shot = render(&model, 100, 24)?;
-    assert!(shot.row(23).starts_with("←→ 0-9 tabs"), "{}", shot.row(23));
+    assert!(shot.row(23).starts_with(" ←→ 0-9 tabs"), "{}", shot.row(23));
     assert!(shot.row(23).ends_with("q quit · ^Q leave + quit"));
     // `j` on Home does nothing; `r` on a tab with no instance says so.
     press(&mut model, KeyCode::Char('u'));
     let shot = render(&model, 100, 24)?;
     assert!(
-        shot.row(23).starts_with("this project has no profiles"),
+        shot.row(23).starts_with(" this project has no profiles"),
         "{}",
         shot.row(23)
     );
@@ -192,19 +197,19 @@ fn the_keys_of_the_footer_follow_the_tab() -> TestResult {
     assert!(
         render(&model, 124, 24)?
             .row(23)
-            .starts_with("←→ 0-9 tabs · r restart · / search · f follow")
+            .starts_with(" ←→ 0-9 tabs · r restart · / search · f follow")
     );
     open(&mut model, 2, &log);
     assert!(
         render(&model, 124, 24)?
             .row(23)
-            .starts_with("←→ 0-9 tabs · j join · / search")
+            .starts_with(" ←→ 0-9 tabs · j join · / search")
     );
     press(&mut model, KeyCode::Char('v'));
     assert!(
         render(&model, 124, 24)?
             .row(23)
-            .starts_with("↑↓ extend · y copy · Esc cancel")
+            .starts_with(" ↑↓ extend · y copy · Esc cancel")
     );
     Ok(())
 }
@@ -218,7 +223,7 @@ fn a_planned_tab_has_only_the_tab_keys() -> TestResult {
     press(&mut model, KeyCode::Char('3'));
     let shot = render(&model, 124, 24)?;
     assert!(
-        shot.row(23).starts_with("←→ 0-9 tabs · ? help"),
+        shot.row(23).starts_with(" ←→ 0-9 tabs · ? help"),
         "{}",
         shot.text()
     );

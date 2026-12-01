@@ -235,3 +235,18 @@ fn a_profile_list_that_loses_its_profiles_while_open_still_draws() -> TestResult
     assert!(shot.has("Launch a profile"), "{}", shot.text());
     Ok(())
 }
+
+#[test]
+fn the_boxes_have_rounded_dim_borders_like_the_boxes_of_home() -> TestResult {
+    let mut model = model_of(spec_view(), (100, 30));
+    press(&mut model, KeyCode::Char('?'));
+    let shot = render(&model, 100, 30)?;
+    let (x, y) = shot.find("╭").ok_or("no rounded corner")?;
+    assert!(shot.has("╯"), "{}", shot.text());
+    assert!(!shot.has("┌"), "{}", shot.text());
+    assert!(
+        shot.style_at(x, y).add_modifier.contains(Modifier::DIM),
+        "the border is dim"
+    );
+    Ok(())
+}

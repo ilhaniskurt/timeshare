@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Widget};
+use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use timeshare_app::usecases::dev_run::ProfileView;
 use timeshare_domain::resolution::Mode;
 
@@ -88,7 +88,10 @@ fn boxed(frame: &mut Frame<'_>, body: Rect, spec: &BoxSpec<'_>) {
         box_width,
         height,
     );
-    let block = Block::bordered().title(format!(" {title} "));
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim())
+        .title(format!(" {title} "));
     let inner = block.inner(area);
     Clear.render(area, frame.buffer_mut());
     block.render(area, frame.buffer_mut());

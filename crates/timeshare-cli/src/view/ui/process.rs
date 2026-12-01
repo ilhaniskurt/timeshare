@@ -4,12 +4,12 @@
 use crate::view::ansi::Piece;
 use crate::view::model::{Model, newest_run};
 use crate::view::tabs::Tab;
-use crate::view::ui::SIDE_PANEL_MIN;
 use crate::view::ui::log;
 use crate::view::ui::text::{
     self, cells, clip, colored, dim, hanging, label_piece, line_of, no_holders, pad, piece, plain,
-    put, short, started_by, state_color, state_word, wrapped,
+    put, short, started_by, state_color, state_word, width, wrapped,
 };
+use crate::view::ui::{GUTTER, SIDE_PANEL_MIN};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -70,6 +70,7 @@ pub(crate) fn areas(
     failure: Option<&DevRunFailure>,
 ) -> Areas {
     let (panel, rest) = split_panel(body, screen_height, has_instance);
+    let rest = indented(rest);
     let rows = failure.map_or(0, |f| {
         let cap = if has_instance {
             rest.height / 2
@@ -84,6 +85,12 @@ pub(crate) fn areas(
         log: Rect::new(rest.x, rest.y + rows, rest.width, rest.height - rows),
         panel,
     }
+}
+
+/// `area` without the gutter at its left.
+fn indented(area: Rect) -> Rect {
+    let gutter = GUTTER.min(area.width);
+    Rect::new(area.x + gutter, area.y, area.width - gutter, area.height)
 }
 
 fn split_panel(body: Rect, screen_height: u16, has_instance: bool) -> (Panel, Rect) {
@@ -454,21 +461,28 @@ fn status_pieces(holder: &HolderRow) -> Vec<Piece> {
     status
 }
 
-/// A holder: the label (the caller's in blue), the liveness and the time left; then the
-/// note and the mismatch, each on a dim line of its own.
+/// A holder: the label (the caller's in blue) and the status at the value column of the
+/// fields when the label fits there; then the note and the mismatch below, at that column.
 fn holder_lines(holder: &HolderRow, limit: u16) -> Vec<Line<'static>> {
     let line = &holder.line;
-    let prefix = [label_piece(&line.label, line.is_caller), plain("  ")];
+    let fits = width(&line.label) < LABEL;
+    let prefix = if fits {
+        vec![label_piece(&pad(&line.label, LABEL), line.is_caller)]
+    } else {
+        vec![label_piece(&line.label, line.is_caller), plain("  ")]
+    };
     let mut lines = hanging(&prefix, &status_pieces(holder), limit);
+    let indent = [plain(" ".repeat(LABEL))];
     if let Some(note) = &line.note {
-        lines.extend(wrapped(&format!("  \"{note}\""), dim(), limit));
-    }
-    if let Some(names) = line.mismatch.as_ref().filter(|m| !m.is_empty()) {
-        lines.extend(wrapped(
-            &format!("  differs: {}", names.join(", ")),
-            dim(),
+        lines.extend(hanging(
+            &indent,
+            &[piece(format!("\"{note}\""), dim())],
             limit,
         ));
+    }
+    if let Some(names) = line.mismatch.as_ref().filter(|m| !m.is_empty()) {
+        let text = format!("differs: {}", names.join(", "));
+        lines.extend(hanging(&indent, &[piece(text, dim())], limit));
     }
     lines
 }
@@ -518,7 +532,7 @@ fn bottom_panel(buf: &mut Buffer, area: Rect, rows: u16, shown: &Shown<'_>) {
         return;
     }
     buf.set_string(area.x, area.y, "─".repeat(usize::from(area.width)), dim());
-    let content = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let content = indented(Rect::new(area.x, area.y + 1, area.width, area.height - 1));
     let row = shown.row;
     if rows == 1 {
         put(buf, content, &[one_row(shown, content.width)]);

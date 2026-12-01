@@ -293,9 +293,22 @@ pub(crate) fn hanging(prefix: &[Piece], rest: &[Piece], limit: u16) -> Vec<Line<
             } else {
                 vec![plain(" ".repeat(indent))]
             };
+            let row = if n == 0 { row } else { trim_start(row) };
             line_of([head, row].concat())
         })
         .collect()
+}
+
+/// `row` without the blanks at its start: a row that continues a text starts at its indent.
+fn trim_start(mut row: Vec<Piece>) -> Vec<Piece> {
+    while let Some(first) = row.first_mut() {
+        first.text = first.text.trim_start().to_owned();
+        if !first.text.is_empty() {
+            break;
+        }
+        row.remove(0);
+    }
+    row
 }
 
 /// A text cut into rows of `limit` columns, one `Line` each. Newlines are spaces.

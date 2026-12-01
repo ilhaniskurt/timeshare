@@ -28,6 +28,9 @@ use timeshare_domain::instance::InstanceState;
 /// From this width the info panel of a process is at the right, else at the bottom.
 pub(crate) const SIDE_PANEL_MIN: u16 = 110;
 
+/// The blank columns at the left of every part of the screen.
+pub(crate) const GUTTER: u16 = 1;
+
 /// The right side of the footer.
 const FOOTER_RIGHT: &str = "q quit · ^Q leave + quit";
 
@@ -104,9 +107,19 @@ fn footer(frame: &mut Frame<'_>, area: Rect, model: &Model) {
     let right_w = u16::try_from(right.width()).unwrap_or(u16::MAX);
     let left_area = if area.width >= right_w.saturating_add(12) {
         put_right(frame.buffer_mut(), area, &right);
-        Rect::new(area.x, area.y, area.width - right_w - 1, area.height)
+        Rect::new(
+            area.x + GUTTER,
+            area.y,
+            area.width - right_w - 1 - GUTTER,
+            area.height,
+        )
     } else {
-        area
+        Rect::new(
+            area.x + GUTTER.min(area.width),
+            area.y,
+            area.width.saturating_sub(GUTTER),
+            area.height,
+        )
     };
     let left = if let Some(status) = model.status() {
         vec![plain(status)]
