@@ -7,6 +7,7 @@ use common::{MAIN, WT, identity, project, running, stored_opt, svc, world};
 use std::path::Path;
 use std::time::Duration;
 use timeshare_app::ports::config::ConfigError;
+use timeshare_app::ports::git::GitError;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind, IdentityError};
 use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{self, TestResult, World};
@@ -14,7 +15,9 @@ use timeshare_app::usecases::activity::{
     ActivityKind, record_activity, record_work_dir, track_activity,
 };
 use timeshare_app::usecases::guard::guard_command;
-use timeshare_app::usecases::session_hooks::{EndReason, StartContext, session_end, session_start};
+use timeshare_app::usecases::session_hooks::{
+    EndReason, StartContext, session_end, session_start, subagent_start,
+};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::event::EventKind;
 use timeshare_domain::ids::SessionId;
@@ -732,6 +735,110 @@ fn intro_is_complete_when_the_instance_block_is_cut() -> TestResult {
         "the instance block keeps its cap: {instances}"
     );
     assert!(lines[14].contains("more (timeshare ls)"), "{instances}");
+    Ok(())
+}
+
+#[test]
+fn subagent_start_gives_intro_and_instances_without_a_session_record() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut web = running(&world, "web", MAIN, 100)?;
+    claim(&world, &mut web)?;
+    set_caller(&world, "sess-a");
+    let sessions = world.store().sessions()?;
+
+    let context = subagent_start(&world.deps(), MAIN.as_ref(), &hint())?;
+
+    let intro = context.intro.ok_or("the intro is missing")?;
+    assert_eq!(intro.lines().count(), 3, "{intro}");
+    assert!(!intro.contains("Tell each subagent"), "{intro}");
+    let instances = context.instances.ok_or("the instance block is missing")?;
+    assert!(
+        instances.starts_with("[timeshare] Shared dev servers for this project:\n"),
+        "{instances}"
+    );
+    assert!(
+        instances.contains("timeshare: web running at"),
+        "{instances}"
+    );
+    assert_eq!(world.store().sessions()?, sessions);
+    Ok(())
+}
+
+#[test]
+fn subagent_start_registers_no_session_and_runs_no_sweep() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let gone = running(&world, "web", MAIN, 100)?;
+    world.processes().kill(100);
+    world.processes().kill(101);
+    world.processes().empty_group(101);
+    set_caller(&world, "sess-a");
+
+    subagent_start(&world.deps(), MAIN.as_ref(), &hint())?;
+
+    assert_eq!(world.store().sessions()?, Vec::<Session>::new());
+    assert!(stored_opt(&world, &gone)?.is_some(), "no sweep ran");
+    Ok(())
+}
+
+#[test]
+fn subagent_start_outside_a_project_is_empty() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    set_caller(&world, "sess-a");
+
+    let context = subagent_start(&world.deps(), "/elsewhere".as_ref(), &hint());
+
+    assert_eq!(context, Ok(StartContext::default()));
+    assert_eq!(world.store().sessions()?, Vec::<Session>::new());
+    Ok(())
+}
+
+#[test]
+fn subagent_start_with_a_broken_config_is_empty_even_without_git() {
+    let world = world(&[svc("web")], &[]);
+    world.config().set_error(
+        MAIN,
+        ConfigError {
+            file: None,
+            key: None,
+            message: "broken".into(),
+        },
+    );
+    world
+        .git()
+        .set_error(MAIN, GitError::NotInstalled(MAIN.into()));
+    set_caller(&world, "sess-a");
+
+    assert_eq!(
+        subagent_start(&world.deps(), MAIN.as_ref(), &hint()),
+        Ok(StartContext::default())
+    );
+}
+
+#[test]
+fn session_start_with_a_broken_config_and_no_git_says_so_in_the_intro() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    world.config().set_error(
+        MAIN,
+        ConfigError {
+            file: None,
+            key: None,
+            message: "broken".into(),
+        },
+    );
+    world
+        .git()
+        .set_error(MAIN, GitError::NotInstalled(MAIN.into()));
+    set_caller(&world, "sess-a");
+
+    let context = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
+
+    assert!(
+        context
+            .intro
+            .ok_or("no notice")?
+            .starts_with("[timeshare] ")
+    );
+    assert_eq!(context.instances, None);
     Ok(())
 }
 

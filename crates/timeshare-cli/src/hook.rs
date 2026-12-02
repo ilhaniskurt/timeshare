@@ -22,7 +22,9 @@ use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::activity::{ActivityKind, record_activity, track_activity};
 use timeshare_app::usecases::events::{events, events_text};
 use timeshare_app::usecases::guard::guard_command;
-use timeshare_app::usecases::session_hooks::{EndReason, StartContext, session_end, session_start};
+use timeshare_app::usecases::session_hooks::{
+    EndReason, StartContext, session_end, session_start, subagent_start,
+};
 use timeshare_domain::session::HolderKind;
 use timeshare_domain::telemetry::Fact;
 
@@ -44,9 +46,15 @@ struct HookPayload {
     tool_name: Option<String>,
     tool_input: Option<Value>,
     /// Set when the hook runs for a subagent.
-    #[expect(dead_code, reason = "read by the SubagentStart hook of Task 3")]
+    #[expect(
+        dead_code,
+        reason = "read by the guard record and the report counters of a later task"
+    )]
     agent_id: Option<String>,
-    #[expect(dead_code, reason = "read by the SubagentStart hook of Task 3")]
+    #[expect(
+        dead_code,
+        reason = "read by the guard record and the report counters of a later task"
+    )]
     agent_type: Option<String>,
 }
 
@@ -59,16 +67,18 @@ enum HookEvent {
     PostToolUse,
     Stop,
     SessionEnd,
+    SubagentStart,
 }
 
 impl HookEvent {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::SessionStart,
         Self::UserPromptSubmit,
         Self::PreToolUse,
         Self::PostToolUse,
         Self::Stop,
         Self::SessionEnd,
+        Self::SubagentStart,
     ];
 
     /// The event with this Claude Code name; `None` for an event timeshare ignores.
@@ -85,6 +95,7 @@ impl HookEvent {
             Self::PostToolUse => "PostToolUse",
             Self::Stop => "Stop",
             Self::SessionEnd => "SessionEnd",
+            Self::SubagentStart => "SubagentStart",
         }
     }
 }
@@ -190,6 +201,10 @@ fn dispatch(
                 Ok(start_context(event, started))
             }
             None => news(ActivityKind::Start),
+        },
+        HookEvent::SubagentStart => match project {
+            Some(cwd) => Ok(start_context(event, subagent_start(&deps, cwd, &hint)?)),
+            None => Ok(None),
         },
         HookEvent::UserPromptSubmit | HookEvent::PostToolUse => news(ActivityKind::Active),
         HookEvent::PreToolUse => {

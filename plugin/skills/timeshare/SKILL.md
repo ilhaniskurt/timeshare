@@ -65,6 +65,10 @@ Other sessions, and the user, depend on the instances you see.
     hold, do not run them; ask the user.
 11. **Leave when done.** `timeshare leave <service>` (or `timeshare leave --all`) when you
     no longer need it. Do not leave while a background command still uses it.
+12. **Brief your subagents.** When you start a subagent that needs a running server, say in
+    its brief that the project's servers run through timeshare: it calls `up` for the URL
+    and `leave` when it has finished, and it does not start the service itself. A subagent
+    gets a short timeshare note at its start, but the brief is where it reads its task.
 
 ## Setup and update
 
@@ -169,6 +173,8 @@ primary checkout, not your change.
   service. Use `timeshare up`.
 - You are about to pick `--shared` after a mismatch because it is faster, while your change
   is in a group that differs. Use `--here`.
+- You are about to start a subagent that needs a server, and its brief does not name
+  timeshare.
 - You are about to end a turn with a background run that hits the app and no `hold`.
 - Tests fail with ECONNREFUSED or 502 right after a `restarted` event, and you start
   debugging. Wait for ready, then rerun.

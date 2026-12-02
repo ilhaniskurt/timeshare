@@ -305,6 +305,10 @@ fn every_event(command: &str) -> Vec<(&'static str, Value)> {
         ),
         ("Stop", json!({})),
         ("SessionEnd", json!({"reason": "other"})),
+        (
+            "SubagentStart",
+            json!({"agent_id": "a1", "agent_type": "general-purpose"}),
+        ),
     ]
 }
 
@@ -561,6 +565,32 @@ fn session_start_context_json() -> TestResult {
         "{context}"
     );
     assert_eq!(world.session(&sess)?.session_id, SessionId("s-1".into()));
+    Ok(())
+}
+
+#[test]
+fn subagent_start_prints_context_with_its_event_name() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sup = KillOnDrop::sleeper()?;
+    world.put_api(&sup, &[])?;
+    let sess = Sess::new("s-1")?;
+    let extra = json!({"agent_id": "a1", "agent_type": "general-purpose"});
+
+    let out = world.hook_here(&sess, "SubagentStart", &extra)?;
+
+    let context = context_of(&out, "SubagentStart")?;
+    let lines: Vec<&str> = context.lines().collect();
+    assert_eq!(
+        lines[0],
+        "[timeshare] This project's dev servers run through timeshare. Services: api."
+    );
+    assert!(!context.contains("Tell each subagent"), "{context}");
+    assert_eq!(lines[3], "[timeshare] Shared dev servers for this project:");
+    assert!(
+        lines[4].starts_with("timeshare: api running at http://localhost:20500 "),
+        "{context}"
+    );
+    assert_eq!(world.store().sessions()?, vec![], "no session record");
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! The `SessionStart` and `SessionEnd` hooks.
+//! The `SessionStart`, `SubagentStart` and `SessionEnd` hooks.
 
 use crate::deps::Deps;
 use crate::error::AppError;
@@ -47,6 +47,20 @@ pub fn session_start(deps: &Deps, cwd: &Path, hint: &CallerHint) -> Result<Start
             },
             instances: None,
         }),
+        other => other,
+    }
+}
+
+/// The context for a subagent that starts in `cwd`. It writes no session record, sweeps
+/// nothing and records nothing. A config that does not load gives an empty context: the main
+/// session has the message about it already.
+pub fn subagent_start(
+    deps: &Deps,
+    cwd: &Path,
+    hint: &CallerHint,
+) -> Result<StartContext, AppError> {
+    match context_for(deps, cwd, hint, Audience::Subagent) {
+        Err(AppError::Config(_)) => Ok(StartContext::default()),
         other => other,
     }
 }

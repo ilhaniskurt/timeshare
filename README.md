@@ -103,6 +103,8 @@ command.
 Every session that starts in a project with a `timeshare.toml` gets a short intro from the
 `SessionStart` hook, also when nothing runs: the services, how to use one (`up`) and how to
 let it go (`leave`). The running instances follow it when there are any.
+A subagent gets the same intro (without the line about subagents) and the running instances
+from the `SubagentStart` hook.
 
 ## Config reference
 

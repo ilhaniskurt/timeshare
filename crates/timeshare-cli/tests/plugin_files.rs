@@ -86,6 +86,7 @@ fn plugin_files_parse_and_reference_existing_shim() -> TestResult {
             "SessionEnd",
             "SessionStart",
             "Stop",
+            "SubagentStart",
             "UserPromptSubmit"
         ]
     );
@@ -97,6 +98,20 @@ fn plugin_files_parse_and_reference_existing_shim() -> TestResult {
 
     let mode = fs::metadata(shim()?)?.permissions().mode();
     assert_eq!(mode & 0o111, 0o111, "shim must be executable: {mode:o}");
+    Ok(())
+}
+
+#[test]
+fn subagent_start_has_the_shim_command_and_no_matcher() -> TestResult {
+    let hooks = json(&plugin_dir()?.join("hooks/hooks.json"))?;
+    let groups = hooks["hooks"]["SubagentStart"]
+        .as_array()
+        .ok_or("no SubagentStart entry")?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["matcher"], Value::Null);
+    let hook = &groups[0]["hooks"][0];
+    assert_eq!(hook["command"], format!("\"{SHIM_REF}\" __hook"));
+    assert_eq!(hook["timeout"], 5);
     Ok(())
 }
 
