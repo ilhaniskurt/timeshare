@@ -91,7 +91,7 @@ fn variant_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "linger": {"type": "string", "description": "How long an instance of this variant without holders stays up, e.g. \"1m\"."},
+            "linger": {"type": "string", "description": "How long an instance of this variant without holders stays up, e.g. \"1m\". Without it, 2m (the agent_linger of the user config), whoever started it."},
             "services": {
                 "type": "object",
                 "propertyNames": {"pattern": NAME_PATTERN},
@@ -119,7 +119,7 @@ fn common_properties() -> Map<String, Value> {
         "enabled": {"type": "boolean", "default": true},
         "preferred_port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "max_instances": {"type": "integer", "minimum": 1},
-        "linger": {"type": "string", "default": "10m", "description": "How long an instance without holders stays up, e.g. \"10m\"."},
+        "linger": {"type": "string", "description": "How long an instance without holders stays up, e.g. \"10m\". Without it, an instance that a person started stays up 10m and one that an agent started 2m (user config: [defaults] linger and agent_linger). An instance in a variant does not use this key."},
         "guard": {"type": "array", "items": {"type": "string", "pattern": "^\\S+$"}, "description": "Script paths that agents must not run directly."},
         "ready": {"$ref": "#/$defs/ready"},
         "capabilities": strings,

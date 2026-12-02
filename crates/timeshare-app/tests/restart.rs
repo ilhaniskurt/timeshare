@@ -4,11 +4,12 @@
 mod common;
 
 use common::{
-    MAIN, WT, as_human, grant, hold, human_claims, identity, name, pay, project, running,
-    running_elsewhere, running_variant, svc, world,
+    MAIN, WT, answer, as_human, grant, hold, human_claims, identity, name, pay, project,
+    req as up_request, running, running_elsewhere, running_variant, svc, world,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
@@ -18,7 +19,7 @@ use timeshare_app::testing::{
     CallbackLog, FakeSessions, PlayedSupervisor, TestResult, World, expect_err,
 };
 use timeshare_app::usecases::restart::{RestartRequest, restart, restart_with};
-use timeshare_app::usecases::up::{ServiceReport, UpAction};
+use timeshare_app::usecases::up::{ServiceReport, UpAction, up};
 use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver};
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::claim::Note;
@@ -27,6 +28,7 @@ use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName, VariantName
 use timeshare_domain::instance::{
     Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
 };
+use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{HolderKind, SessionKey};
 
 const CALLER: &str = "sess-test";
@@ -93,6 +95,34 @@ fn taken(supervisor: PlayedSupervisor) -> TestResult<SupervisorRequest> {
         return Err(format!("the request was taken in state {:?}", taken.state).into());
     }
     Ok(taken.request)
+}
+
+#[test]
+fn a_restart_by_an_agent_keeps_the_linger_of_the_human_who_started_it() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let played = answer(&world);
+    up(&world.deps(), &up_request(MAIN, &["web"], Mode::Here))?;
+    world
+        .sessions()
+        .set_caller(Ok(FakeSessions::default_caller()));
+    let id = world
+        .store()
+        .instances()?
+        .first()
+        .ok_or("no instance")?
+        .id
+        .clone();
+    let mut inst = world.stored(&id)?;
+    assert_eq!(inst.linger, Duration::from_mins(10));
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+    let supervisor = restart_on_request(&world, &inst);
+
+    run(&world, MAIN, "web", &[], false)?;
+
+    taken(supervisor)?;
+    assert_eq!(world.stored(&id)?.linger, Duration::from_mins(10));
+    played.check()
 }
 
 #[test]

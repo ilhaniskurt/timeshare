@@ -129,8 +129,7 @@
               "type": "array"
             },
             "linger": {
-              "default": "10m",
-              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "description": "How long an instance without holders stays up, e.g. \"10m\". Without it, an instance that a person started stays up 10m and one that an agent started 2m (user config: [defaults] linger and agent_linger). An instance in a variant does not use this key.",
               "type": "string"
             },
             "max_instances": {
@@ -226,8 +225,7 @@
               "type": "string"
             },
             "linger": {
-              "default": "10m",
-              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "description": "How long an instance without holders stays up, e.g. \"10m\". Without it, an instance that a person started stays up 10m and one that an agent started 2m (user config: [defaults] linger and agent_linger). An instance in a variant does not use this key.",
               "type": "string"
             },
             "max_instances": {
@@ -335,8 +333,7 @@
               "type": "array"
             },
             "linger": {
-              "default": "10m",
-              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "description": "How long an instance without holders stays up, e.g. \"10m\". Without it, an instance that a person started stays up 10m and one that an agent started 2m (user config: [defaults] linger and agent_linger). An instance in a variant does not use this key.",
               "type": "string"
             },
             "max_instances": {
@@ -396,7 +393,7 @@
       "additionalProperties": false,
       "properties": {
         "linger": {
-          "description": "How long an instance of this variant without holders stays up, e.g. \"1m\".",
+          "description": "How long an instance of this variant without holders stays up, e.g. \"1m\". Without it, 2m (the agent_linger of the user config), whoever started it.",
           "type": "string"
         },
         "services": {

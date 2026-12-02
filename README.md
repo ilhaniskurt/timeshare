@@ -161,7 +161,7 @@ Key notes:
   project, for a second instance of a service with other settings (for example a test
   database). The name follows the rule of a service name. Keys:
   - `linger`: how long an instance of the variant without holders stays up, in the format of
-    a service's `linger`.
+    a service's `linger`. Without it, the agent linger (2 minutes by default) applies.
   - `[variants.<name>.services.<service>]`: the settings for one service of the config
     (it may be disabled). Keys: `env` (a table; its keys replace the same keys of the
     service), `args` (added after the `args` of the service) and `env_file`. A variant may
