@@ -54,6 +54,7 @@ pub enum Fact {
     Command {
         name: String,
         channel: Channel,
+        caller: HolderKind,
         error: Option<String>,
     },
     Resolved {
@@ -126,10 +127,18 @@ fn up_outcome(outcome: &UpOutcome) -> &'static str {
     }
 }
 
-fn fold_command(t: &mut Tally, name: &str, channel: Channel, error: Option<&str>) {
-    let prefix = match channel {
-        Channel::Cli => metric::CMD_CLI_PREFIX,
-        Channel::Mcp => metric::CMD_MCP_PREFIX,
+fn fold_command(
+    t: &mut Tally,
+    name: &str,
+    channel: Channel,
+    caller: HolderKind,
+    error: Option<&str>,
+) {
+    // An MCP call is always an agent's: there is no human MCP counter.
+    let prefix = match (channel, caller) {
+        (Channel::Cli, HolderKind::Agent) => metric::CMD_AGENT_CLI_PREFIX,
+        (Channel::Cli, HolderKind::Human) => metric::CMD_HUMAN_CLI_PREFIX,
+        (Channel::Mcp, _) => metric::CMD_AGENT_MCP_PREFIX,
     };
     t.add(&format!("{prefix}{name}"), 1);
     if let Some(code) = error {
@@ -194,8 +203,9 @@ pub fn fold(t: &mut Tally, f: &Fact) {
         Fact::Command {
             name,
             channel,
+            caller,
             error,
-        } => fold_command(t, name, *channel, error.as_deref()),
+        } => fold_command(t, name, *channel, *caller, error.as_deref()),
         Fact::Resolved { caller, outcome } => fold_resolved(t, *caller, outcome),
         Fact::Take { granted } => t.add(
             if *granted {
@@ -269,15 +279,27 @@ mod tests {
         let t = folded(&Fact::Command {
             name: "up".into(),
             channel: Channel::Cli,
+            caller: HolderKind::Agent,
             error: None,
         });
-        assert_eq!(counters(&t), [("cmd.cli.up", 1)]);
+        assert_eq!(counters(&t), [("cmd.agent.cli.up", 1)]);
         let t = folded(&Fact::Command {
             name: "down".into(),
             channel: Channel::Mcp,
+            caller: HolderKind::Agent,
             error: Some("no_config".into()),
         });
-        assert_eq!(counters(&t), [("cmd.mcp.down", 1), ("err.no_config", 1)]);
+        assert_eq!(
+            counters(&t),
+            [("cmd.agent.mcp.down", 1), ("err.no_config", 1)]
+        );
+        let t = folded(&Fact::Command {
+            name: "view".into(),
+            channel: Channel::Cli,
+            caller: HolderKind::Human,
+            error: None,
+        });
+        assert_eq!(counters(&t), [("cmd.human.cli.view", 1)]);
     }
 
     #[test]

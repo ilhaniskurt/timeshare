@@ -29,6 +29,7 @@ use timeshare_app::usecases::restart::RestartRequest;
 use timeshare_app::usecases::take::Take;
 use timeshare_domain::ids::{InstanceId, ServiceName};
 use timeshare_domain::resolution::Mode;
+use timeshare_domain::session::HolderKind;
 use timeshare_domain::telemetry::Channel;
 
 const LOG_LINES_MAX: usize = 1000;
@@ -325,7 +326,12 @@ fn from_id(from: Option<&str>) -> Result<Option<InstanceId>, AppError> {
 
 /// With telemetry on, counts one call of MCP tool `tool`, with the error code of a failure.
 fn count(deps: &Deps, tool: &'static str, done: Done) {
-    deps.record_outside_project(&[command_fact(tool, Channel::Mcp, done.error)]);
+    deps.record_outside_project(&[command_fact(
+        tool,
+        Channel::Mcp,
+        HolderKind::Agent,
+        done.error,
+    )]);
 }
 
 #[tool_router(router = tool_router)]

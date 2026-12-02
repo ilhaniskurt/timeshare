@@ -109,9 +109,35 @@ fn cli_command_is_counted() -> TestResult {
     let world = World::new()?;
     let out = world.cli(&["ls"], None)?;
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(world.counter("cmd.cli.ls")?, 1);
+    assert_eq!(world.counter("cmd.human.cli.ls")?, 1);
     world.cli(&["ls"], None)?;
-    assert_eq!(world.counter("cmd.cli.ls")?, 2);
+    assert_eq!(world.counter("cmd.human.cli.ls")?, 2);
+    Ok(())
+}
+
+#[test]
+fn a_human_command_counts_as_human() -> TestResult {
+    let world = World::new()?;
+    let out = world.cli(&["ls"], None)?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(world.counter("cmd.human.cli.ls")?, 1);
+    assert_eq!(world.counter("cmd.agent.cli.ls")?, 0);
+    assert_eq!(world.counter("cmd.cli.ls")?, 0);
+    Ok(())
+}
+
+#[test]
+fn an_agent_command_counts_as_agent() -> TestResult {
+    let world = World::new()?;
+    let out = world
+        .command(world.repo.path(), None)
+        .env("CLAUDECODE", "1")
+        .arg("ls")
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(world.counter("cmd.agent.cli.ls")?, 1);
+    assert_eq!(world.counter("cmd.human.cli.ls")?, 0);
+    assert_eq!(world.counter("cmd.cli.ls")?, 0);
     Ok(())
 }
 
@@ -120,7 +146,7 @@ fn cli_error_is_counted() -> TestResult {
     let world = World::new()?;
     let out = world.cli(&["logs", "nope"], None)?;
     assert!(!out.status.success());
-    assert_eq!(world.counter("cmd.cli.logs")?, 1);
+    assert_eq!(world.counter("cmd.human.cli.logs")?, 1);
     assert_eq!(world.counter("err.not_found")?, 1);
     Ok(())
 }
@@ -141,7 +167,8 @@ fn hook_session_start_counts_session() -> TestResult {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(world.counter("sessions.agent")?, 1);
     // The hook is not a command.
-    assert_eq!(world.counter("cmd.cli.__hook")?, 0);
+    assert_eq!(world.counter("cmd.agent.cli.__hook")?, 0);
+    assert_eq!(world.counter("cmd.human.cli.__hook")?, 0);
     Ok(())
 }
 

@@ -401,7 +401,7 @@ fn update_plugin_failure_records_the_printed_error_code() -> TestResult {
     world.flag("claude_fail")?;
     let out = update(&world, &["--yes", "--json"]).output()?;
     assert_eq!(out.status.code(), Some(20), "{}", stderr_of(&out));
-    assert_eq!(counter(&world, "cmd.cli.update")?, 1);
+    assert_eq!(counter(&world, "cmd.human.cli.update")?, 1);
     assert_eq!(counter(&world, "err.external_failed")?, 1);
     assert_eq!(counter(&world, "err.internal")?, 0);
     Ok(())

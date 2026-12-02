@@ -162,12 +162,22 @@ fn prefix_total(t: &Tally, prefix: &str) -> u64 {
     with_prefix(t, prefix).iter().map(|(_, n)| n).sum()
 }
 
+/// The prefixes of the MCP command counters: the old one and the one with the caller kind.
+const MCP_PREFIXES: [&str; 2] = [metric::CMD_MCP_PREFIX, metric::CMD_AGENT_MCP_PREFIX];
+/// The prefixes of the cli command counters: the old one and the two with the caller kind.
+const CLI_PREFIXES: [&str; 3] = [
+    metric::CMD_CLI_PREFIX,
+    metric::CMD_AGENT_CLI_PREFIX,
+    metric::CMD_HUMAN_CLI_PREFIX,
+];
+
 /// Commands over both channels, most first.
 fn commands_by_name(t: &Tally) -> Vec<(String, u64)> {
     let mut commands: BTreeMap<String, u64> = BTreeMap::new();
-    for (name, n) in with_prefix(t, metric::CMD_MCP_PREFIX)
+    for (name, n) in MCP_PREFIXES
         .into_iter()
-        .chain(with_prefix(t, metric::CMD_CLI_PREFIX))
+        .chain(CLI_PREFIXES)
+        .flat_map(|prefix| with_prefix(t, prefix))
     {
         *commands.entry(name).or_default() += n;
     }
@@ -192,8 +202,8 @@ fn summarize(t: &Tally) -> Summary {
     let readiness_failures: u64 = prefix_total(t, metric::READY_FAIL_PREFIX);
 
     let commands = commands_by_name(t);
-    let commands_mcp: u64 = prefix_total(t, metric::CMD_MCP_PREFIX);
-    let commands_cli: u64 = prefix_total(t, metric::CMD_CLI_PREFIX);
+    let commands_mcp: u64 = MCP_PREFIXES.iter().map(|p| prefix_total(t, p)).sum();
+    let commands_cli: u64 = CLI_PREFIXES.iter().map(|p| prefix_total(t, p)).sum();
 
     Summary {
         resolutions,

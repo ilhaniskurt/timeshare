@@ -1,8 +1,17 @@
 //! Names of the telemetry counters and histograms. They are the format on disk.
 
-/// Prefix of the per-command counters of the cli channel; the command name follows.
+/// Prefix of the per-command counters of an agent on the cli channel; the command name follows.
+pub const CMD_AGENT_CLI_PREFIX: &str = "cmd.agent.cli.";
+/// Prefix of the per-command counters of the MCP channel (always an agent); the command name
+/// follows.
+pub const CMD_AGENT_MCP_PREFIX: &str = "cmd.agent.mcp.";
+/// Prefix of the per-command counters of a human on the cli channel; the command name follows.
+pub const CMD_HUMAN_CLI_PREFIX: &str = "cmd.human.cli.";
+/// Prefix of the per-command counters of the cli channel before the caller kind was recorded.
+/// Nothing writes it any more; old day files still hold it.
 pub const CMD_CLI_PREFIX: &str = "cmd.cli.";
-/// Prefix of the per-command counters of the MCP channel; the command name follows.
+/// Prefix of the per-command counters of the MCP channel before the caller kind was recorded.
+/// Nothing writes it any more; old day files still hold it.
 pub const CMD_MCP_PREFIX: &str = "cmd.mcp.";
 /// Prefix of the per-error counters; the error code follows.
 pub const ERR_PREFIX: &str = "err.";

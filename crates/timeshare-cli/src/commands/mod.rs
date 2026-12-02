@@ -143,25 +143,26 @@ impl Ctx {
     }
 }
 
-/// With telemetry on, counts one run of command `name` on `channel` at `now`, with the
-/// code of the error it gave. A telemetry error never changes the command's result.
-pub(crate) fn record_command(
-    telemetry: Option<&Telemetry>,
-    now: Timestamp,
-    name: &str,
-    channel: Channel,
-    error: Option<&'static str>,
-) {
+/// With telemetry on, counts the run `fact` (see [`command_fact`]) at `now`. A telemetry
+/// error never changes the command's result.
+pub(crate) fn record_command(telemetry: Option<&Telemetry>, now: Timestamp, fact: &Fact) {
     if let Some(t) = telemetry {
-        t.record(now, None, &command_fact(name, channel, error));
+        t.record(now, None, fact);
     }
 }
 
-/// The fact of one run of command `name` on `channel`, with the code of the error it gave.
-pub(crate) fn command_fact(name: &str, channel: Channel, error: Option<&'static str>) -> Fact {
+/// The fact of one run of command `name` by `caller` on `channel`, with the code of the error
+/// it gave.
+pub(crate) fn command_fact(
+    name: &str,
+    channel: Channel,
+    caller: HolderKind,
+    error: Option<&'static str>,
+) -> Fact {
     Fact::Command {
         name: name.to_owned(),
         channel,
+        caller,
         error: error.map(str::to_owned),
     }
 }
@@ -177,6 +178,16 @@ pub(crate) fn is_agent(deps: &Deps, hint: &CallerHint) -> bool {
             .is_ok_and(|caller| caller.kind != HolderKind::Human)
 }
 
+/// The kind of the caller, as [`is_agent`] decides it: it picks the output style and is the
+/// caller of the command in its telemetry.
+fn caller_kind(deps: &Deps, hint: &CallerHint) -> HolderKind {
+    if is_agent(deps, hint) {
+        HolderKind::Agent
+    } else {
+        HolderKind::Human
+    }
+}
+
 /// Runs `command`.
 pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode {
     let name = command.name();
@@ -190,15 +201,17 @@ pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode
         deps.telemetry.clone()
     };
     let now = deps.clock.now();
-    let done = run_command(command, global, deps);
-    record_command(telemetry.as_ref(), now, name, Channel::Cli, done.error);
+    let caller = caller_kind(&deps, &global.hint());
+    let done = run_command(command, global, deps, caller);
+    let fact = command_fact(name, Channel::Cli, caller, done.error);
+    record_command(telemetry.as_ref(), now, &fact);
     done.code
 }
 
 /// Runs `command` and returns what it did.
-fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
+fn run_command(command: UserCommand, global: &Global, deps: Deps, caller: HolderKind) -> Done {
     let hint = global.hint();
-    let screen = Screen::detect(global.json, || is_agent(&deps, &hint));
+    let screen = Screen::detect(global.json, || caller == HolderKind::Agent);
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(e) => {
