@@ -258,6 +258,92 @@ async fn up_with_a_variant_starts_an_instance_in_it_and_a_bad_one_is_a_usage_err
 }
 
 #[tokio::test]
+async fn up_has_an_env_parameter_that_says_where_the_values_are_kept() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    let up = tools.iter().find(|t| t.name == "up").ok_or("no up tool")?;
+    let schema = Value::Object((*up.input_schema).clone());
+    let help = schema["properties"]["env"]["description"]
+        .as_str()
+        .ok_or("env has no description")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("state directory"), "{help}");
+    assert!(help.contains("never pass a secret"), "{help}");
+    assert!(help.contains("ad hoc"), "{help}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_with_env_makes_an_adhoc_variant_and_other_values_are_a_mismatch() -> TestResult {
+    let world = World::with_config(CONFIG)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "load", "env": {"LoadTest__Enabled": "true"}}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let web = &env["data"]["services"][0];
+    assert_eq!(web["variant"], "load");
+    assert_eq!(web["action"], "started");
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "load"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(env["data"]["services"][0]["action"], "joined");
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "load", "env": {"LoadTest__Enabled": "s3cret"}}),
+    )
+    .await?;
+    assert!(is_error, "{env}");
+    assert_eq!(env["code"], "mismatch");
+    assert_eq!(env["exit_code"], 10);
+    assert_eq!(
+        env["error"]["message"],
+        "variant load of web runs with other --env values"
+    );
+    assert_eq!(
+        env["error"]["hint_commands"][0],
+        "timeshare stop web --variant load"
+    );
+    assert!(!env.to_string().contains("s3cret"), "{env}");
+
+    for (args, wants) in [
+        (
+            json!({"services": ["web"], "env": {"A": "s3cret"}}),
+            "--variant",
+        ),
+        (
+            json!({"services": ["web"], "variant": "v", "env": {"1A": "s3cret"}}),
+            "name",
+        ),
+    ] {
+        let (is_error, env) = call(&client, "up", args).await?;
+        assert!(is_error, "{env}");
+        assert_eq!(env["code"], "usage");
+        let message = env["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(wants), "{message}");
+        assert!(!message.contains("s3cret"), "{message}");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn doctor_tool_has_install_field() -> TestResult {
     let world = World::new()?;
     let client = world.client().await?;

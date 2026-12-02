@@ -3,11 +3,13 @@
 use clap::builder::Styles;
 use clap::builder::styling::{AnsiColor, Effects};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::take::Take;
 use timeshare_app::usecases::update::UpdateOptions;
+use timeshare_domain::env_file::parse_env_arg;
 use timeshare_domain::ids::{InstanceId, VariantName};
 use timeshare_domain::install::UpdateScope;
 use timeshare_domain::resolution::Mode;
@@ -297,6 +299,12 @@ pub(crate) struct UpArgs {
     /// with other env (for example a test database). It never joins the default instance.
     #[arg(long, value_name = "NAME")]
     pub variant: Option<String>,
+    /// Env for the services you name, in a variant (needs --variant; repeatable; a later
+    /// KEY wins). A NAME that timeshare.toml does not have makes an ad hoc variant. The
+    /// pairs are stored in the timeshare state directory, in clear text: not for secrets.
+    /// Another call for the same service and variant must give the same pairs, or none.
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub env: Vec<String>,
 }
 
 impl UpArgs {
@@ -307,6 +315,15 @@ impl UpArgs {
             .as_deref()
             .map(VariantName::parse)
             .transpose()?)
+    }
+
+    /// The pairs of the `--env` flags. A flag that is not `KEY=VALUE` is a usage error that
+    /// does not repeat the flag, because its value may be a secret.
+    pub(crate) fn env(&self) -> Result<BTreeMap<String, String>, AppError> {
+        self.env
+            .iter()
+            .map(|arg| parse_env_arg(arg).map_err(|e| AppError::Usage(e.to_string())))
+            .collect()
     }
 
     /// The resolution mode the flags ask for.
@@ -642,6 +659,50 @@ mod tests {
         assert!(matches!(bad, AppError::Usage(_)), "{bad:?}");
         assert_eq!(bad.exit_code(), 2);
         assert!(Cli::try_parse_from(["timeshare", "up", "web", "--variant"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn up_takes_env_pairs_that_divide_at_the_first_equals() -> TestResult {
+        let up = |argv: &[&str]| -> TestResult<UpArgs> {
+            let full: Vec<&str> = ["timeshare", "up"].iter().chain(argv).copied().collect();
+            match Cli::try_parse_from(full)?.command {
+                Command::User(UserCommand::Up(up)) => Ok(up),
+                Command::User(_) | Command::Edge(_) => Err("not up".into()),
+            }
+        };
+        assert_eq!(up(&["web"])?.env()?, BTreeMap::new());
+        let pairs = up(&[
+            "web",
+            "--variant",
+            "v",
+            "--env",
+            "A=1",
+            "--env",
+            "Conn=Server=db",
+            "--env",
+            "E=",
+            "--env",
+            "A=2",
+        ])?
+        .env()?;
+        assert_eq!(
+            pairs,
+            BTreeMap::from([
+                ("A".to_owned(), "2".to_owned()),
+                ("Conn".to_owned(), "Server=db".to_owned()),
+                ("E".to_owned(), String::new()),
+            ]),
+            "a later key wins"
+        );
+        for bad in ["NOEQUALS", "1A=x", "=x", "A B=x"] {
+            let err = expect_err(up(&["web", "--env", bad])?.env())?;
+            assert!(matches!(err, AppError::Usage(_)), "{bad}: {err:?}");
+            assert_eq!(err.exit_code(), 2);
+            assert!(!err.to_string().contains(bad), "{err}");
+        }
+        let secret = expect_err(up(&["web", "--env", "NOEQUALS-s3cret"])?.env())?;
+        assert!(!secret.to_string().contains("s3cret"), "{secret}");
         Ok(())
     }
 }

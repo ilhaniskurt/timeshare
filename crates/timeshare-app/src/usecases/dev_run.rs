@@ -14,7 +14,7 @@ use crate::usecases::dev_run_observer::RunObserver;
 use crate::usecases::take::Take;
 use crate::usecases::up::{UpRequest, up_with};
 use crate::usecases::up_observer::{UpObserver, UpOptions};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 use timeshare_domain::dev_run::{
@@ -339,6 +339,7 @@ fn drive(
         take: Take::default(),
         note: None,
         variant: None,
+        env: BTreeMap::new(),
         hint,
     };
     let options = UpOptions {

@@ -754,3 +754,165 @@ fn a_bad_or_unknown_variant_is_a_usage_error_and_starts_nothing() -> TestResult 
     assert_eq!(world.instances()?, Vec::new());
     Ok(())
 }
+
+const SECRET: &str = "s3cret-value";
+
+/// A world whose ad hoc variants linger for one second, so that `leave --all` ends them.
+#[track_caller]
+fn world_with_short_linger() -> TestResult<World> {
+    let world = World::new()?;
+    let dir = world.home.path().join(".config/timeshare");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("config.toml"), "[defaults]\nlinger = \"1s\"\n")?;
+    Ok(world)
+}
+
+/// Leaves every claim of `sess-ab12` and waits until the instances linger out.
+#[track_caller]
+fn leave_and_wait(world: &World) -> TestResult {
+    world.ok("sess-ab12", &["leave", "--all"])?;
+    assert!(
+        try_wait_until(|| Ok(world.instances()?.is_empty()))?,
+        "the instances linger out"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_adhoc_variant_runs_with_the_env_and_no_text_shows_its_value() -> TestResult {
+    let world = world_with_short_linger()?;
+    let env = format!("LoadTest__Enabled={SECRET}");
+    let json = |args: &[&str]| -> TestResult<Value> {
+        Ok(serde_json::from_str(&world.ok("sess-ab12", args)?)?)
+    };
+
+    let started = json(&["--json", "up", "api", "--variant", "load", "--env", &env])?;
+
+    let api = &started["data"]["services"][0];
+    assert_eq!(api["action"], "started");
+    assert_eq!(api["variant"], "load");
+    let [inst] = world
+        .instances()?
+        .try_into()
+        .map_err(|_| "one instance expected")?;
+    assert!(environment(child_pid(&inst)?)?.contains(&env));
+    assert_eq!(
+        inst.env_overrides
+            .get("LoadTest__Enabled")
+            .map(String::as_str),
+        Some(SECRET)
+    );
+
+    let same = json(&["--json", "up", "api", "--variant", "load", "--env", &env])?;
+    assert_eq!(same["data"]["services"][0]["action"], "joined");
+    let none = json(&["--json", "up", "api", "--variant", "load"])?;
+    assert_eq!(none["data"]["services"][0]["action"], "joined");
+
+    for args in [
+        &["--json", "ls"][..],
+        &["ls"],
+        &["ls", "--context"],
+        &["--json", "ls", "--all-projects"],
+    ] {
+        let out = world.ok("sess-ab12", args)?;
+        assert!(out.contains("load"), "{args:?}: {out}");
+        assert!(!out.contains(SECRET), "{args:?}: {out}");
+    }
+    let listed = json(&["--json", "ls"])?;
+    assert!(
+        listed["data"]["instances"][0]
+            .get("env_overrides")
+            .is_none(),
+        "{listed}"
+    );
+    leave_and_wait(&world)
+}
+
+#[test]
+fn other_env_values_for_a_running_variant_are_a_mismatch_that_starts_nothing() -> TestResult {
+    let world = world_with_short_linger()?;
+    world.ok(
+        "sess-ab12",
+        &["up", "api", "--variant", "load", "--env", "A=1"],
+    )?;
+    let before = world.instances()?;
+
+    let other = format!("A={SECRET}");
+    let out = world.run(
+        "sess-cd34",
+        &["--json", "up", "api", "--variant", "load", "--env", &other],
+    )?;
+
+    assert_eq!(out.status.code(), Some(10), "{}", support::show(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let env: Value = serde_json::from_str(&text)?;
+    assert_eq!(env["code"], "mismatch");
+    assert_eq!(
+        env["error"]["message"],
+        "variant load of api runs with other --env values"
+    );
+    assert_eq!(
+        env["error"]["hint_commands"],
+        serde_json::json!([
+            "timeshare stop api --variant load",
+            "timeshare up api --variant <other-name> --env …"
+        ])
+    );
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
+    assert_eq!(world.instances()?, before);
+    leave_and_wait(&world)
+}
+
+#[test]
+fn a_bad_env_is_a_usage_error_that_does_not_repeat_the_value() -> TestResult {
+    let world = World::new()?;
+    let cases: [(&[&str], &str); 3] = [
+        (&["up", "api", "--env", "A=s3cret-value"], "--variant"),
+        (
+            &[
+                "up",
+                "api",
+                "--variant",
+                "v",
+                "--env",
+                "NOEQUALS-s3cret-value",
+            ],
+            "KEY=VALUE",
+        ),
+        (
+            &["up", "api", "--variant", "v", "--env", "1A=s3cret-value"],
+            "KEY=VALUE",
+        ),
+    ];
+    for (args, wants) in cases {
+        let out = world.run("sess-ab12", args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            support::show(&out)
+        );
+        let shown = support::show(&out);
+        assert!(shown.contains(wants), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+    assert_eq!(world.instances()?, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn up_help_says_env_is_stored_in_the_state_directory_and_not_for_secrets() -> TestResult {
+    let world = World::new()?;
+
+    let out = world.run("sess-ab12", &["up", "--help"])?;
+
+    let help = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("--env <KEY=VALUE>"), "{help}");
+    assert!(help.contains("state directory"), "{help}");
+    assert!(help.contains("not for secrets"), "{help}");
+    Ok(())
+}

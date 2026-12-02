@@ -27,6 +27,9 @@ pub struct UpRequest {
     pub note: Option<String>,
     /// Start and join the services in this variant of the config; `None` is the default.
     pub variant: Option<VariantName>,
+    /// `--env` pairs for the services the caller names (not their dependencies). They need a
+    /// variant. Kept in the state directory, so they are not for secrets.
+    pub env: BTreeMap<String, String>,
     pub hint: CallerHint,
 }
 

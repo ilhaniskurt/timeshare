@@ -445,3 +445,23 @@ fn an_up_with_an_unknown_variant_does_not_count() -> TestResult {
     assert_eq!(global(&world).get("up.variant"), 0);
     Ok(())
 }
+
+#[test]
+fn an_adhoc_variant_up_counts_once_and_records_no_name_key_or_value() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let played = answer(&world);
+    let request = UpRequest {
+        variant: Some(VariantName("adhoc-load".into())),
+        env: BTreeMap::from([("LoadKey__Enabled".to_owned(), "loadvalue".to_owned())]),
+        ..req(MAIN, &["web"], Mode::Auto)
+    };
+
+    up(&world.deps(), &request)?;
+
+    assert_eq!(global(&world).get("up.variant"), 1);
+    let recorded = format!("{:?}", world.telemetry());
+    for secret in ["adhoc-load", "LoadKey", "loadvalue"] {
+        assert!(!recorded.contains(secret), "{secret}: {recorded}");
+    }
+    played.check()
+}

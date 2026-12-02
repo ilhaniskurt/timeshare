@@ -23,7 +23,7 @@ use timeshare_domain::event::EventKind;
 use timeshare_domain::fingerprint::Fingerprint;
 use timeshare_domain::ids::{CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName};
 use timeshare_domain::instance::{
-    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason, local_url,
+    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason, VariantOrigin, local_url,
 };
 use timeshare_domain::session::{HolderKind, SessionKey};
 use timeshare_domain::telemetry::Fact;
@@ -361,9 +361,15 @@ fn commit_services(
                 key,
                 caller_fp,
                 grants,
+                env,
                 ..
             } => {
-                let wait = start(ex, svc, key, caller_fp, grants)?;
+                let with = StartWith {
+                    caller_fp,
+                    grants,
+                    env,
+                };
+                let wait = start(ex, svc, key, &with)?;
                 (key.id(), UpAction::Started, None, Some(wait))
             }
         };
@@ -534,21 +540,38 @@ fn restart_crashed(
     Ok(())
 }
 
+/// What the plan decided for a start, besides the key of the instance.
+#[derive(Clone, Copy)]
+struct StartWith<'a> {
+    caller_fp: &'a Fingerprint,
+    grants: &'a BTreeMap<CapabilityName, bool>,
+    env: &'a BTreeMap<String, String>,
+}
+
 /// Writes the new instance and spawns its supervisor. The victims of `max_instances`
 /// already have their requests. Returns the readiness timeout.
 fn start(
     ex: &Exec<'_>,
     svc: &ServiceConfig,
     key: &InstanceKey,
-    caller_fp: &Fingerprint,
-    grants: &BTreeMap<CapabilityName, bool>,
+    with: &StartWith<'_>,
 ) -> Result<Duration, AppError> {
+    let StartWith {
+        caller_fp,
+        grants,
+        env,
+    } = *with;
     let deps = ex.deps;
     let checkout = &ex.loaded.checkout;
     let is_primary = primary_slot(ex.loaded, key);
     let plan = launch_plan(deps, &ex.loaded.config, svc)?;
-    let (applied, _) = service_in(&ex.loaded.config, svc, key.variant.as_ref())?;
-    // The linger of a variant instance is the variant's; the service's own does not apply.
+    let adhoc = key
+        .variant
+        .as_ref()
+        .is_some_and(|v| !ex.loaded.config.variants.contains_key(v));
+    let (applied, _) = service_in(&ex.loaded.config, svc, key.variant.as_ref(), adhoc)?;
+    // The linger of a variant instance is the variant's, none for an ad hoc one; the
+    // service's own does not apply.
     let linger = match &key.variant {
         Some(v) => ex.loaded.config.variants.get(v).and_then(|v| v.linger),
         None => svc.linger,
@@ -597,6 +620,8 @@ fn start(
         starter_label: Some(ex.label.clone()),
         cold_ms: None,
         cold_cpu_ms: None,
+        env_overrides: env.clone(),
+        variant_origin: VariantOrigin::of(adhoc),
     };
     add_claim(ex, &mut inst, None)?;
     deps.store.put_instance(&inst)?;

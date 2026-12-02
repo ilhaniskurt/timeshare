@@ -196,6 +196,23 @@ Key notes:
   results have `"variant"` (`null` for a default instance). `ls` warns when the config no
   longer has the variant of a running instance: a relaunch of it fails.
 
+  `--env KEY=VALUE` (repeatable; MCP: the `env` object of `up`) gives the services that the
+  call names more env, with `--variant` (without it the call is a usage error). A `KEY` is a
+  shell name (letters, digits and `_`, not starting with a digit; `LoadTest__Enabled`
+  passes); the call divides at the first `=`, so a value may hold `=` or be empty, and a
+  later `KEY` wins. The pairs come after the `env` of the variant and before the
+  `without.<capability>` env, are not templates, and do not go to the services that the call
+  starts as dependencies. A `--variant NAME` that `timeshare.toml` does not name is allowed
+  with `--env`: it makes an ad hoc variant that has no env file and no extra args, and stays
+  up for the default linger. Without `--env`, such a name is a usage error, unless an ad hoc
+  instance of it runs (a call without `--env` joins it). The pairs belong to the instance:
+  they stay when it restarts, and every other `up` for the same service and variant, in any
+  checkout, must give the same pairs or none. Other pairs are a mismatch (exit 10, `code`
+  `mismatch`, message `variant <name> of <service> runs with other --env values`): nothing
+  starts, nothing is evicted and no dependency starts. `--env` values are stored in the
+  timeshare state directory, in clear text, in the file of the instance: they are not for
+  secrets. They show in no `ls` text or JSON, no context line, no event and no telemetry.
+
 ## User config and telemetry
 
 Settings for the whole machine, not one project, live in
@@ -270,7 +287,7 @@ agent command while `up.by.human` counts its resolution.
 
 | Command | What it does |
 | --- | --- |
-| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--variant NAME]` | Join or start services. With no names, every enabled service. `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database |
+| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--variant NAME [--env KEY=VALUE]...]` | Join or start services. With no names, every enabled service. `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database. `--env` (needs `--variant`) adds env for the services you name; a `--variant` that the config lacks, with `--env`, is an ad hoc variant. The values are kept in the state directory: no secrets |
 | `timeshare restart <svc> [--take CAP [--from INSTANCE]] [--force]` | Restart a service you hold, in place, on the same port (`--force` restarts one you do not hold) |
 | `timeshare ls [--mine] [--all-projects]` | List instances, URLs, holders, notes |
 | `timeshare leave [svc...] [--all]` | Stop holding services |
@@ -346,7 +363,7 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 | 1 | `internal`, or `cancelled` | Internal error; `cancelled` when a `dev up` run was cancelled |
 | 2 | `usage` | Usage error (bad arguments, a hold over 60 minutes, a note over 120 characters, `init` over an existing file) |
 | 3 | `config_error` | Config error |
-| 10 | `mismatch` | Fingerprint mismatch; nothing started |
+| 10 | `mismatch` | Fingerprint mismatch, or `--env` values that differ from those of the running instance of the variant; nothing started |
 | 11 | `capacity_refused` | `max_instances` refused |
 | 12 | `take_refused` | Capability take refused |
 | 13 | `forbidden` | Forbidden (not a holder, human-held, needs `--force`) |

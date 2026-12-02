@@ -20,7 +20,8 @@ use timeshare_domain::time::Timestamp;
 
 /// Renders the launch of `inst`: the runtime plan with `svc.args` appended, and the env of
 /// the plan, then `svc.env`, then the pairs of the variant's env file, then the variant's
-/// `env`, then the `without.<cap>` env of every capability the instance does not hold. For
+/// `env`, then the `--env` pairs of the instance (`Instance.env_overrides`, no templates),
+/// then the `without.<cap>` env of every capability the instance does not hold. For
 /// an instance in a variant, the variant's `args` go after `svc.args`, and the env file is
 /// read now, so a relaunch sees its current content. Its values are not templates.
 /// `peers` gives `{services.<name>.…}` (port, url).
@@ -33,10 +34,10 @@ pub fn render_launch(
 ) -> Result<(ResolvedLaunch, LaunchPlan), AppError> {
     let plan = launch_plan(deps, cfg, svc)?;
     let variant = inst.key.variant.as_ref();
-    let (applied, settings) = service_in(cfg, svc, variant)?;
+    let (applied, settings) = service_in(cfg, svc, variant, inst.variant_origin.is_adhoc())?;
     let file_env = match variant {
-        Some(v) => env_file_pairs(deps, cfg, v, &svc.name)?,
-        None => BTreeMap::new(),
+        Some(v) if !inst.variant_origin.is_adhoc() => env_file_pairs(deps, cfg, v, &svc.name)?,
+        _ => BTreeMap::new(),
     };
     let vars = TemplateVars {
         port: Some(inst.port),
@@ -70,6 +71,7 @@ pub fn render_launch(
     if let Some(settings) = settings {
         env.extend(fill_map(&settings.env)?);
     }
+    env.extend(inst.env_overrides.clone());
     for toggle in off {
         env.extend(fill_map(&toggle.env)?);
     }
@@ -83,16 +85,22 @@ pub fn render_launch(
 }
 
 /// `svc` as it runs in `variant` (`ServiceConfig::in_variant`), and the settings that the
-/// variant has for it. No variant gives `svc` as it is. A variant that the config does not
-/// have is a config error: the config changed since the instance started.
+/// variant has for it. No variant gives `svc` as it is. An `adhoc` variant (made by
+/// `--env`, not in the config) has no settings, also when the config has a variant of that
+/// name now. Any other variant that the config does not have is a config error: the config
+/// changed since the instance started.
 pub(crate) fn service_in<'c>(
     cfg: &'c ProjectConfig,
     svc: &ServiceConfig,
     variant: Option<&VariantName>,
+    adhoc: bool,
 ) -> Result<(ServiceConfig, Option<&'c VariantService>), AppError> {
     let Some(name) = variant else {
         return Ok((svc.clone(), None));
     };
+    if adhoc {
+        return Ok((svc.in_variant(None), None));
+    }
     let settings = cfg
         .variants
         .get(name)

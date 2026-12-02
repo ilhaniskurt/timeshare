@@ -3,7 +3,7 @@
 use crate::dev_run::{DevRunId, DevRunRecord};
 use crate::fingerprint::{Fingerprint, ReloadMode};
 use crate::ids::{Generation, InstanceKey, ProjectId, ServiceName, SessionId};
-use crate::instance::{Instance, InstanceState, local_url};
+use crate::instance::{Instance, InstanceState, VariantOrigin, local_url};
 use crate::session::{Activity, HolderKind, Session, SessionKey};
 use crate::time::Timestamp;
 use std::collections::BTreeMap;
@@ -89,6 +89,8 @@ pub fn instance(key: InstanceKey, now: Timestamp) -> Instance {
         starter_label: None,
         cold_ms: None,
         cold_cpu_ms: None,
+        env_overrides: BTreeMap::new(),
+        variant_origin: VariantOrigin::Config,
     }
 }
 

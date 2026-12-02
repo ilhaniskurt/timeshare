@@ -16,6 +16,7 @@ use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler,
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -207,6 +208,12 @@ pub(crate) struct UpParams {
     /// variant. It never joins the default instance, and the default instance never joins
     /// it. An unknown name is a usage error that lists the variants. Not with `take`.
     variant: Option<String>,
+    /// Env values (KEY: VALUE) for the services you name, in a variant: `variant` is then
+    /// required, and a name that timeshare.toml does not have makes an ad hoc variant. Another
+    /// call for the same service and variant must give the same values, or none (code
+    /// "mismatch"). Not for the services they depend on. The values are stored in the timeshare
+    /// state directory in clear text: never pass a secret.
+    env: Option<BTreeMap<String, String>>,
     /// A note for the other holders (at most 120 characters).
     note: Option<String>,
     #[serde(flatten)]
@@ -434,6 +441,7 @@ worktree)."
                 take: Take::parse(&p.take, from_id(p.from.as_deref())?, p.force),
                 note: p.note,
                 variant: p.variant.as_deref().map(VariantName::parse).transpose()?,
+                env: p.env.unwrap_or_default(),
             };
             let result = up::view(call.deps, &up::request(call, &p.services, options));
             noting_work_dir(explicit_cwd, call, result)

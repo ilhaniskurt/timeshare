@@ -21,7 +21,7 @@ use timeshare_domain::capability::Grant;
 use timeshare_domain::fingerprint::ReloadMode;
 use timeshare_domain::guard::LaunchSignature;
 use timeshare_domain::ids::{ProjectId, ServiceName, VariantName};
-use timeshare_domain::instance::Instance;
+use timeshare_domain::instance::{Instance, VariantOrigin};
 
 /// Runtime `"stub"`: templated argv, three env keys, an insecure Http check and a
 /// terminal stdin.
@@ -336,5 +336,74 @@ fn a_variant_that_the_config_no_longer_has_fails_the_launch() -> TestResult {
 
     assert!(matches!(&err, AppError::Config(_)), "{err:?}");
     assert!(err.to_string().contains("'gone'"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn env_overrides_come_after_the_variant_env_and_before_without() -> TestResult {
+    let (world, deps, mut inst) = in_testdb()?;
+    world.env_files().set("/f.env", "A=file\n");
+    inst.env_overrides = BTreeMap::from([
+        ("B".into(), "call".into()),
+        ("C".into(), "call".into()),
+        ("E".into(), "call".into()),
+    ]);
+
+    let (_, env) = launch(&deps, &web(), &inst)?;
+
+    // plan, service env, env file, variant env, the `--env` pairs, then `without.pay`.
+    assert_eq!(
+        env,
+        vec!["A=file", "B=call", "C=without", "D=variant", "E=call"]
+    );
+    Ok(())
+}
+
+#[test]
+fn env_overrides_are_no_templates() -> TestResult {
+    let (_world, deps, mut inst) = setup(web())?;
+    inst.key = inst.key.in_variant(Some(VariantName("load".into())));
+    inst.variant_origin = VariantOrigin::AdHoc;
+    inst.env_overrides = BTreeMap::from([("E".into(), "{port} {services.api.url}".into())]);
+
+    let (_, env) = launch(&deps, &web(), &inst)?;
+
+    assert!(
+        env.contains(&"E={port} {services.api.url}".to_owned()),
+        "{env:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_adhoc_instance_takes_no_settings_from_the_config() -> TestResult {
+    let (world, deps, mut inst) = in_testdb()?;
+    world.env_files().set("/f.env", "A=file\n");
+    let (plain_argv, plain_env) = launch(&deps, &web(), &setup(web())?.2)?;
+    inst.variant_origin = VariantOrigin::AdHoc;
+    inst.env_overrides = BTreeMap::from([("D".into(), "call".into())]);
+
+    let (argv, env) = launch(&deps, &web(), &inst)?;
+
+    assert_eq!(
+        argv, plain_argv,
+        "no --vflag of the variant of the same name"
+    );
+    assert_eq!(world.env_files().reads(), Vec::<std::path::PathBuf>::new());
+    let mut expected = plain_env;
+    expected.push("D=call".into());
+    assert_eq!(env, expected);
+    Ok(())
+}
+
+#[test]
+fn an_adhoc_variant_that_is_not_in_the_config_launches() -> TestResult {
+    let (_world, deps, mut inst) = setup(web())?;
+    inst.key = inst.key.in_variant(Some(VariantName("gone".into())));
+    inst.variant_origin = VariantOrigin::AdHoc;
+
+    let (_, env) = launch(&deps, &web(), &inst)?;
+
+    assert_eq!(env, launch(&deps, &web(), &setup(web())?.2)?.1);
     Ok(())
 }

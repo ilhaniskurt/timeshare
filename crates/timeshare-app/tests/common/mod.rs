@@ -211,6 +211,7 @@ pub(crate) fn req(cwd: &str, services: &[&str], mode: Mode) -> UpRequest {
         take: Take::default(),
         note: None,
         variant: None,
+        env: BTreeMap::new(),
         hint: CallerHint::default(),
     }
 }

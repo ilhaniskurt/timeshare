@@ -23,7 +23,7 @@ use timeshare_domain::claim::Claim;
 use timeshare_domain::event::EventKind;
 use timeshare_domain::ids::{CapabilityName, Generation, ServiceName, SessionId};
 use timeshare_domain::instance::{
-    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
+    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason, VariantOrigin,
 };
 use timeshare_domain::process::ProcessIdentity;
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
@@ -1649,6 +1649,49 @@ fn a_relaunch_reads_the_env_file_again() -> TestResult {
     assert_eq!(launches[0].0.env.get("TOKEN"), Some(&"first".to_owned()));
     assert_eq!(launches[1].0.env.get("TOKEN"), Some(&"second".to_owned()));
     Ok(())
+}
+
+/// Boots `web` in variant `load` with the pair `LoadTest__Enabled=true`, restarts it, and
+/// checks that both launches have the pair.
+fn pairs_reach_every_launch(world: &World, adhoc: bool) -> TestResult {
+    let mut inst = starting_in(world, "web", Some("load"))?;
+    inst.variant_origin = VariantOrigin::of(adhoc);
+    inst.env_overrides = BTreeMap::from([("LoadTest__Enabled".into(), "true".into())]);
+    world.store().put_instance(&inst)?;
+    checked(world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &inst.id)?;
+    make_ready(world, &mut sup);
+    {
+        let _lock = deps.lock.project(&inst.key.project)?;
+        world.store().put_request(&inst.id, &restart(&inst, &[]))?;
+    }
+
+    assert_eq!(sup.on_request(), Next::Continue);
+
+    let launches = world.spawner().launches();
+    assert_eq!(launches.len(), 2);
+    for (launch, _) in &launches {
+        assert_eq!(
+            launch.env.get("LoadTest__Enabled"),
+            Some(&"true".to_owned()),
+            "{:?}",
+            launch.env
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pairs_survive_a_restart() -> TestResult {
+    pairs_reach_every_launch(&world(&[svc("web")], &[]), true)
+}
+
+#[test]
+fn pairs_of_a_variant_of_the_config_survive_a_restart() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "load", None, &[])?;
+    pairs_reach_every_launch(&world, false)
 }
 
 #[test]

@@ -171,6 +171,42 @@ pub struct Instance {
     /// CPU milliseconds the service used until the first Ready. Set only when telemetry is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cold_cpu_ms: Option<u64>,
+    /// The `--env` pairs of the `up` that started this instance, applied at every launch.
+    /// Kept on purpose in the state directory, so a value is not for secrets; shown nowhere.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
+    /// Where the variant of the key came from. An ad hoc variant takes no settings from the
+    /// config, also when the config gets a variant of that name later.
+    #[serde(default, skip_serializing_if = "VariantOrigin::is_config")]
+    pub variant_origin: VariantOrigin,
+}
+
+/// Whether the variant of an instance is in the config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VariantOrigin {
+    /// `[variants.<name>]` of `timeshare.toml` (and every instance with no variant).
+    #[default]
+    Config,
+    /// Not in the config when the instance started: made by `up --variant NAME --env ...`.
+    AdHoc,
+}
+
+impl VariantOrigin {
+    pub const fn of(adhoc: bool) -> Self {
+        if adhoc { Self::AdHoc } else { Self::Config }
+    }
+
+    pub const fn is_adhoc(self) -> bool {
+        matches!(self, Self::AdHoc)
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's skip_serializing_if passes a reference"
+    )]
+    const fn is_config(&self) -> bool {
+        !self.is_adhoc()
+    }
 }
 
 impl Instance {
@@ -685,6 +721,31 @@ mod tests {
         "orphan_since": null,
         "config_hash": null
     }"#;
+
+    #[test]
+    fn stored_instance_without_env_overrides_loads() -> TestResult {
+        let read: Instance = serde_json::from_str(OLD_INSTANCE)?;
+        assert!(read.env_overrides.is_empty());
+        assert_eq!(read.variant_origin, VariantOrigin::Config);
+        let json = serde_json::to_value(&read)?;
+        for field in ["env_overrides", "variant_origin"] {
+            assert!(
+                json.get(field).is_none(),
+                "{field} is not written when empty"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn env_overrides_and_the_adhoc_flag_are_stored() -> TestResult {
+        let mut inst = Instance::sample();
+        inst.env_overrides.insert("A".into(), "1".into());
+        inst.variant_origin = VariantOrigin::AdHoc;
+        let read: Instance = serde_json::from_value(serde_json::to_value(&inst)?)?;
+        assert_eq!(read, inst);
+        Ok(())
+    }
 
     #[test]
     fn instance_without_starter_label_still_reads() -> TestResult {

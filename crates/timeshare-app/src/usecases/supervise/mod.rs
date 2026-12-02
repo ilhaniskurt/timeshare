@@ -887,9 +887,14 @@ impl<'a> Supervisor<'a> {
         let rendered = peers(d, &svc, inst)
             .and_then(|peers| render_launch(d, &cfg, &svc, inst, &peers))
             .and_then(|(launch, plan)| {
-                let hash = service_in(&cfg, &svc, inst.key.variant.as_ref())?
-                    .0
-                    .launch_hash();
+                let hash = service_in(
+                    &cfg,
+                    &svc,
+                    inst.key.variant.as_ref(),
+                    inst.variant_origin.is_adhoc(),
+                )?
+                .0
+                .launch_hash();
                 Ok((launch, plan, input_spec(d, &svc, &cfg.root)?, hash))
             });
         let (launch, plan, inputs, launch_hash) = match rendered {

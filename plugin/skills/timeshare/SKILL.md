@@ -80,6 +80,17 @@ Other sessions, and the user, depend on the instances you see.
     them. Do not ask for the content of the variant's env file or put a secret on the
     command line. A variant instance never holds a capability, so `--take` with `--variant`
     is a usage error. `leave` it like any other service.
+    - **Env that no variant has:** `--env KEY=VALUE` (repeatable; MCP: `env`, an object) with
+      `--variant <name>` gives the services you name those env values, also in a `<name>`
+      that `timeshare.toml` does not have (an ad hoc variant, for example
+      `timeshare up api --variant load --env LoadTest__Enabled=true`). `--env` needs
+      `--variant`. The dependencies do not get the values. The values are kept in the state
+      directory in clear text: never pass a secret, a token or a password.
+    - Another `up` for the same service and variant gives the same `--env` pairs, or none
+      (a call without `--env` joins the instance). Other pairs are a mismatch (exit 10,
+      message `variant <name> of <service> runs with other --env values`): nothing started.
+      Use another variant name for the other values, or ask the user before you stop the
+      instance that others use.
 
 ## Setup and update
 
@@ -132,7 +143,7 @@ timeshare hold --for 30m
 | --- | --- |
 | `timeshare ls [--mine]` | What runs, URLs, holders, notes, stale groups |
 | `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--note T]` | Join or start |
-| `timeshare up svc --variant NAME` | Start or join the service (and its dependencies) in a variant of `timeshare.toml`: a separate instance with other env |
+| `timeshare up svc --variant NAME [--env KEY=VALUE]...` | Start or join the service (and its dependencies) in a variant of `timeshare.toml`: a separate instance with other env. `--env` adds env for the named service only (also in a new ad hoc variant name); never a secret |
 | `timeshare up svc --take CAP [--from INSTANCE]` | Take a capability (never from an instance others hold; ask the user) |
 | `timeshare note [svc...] "text"` / `note --clear [svc...]` | Set or clear your note |
 | `timeshare hold --for 30m` | Stay live while idle (max 60m) |
@@ -151,7 +162,7 @@ Add `--json` for the envelope:
 
 The same operations as tools: `mcp__plugin_timeshare_timeshare__up` (mode `auto`,
 `shared`, `here`; `shared_deps: true` for `--shared-deps`; `variant: "<name>"` for
-`--variant`), `..._leave`, `..._note`,
+`--variant`; `env: {"KEY": "value"}` for `--env`), `..._leave`, `..._note`,
 `..._hold` (`{"minutes": 30}`, max 60), `..._events`, `..._ls`,
 `..._logs`, `..._restart`, `..._doctor`. Each returns the JSON envelope. Use them or the
 CLI, whichever is at hand; the rules are the same.
@@ -169,7 +180,7 @@ primary checkout, not your change.
 | 1 | `internal`, or `cancelled` | Internal error; `cancelled` when a `dev up` run was cancelled | Report an internal error; `timeshare doctor`. A cancel is the user's choice: do not start the run again |
 | 2 | `usage` | Bad arguments, hold > 60m, note > 120 chars | Fix the command |
 | 3 | `config_error` | timeshare.toml is invalid or missing | Tell the user; do not edit around it. If it is missing, offer `/timeshare:init` |
-| 10 | `mismatch` | Running instances differ; nothing started | Rule 5 |
+| 10 | `mismatch` | Running instances differ, or the variant runs with other `--env` values; nothing started | Rule 5; for `--env`, rule 13 |
 | 11 | `capacity_refused` | `max_instances` reached | Ask the user, or join an existing instance with `timeshare up <svc> --shared` |
 | 12 | `take_refused` | Capability take refused | Run without it or ask the user |
 | 13 | `forbidden` | Not a holder, human-held, needs `--force` | Do not force; rule 10 |

@@ -234,7 +234,11 @@ impl Rows<'_> {
     /// A warning for an instance of the caller's checkout whose variant the config no longer
     /// has: the supervisor cannot relaunch it.
     fn lost_variant(&self, inst: &Instance) -> Option<String> {
-        let variant = inst.key.variant.as_ref()?;
+        let variant = inst
+            .key
+            .variant
+            .as_ref()
+            .filter(|_| !inst.variant_origin.is_adhoc())?;
         let loaded = self.loaded?;
         let here =
             Some(&inst.key.project) == self.project && inst.key.checkout == loaded.checkout.root;
@@ -275,7 +279,13 @@ impl Rows<'_> {
         let applied = here
             .and_then(|l| {
                 let svc = l.config.services.get(&inst.key.service)?;
-                service_in(&l.config, svc, inst.key.variant.as_ref()).ok()
+                service_in(
+                    &l.config,
+                    svc,
+                    inst.key.variant.as_ref(),
+                    inst.variant_origin.is_adhoc(),
+                )
+                .ok()
             })
             .map(|(svc, _)| svc);
         let stale = match applied {

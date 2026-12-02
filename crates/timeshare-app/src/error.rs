@@ -12,7 +12,9 @@ use crate::runtime::RuntimeError;
 use std::fmt;
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::capacity::{CapacityRefusal, CapacityScope};
-use timeshare_domain::ids::{CapabilityName, IdError, InstanceId, ServiceName, VariantNameError};
+use timeshare_domain::ids::{
+    CapabilityName, IdError, InstanceId, ServiceName, VariantName, VariantNameError,
+};
 use timeshare_domain::instance::{ReadinessOutcome, TransitionError};
 use timeshare_domain::resolution::MismatchReport;
 
@@ -50,6 +52,12 @@ pub enum AppError {
         instead: &'static str,
     },
     NotFound(String),
+    /// `up` asked for `--env` values that the running instance of `service` in `variant`
+    /// does not have. Nothing was started.
+    EnvMismatch {
+        service: ServiceName,
+        variant: VariantName,
+    },
     /// The instance slot is still stopping; the caller may retry soon.
     Busy(String),
     Internal(String),
@@ -82,7 +90,7 @@ impl AppError {
             Self::Internal(_) | Self::Cancelled => 1,
             Self::Usage(_) => 2,
             Self::Config(_) => 3,
-            Self::Unresolved { .. } => 10,
+            Self::Unresolved { .. } | Self::EnvMismatch { .. } => 10,
             Self::Capacity { .. } => 11,
             Self::TakeRefused { .. } => 12,
             Self::Forbidden(_) => 13,
@@ -106,7 +114,7 @@ impl AppError {
             Self::Cancelled => "cancelled",
             Self::Usage(_) => "usage",
             Self::Config(_) => "config_error",
-            Self::Unresolved { .. } => "mismatch",
+            Self::Unresolved { .. } | Self::EnvMismatch { .. } => "mismatch",
             Self::Capacity { .. } => "capacity_refused",
             Self::TakeRefused { .. } => "take_refused",
             Self::Forbidden(_) => "forbidden",
@@ -177,6 +185,12 @@ impl AppError {
                 TakeRefusal::HumanHeld { .. } => Vec::new(),
             };
         }
+        if let Self::EnvMismatch { service, variant } = self {
+            return vec![
+                format!("timeshare stop {} --variant {}", service.0, variant.0),
+                format!("timeshare up {} --variant <other-name> --env …", service.0),
+            ];
+        }
         let Self::Unresolved { reports, requested } = self else {
             return Vec::new();
         };
@@ -234,6 +248,11 @@ impl fmt::Display for AppError {
                     names.join(", ")
                 )
             }
+            Self::EnvMismatch { service, variant } => write!(
+                f,
+                "variant {} of {} runs with other --env values",
+                variant.0, service.0
+            ),
             Self::Capacity { service, refusal } => match refusal.scope {
                 CapacityScope::Service => write!(
                     f,
@@ -445,6 +464,27 @@ mod tests {
             assert_eq!(AppError::static_code(code), err.code(), "{err:?}");
         }
         assert_eq!(AppError::static_code("no such code"), "internal");
+    }
+
+    #[test]
+    fn env_mismatch_is_a_mismatch_that_names_no_value() {
+        let err = AppError::EnvMismatch {
+            service: svc(),
+            variant: VariantName("load".into()),
+        };
+        assert_eq!((err.exit_code(), err.code()), (10, "mismatch"));
+        assert_eq!(AppError::static_code(err.code()), "mismatch");
+        assert_eq!(
+            err.to_string(),
+            "variant load of web runs with other --env values"
+        );
+        assert_eq!(
+            err.hint_commands(),
+            vec![
+                "timeshare stop web --variant load",
+                "timeshare up web --variant <other-name> --env …"
+            ]
+        );
     }
 
     fn report(name: &str) -> MismatchReport {

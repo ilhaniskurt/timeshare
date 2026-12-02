@@ -156,12 +156,14 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
     let mut took = Took::new();
     let result = args.take.take().and_then(|take| {
         let variant = args.variant()?;
+        let env = args.env()?;
         let options = UpOptions {
             mode,
             shared_deps: args.shared_deps,
             take,
             note: args.note,
             variant,
+            env,
         };
         let req = request(&ctx.call(), &args.services, options);
         let (result, waited) = view_live(ctx, &req);
@@ -224,6 +226,7 @@ pub(crate) struct UpOptions {
     pub take: Take,
     pub note: Option<String>,
     pub variant: Option<VariantName>,
+    pub env: BTreeMap<String, String>,
 }
 
 /// The `up` request of `call` for `services` (every enabled service when empty).
@@ -236,6 +239,7 @@ pub(crate) fn request(call: &Call<'_>, services: &[String], options: UpOptions) 
         take: options.take,
         note: options.note,
         variant: options.variant,
+        env: options.env,
         hint: call.hint.clone(),
     }
 }

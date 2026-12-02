@@ -65,7 +65,42 @@ pub fn parse_env_file(text: &str) -> Result<BTreeMap<String, String>, EnvFileErr
     Ok(pairs)
 }
 
-fn is_shell_name(key: &str) -> bool {
+/// Why an `--env` argument is not a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvArgError {
+    /// The argument has no `=`.
+    NoEquals,
+    /// The text before the first `=` is not a shell name.
+    BadKey,
+}
+
+impl fmt::Display for EnvArgError {
+    /// Never repeats the argument, because the value may be a secret.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match self {
+            Self::NoEquals => "there is no `=`",
+            Self::BadKey => {
+                "the key is not a name (letters, digits and `_`, not starting with a digit)"
+            }
+        };
+        write!(f, "an --env value is KEY=VALUE: {what}")
+    }
+}
+
+impl std::error::Error for EnvArgError {}
+
+/// The pair of one `--env KEY=VALUE` argument. It divides at the first `=`; the key must be a
+/// shell name and the value is taken as it is (it may be empty or hold `=`).
+pub fn parse_env_arg(arg: &str) -> Result<(String, String), EnvArgError> {
+    let (key, value) = arg.split_once('=').ok_or(EnvArgError::NoEquals)?;
+    if !is_shell_name(key) {
+        return Err(EnvArgError::BadKey);
+    }
+    Ok((key.to_owned(), value.to_owned()))
+}
+
+/// Whether `key` is a shell name: letters, digits and `_`, not starting with a digit.
+pub fn is_shell_name(key: &str) -> bool {
     let mut chars = key.chars();
     chars
         .next()
@@ -95,6 +130,80 @@ mod tests {
 
     fn pair(k: &str, v: &str) -> (String, String) {
         (k.to_owned(), v.to_owned())
+    }
+
+    #[test]
+    fn an_env_argument_divides_at_the_first_equals() -> TestResult {
+        assert_eq!(
+            parse_env_arg("A=1").map_err(|e| e.to_string())?,
+            pair("A", "1")
+        );
+        assert_eq!(
+            parse_env_arg("Conn=Server=db;Pwd=a=b").map_err(|e| e.to_string())?,
+            pair("Conn", "Server=db;Pwd=a=b")
+        );
+        assert_eq!(
+            parse_env_arg("A=").map_err(|e| e.to_string())?,
+            pair("A", "")
+        );
+        assert_eq!(
+            parse_env_arg("A= x \"q\" ").map_err(|e| e.to_string())?,
+            pair("A", " x \"q\" "),
+            "nothing is trimmed or unquoted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_env_argument_key_is_a_shell_name() -> TestResult {
+        assert_eq!(
+            parse_env_arg("LoadTest__Enabled=true").map_err(|e| e.to_string())?,
+            pair("LoadTest__Enabled", "true")
+        );
+        assert_eq!(
+            parse_env_arg("_a1=x").map_err(|e| e.to_string())?,
+            pair("_a1", "x")
+        );
+        for bad in ["=x", "1A=x", "A-B=x", "A B=x", "export A=x", "A.B=x", "ä=x"] {
+            assert_eq!(
+                expect_err(parse_env_arg(bad))?,
+                EnvArgError::BadKey,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(expect_err(parse_env_arg("ABC"))?, EnvArgError::NoEquals);
+        assert_eq!(expect_err(parse_env_arg(""))?, EnvArgError::NoEquals);
+        Ok(())
+    }
+
+    #[test]
+    fn an_env_argument_error_names_no_text() {
+        for e in [EnvArgError::NoEquals, EnvArgError::BadKey] {
+            let text = e.to_string();
+            assert!(text.contains("KEY=VALUE"), "{text}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn an_env_argument_round_trips(key in "[A-Za-z_][A-Za-z0-9_]{0,12}", value in "\\PC{0,24}") {
+            let arg = format!("{key}={value}");
+            prop_assert_eq!(parse_env_arg(&arg), Ok((key, value)));
+        }
+
+        #[test]
+        fn an_env_argument_never_panics_and_its_key_is_a_name(arg in "\\PC{0,24}") {
+            if let Ok((key, _)) = parse_env_arg(&arg) {
+                prop_assert!(is_shell_name(&key));
+                let head = format!("{key}=");
+                prop_assert!(arg.starts_with(&head));
+            }
+        }
+
+        #[test]
+        fn an_argument_without_equals_is_refused(arg in "[^=]{0,24}") {
+            prop_assert_eq!(parse_env_arg(&arg), Err(EnvArgError::NoEquals));
+        }
     }
 
     #[test]

@@ -534,6 +534,7 @@ fn in_stop(e: AppError) -> AppError {
         AppError::SourceConflict(m) => AppError::SourceConflict(led(m)),
         e @ (AppError::Config(_)
         | AppError::Unresolved { .. }
+        | AppError::EnvMismatch { .. }
         | AppError::Capacity { .. }
         | AppError::TakeRefused { .. }
         | AppError::Readiness { .. }

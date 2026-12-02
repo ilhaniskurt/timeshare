@@ -160,7 +160,12 @@ fn compare(
     };
     // The variant of the instance, as the viewer's config has it. A config without it
     // would not launch the instance as it runs.
-    let Ok((applied, _)) = service_in(&loaded.config, svc, inst.key.variant.as_ref()) else {
+    let Ok((applied, _)) = service_in(
+        &loaded.config,
+        svc,
+        inst.key.variant.as_ref(),
+        inst.variant_origin.is_adhoc(),
+    ) else {
         return Ok(compared(Some(vec![CONFIG_GROUP.to_owned()])));
     };
     let root = &loaded.checkout.root;
