@@ -430,8 +430,13 @@ On success, `ok` is true, `error` is null and `data` holds the command's result.
   set but no id, the command fails with exit 15: set `TIMESHARE_SESSION`.
 - The MCP tools act on the session's project dir. An agent that works in another
   worktree passes `cwd`.
-- The guard matches command text only. A command that a script or alias wraps is not
-  seen.
+- The guard matches command text only. It denies a service's own launch commands, the
+  scripts in `guard`, one wrapper script in front of a launch (`./with-db.sh dotnet run`:
+  a first word with a `/`, then the launch), `dotnet <project>.dll` with no subcommand, and
+  the binary that the first word of the service's npm script names (`npx vite` for
+  `"dev": "vite"`, in the service's directory; `vite build` and `vite preview` pass). It
+  never looks inside a script, so a launch that a script or alias wraps deeper is not seen.
+  When a rule is in doubt the command is allowed.
 - Instances share external state, e.g. the database. Two instances of an API on different
   ports still use the same DB.
 

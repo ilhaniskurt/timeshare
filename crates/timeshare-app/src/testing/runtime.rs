@@ -1,6 +1,7 @@
 use crate::config::ServiceConfig;
 use crate::runtime::{
-    ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
+    ChildStdin, GuardFacts, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError,
+    StopSignal,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -47,16 +48,31 @@ impl RuntimeAdapter for FakeRuntime {
             stdin: ChildStdin::Null,
         })
     }
-    fn launch_signatures(&self, _: &ServiceConfig, _: &Path) -> Vec<LaunchSignature> {
-        vec![LaunchSignature {
-            prefix: vec![TokenPattern::Exact("fake-server".into())],
+    /// `fake-server`, and the script body of the facts as one more program (shape `Binary`).
+    fn launch_signatures(
+        &self,
+        _: &ServiceConfig,
+        _: &Path,
+        facts: &GuardFacts,
+    ) -> Vec<LaunchSignature> {
+        let signature = |program: &str, shape| LaunchSignature {
+            prefix: vec![TokenPattern::Exact(program.into())],
             workdir: None,
             dir_flags: Vec::new(),
             target_files: Vec::new(),
             target_extensions: Vec::new(),
             excluded_words: Vec::new(),
-            shape: GuardShape::Direct,
-        }]
+            no_arguments: false,
+            shape,
+        };
+        let mut sigs = vec![signature("fake-server", GuardShape::Direct)];
+        sigs.extend(
+            facts
+                .script_body
+                .iter()
+                .map(|body| signature(body, GuardShape::Binary)),
+        );
+        sigs
     }
     fn default_inputs(&self, _: &ServiceConfig, _: &Path) -> Vec<String> {
         vec!["**".into()]

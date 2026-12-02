@@ -1,30 +1,52 @@
 use super::{lock_of, longest_prefix};
-use crate::ports::config::{ConfigError, ConfigLoader, LoadedConfig};
+use crate::ports::config::{ConfigError, ConfigLoader, GuardConfig, LoadedConfig};
 use crate::ports::fingerprint::{FingerprintError, Fingerprinter, InputSpec};
 use crate::ports::git::{CheckoutInfo, GitError, GitInfo};
-use crate::runtime::RuntimeRegistry;
+use crate::runtime::{GuardFacts, RuntimeRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use timeshare_domain::fingerprint::Fingerprint;
+use timeshare_domain::ids::ServiceName;
 
 /// Configs keyed by directory prefix; the longest matching prefix wins.
 #[derive(Default)]
-pub struct FakeConfig(Mutex<BTreeMap<PathBuf, Result<LoadedConfig, ConfigError>>>);
+pub struct FakeConfig {
+    configs: Mutex<BTreeMap<PathBuf, Result<LoadedConfig, ConfigError>>>,
+    facts: Mutex<BTreeMap<ServiceName, GuardFacts>>,
+}
 
 impl FakeConfig {
+    /// The guard gets `facts` for `service` from `load_for_guard`.
+    pub fn set_guard_facts(&self, service: &str, facts: GuardFacts) {
+        lock_of(&self.facts).insert(ServiceName(service.into()), facts);
+    }
+
     pub fn set(&self, cwd_prefix: impl Into<PathBuf>, cfg: LoadedConfig) {
-        lock_of(&self.0).insert(cwd_prefix.into(), Ok(cfg));
+        lock_of(&self.configs).insert(cwd_prefix.into(), Ok(cfg));
     }
     /// Loading under `cwd_prefix` fails with `e`.
     pub fn set_error(&self, cwd_prefix: impl Into<PathBuf>, e: ConfigError) {
-        lock_of(&self.0).insert(cwd_prefix.into(), Err(e));
+        lock_of(&self.configs).insert(cwd_prefix.into(), Err(e));
     }
 }
 
 impl ConfigLoader for FakeConfig {
     fn load(&self, cwd: &Path, _: &RuntimeRegistry) -> Result<Option<LoadedConfig>, ConfigError> {
-        longest_prefix(&lock_of(&self.0), cwd).cloned().transpose()
+        longest_prefix(&lock_of(&self.configs), cwd)
+            .cloned()
+            .transpose()
+    }
+
+    fn load_for_guard(
+        &self,
+        cwd: &Path,
+        registry: &RuntimeRegistry,
+    ) -> Result<Option<GuardConfig>, ConfigError> {
+        Ok(self.load(cwd, registry)?.map(|loaded| GuardConfig {
+            config: loaded.config,
+            facts: lock_of(&self.facts).clone(),
+        }))
     }
 }
 

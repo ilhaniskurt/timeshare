@@ -17,3 +17,4 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 timeshare-domain = { workspace = true, features = ["testing"] }
+proptest = { workspace = true }

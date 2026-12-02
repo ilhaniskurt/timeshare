@@ -10,6 +10,7 @@ use timeshare_app::ports::config::ConfigError;
 use timeshare_app::ports::git::GitError;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind, IdentityError};
 use timeshare_app::ports::store::{StateStore, StoreError};
+use timeshare_app::runtime::GuardFacts;
 use timeshare_app::testing::{self, TestResult, World};
 use timeshare_app::usecases::activity::{
     ActivityKind, record_activity, record_work_dir, track_activity,
@@ -364,6 +365,63 @@ fn guard_denial_of_a_guard_pattern_has_the_script_shape() -> TestResult {
         denial.reason,
         "web is managed by timeshare. Use: timeshare up web"
     );
+    Ok(())
+}
+
+#[test]
+fn guard_denial_of_a_wrapper_script_has_the_wrapper_shape() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let deps = world.deps();
+
+    for command in [
+        "nohup ./with-db.sh fake-server --port 3000",
+        "/abs/tmp/with-db.sh fake-server --port 3000",
+        "bash with-db.sh fake-server",
+    ] {
+        let denial = guard_command(&deps, MAIN.as_ref(), command)?
+            .ok_or_else(|| format!("not denied: {command}"))?;
+        assert_eq!(denial.shape, GuardShape::Wrapper, "{command}");
+        assert_eq!(denial.service, name("web"), "{command}");
+    }
+    for command in [
+        "echo ./with-db.sh fake-server",
+        "grep -rn fake-server src",
+        "./a.sh ./b.sh fake-server",
+        "./run-tests.sh cargo test",
+        "./with-db.sh",
+    ] {
+        assert_eq!(
+            guard_command(&deps, MAIN.as_ref(), command),
+            Ok(None),
+            "{command}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn guard_gives_a_runtime_the_facts_of_its_service() -> TestResult {
+    let world = world(&[svc("web"), svc("api")], &[]);
+    let deps = world.deps();
+    assert_eq!(
+        guard_command(&deps, MAIN.as_ref(), "served --port 1"),
+        Ok(None)
+    );
+
+    world.config().set_guard_facts(
+        "web",
+        GuardFacts {
+            script_body: Some("served".into()),
+        },
+    );
+
+    let denial = guard_command(&deps, MAIN.as_ref(), "served --port 1")?
+        .ok_or("the binary of the script was not denied")?;
+    assert_eq!(denial.shape, GuardShape::Binary);
+    assert_eq!(denial.service, name("web"));
+    // The facts of one service never reach another.
+    let other = guard_command(&deps, MAIN.as_ref(), "echo served")?;
+    assert_eq!(other, None);
     Ok(())
 }
 

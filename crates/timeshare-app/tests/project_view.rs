@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use timeshare_app::error::AppError;
-use timeshare_app::ports::config::{ConfigError, ConfigLoader, LoadedConfig};
+use timeshare_app::ports::config::{ConfigError, ConfigLoader, GuardConfig, LoadedConfig};
 use timeshare_app::ports::dev_runs::DevRunStore as _;
 use timeshare_app::ports::events::EventLog;
 use timeshare_app::ports::git::{CheckoutInfo, GitError, GitInfo};
@@ -954,9 +954,9 @@ impl ConfigLoader for GitBackedConfig {
         &self,
         cwd: &Path,
         registry: &RuntimeRegistry,
-    ) -> Result<Option<timeshare_app::config::ProjectConfig>, ConfigError> {
+    ) -> Result<Option<GuardConfig>, ConfigError> {
         self.guards.fetch_add(1, Ordering::SeqCst);
-        Ok(self.inner.load(cwd, registry)?.map(|l| l.config))
+        self.inner.load_for_guard(cwd, registry)
     }
 }
 

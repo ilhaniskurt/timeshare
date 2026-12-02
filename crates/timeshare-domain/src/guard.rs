@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 pub enum TokenPattern {
     Exact(String),
     AnyOf(Vec<String>),
+    /// A token whose last path component is this name, at any position.
+    Basename(String),
 }
 
 /// The kind of command that a guard signature matches.
@@ -63,6 +65,9 @@ pub struct LaunchSignature {
     /// Words and flags that, after the prefix, show the command is not a launch
     /// (for example `test` or `--list` after `dotnet watch`).
     pub excluded_words: Vec<String>,
+    /// After the prefix only flags and the values of `--flag value` pairs may follow: any
+    /// other token (a subcommand) makes the command a non-launch.
+    pub no_arguments: bool,
     pub shape: GuardShape,
 }
 
@@ -149,17 +154,36 @@ fn scan(
                 if change_directory(&tokens, &mut cwd, &mut dir_stack) {
                     continue;
                 }
-                if let Some(found) = sigs.iter().find(|s| matches(&tokens, &here, &s.sig)) {
+                if let Some((found, shape)) = find_signature(&tokens, &here, sigs) {
                     return Some(GuardHit {
                         service: found.service.clone(),
                         segment: segment.join(" "),
-                        shape: found.sig.shape,
+                        shape,
                     });
                 }
             }
         }
     }
     None
+}
+
+/// The signature that `tokens` match, and the shape of the hit. When no signature matches,
+/// a program with a `/` in front of the command is read once as a wrapper script and the
+/// tokens behind it get one more try.
+fn find_signature<'a>(
+    tokens: &[String],
+    cwd: &Path,
+    sigs: &'a [ServiceSignature],
+) -> Option<(&'a ServiceSignature, GuardShape)> {
+    let find = |tokens: &[String]| sigs.iter().find(|s| matches(tokens, cwd, &s.sig));
+    if let Some(found) = find(tokens) {
+        return Some((found, found.sig.shape));
+    }
+    let (program, behind) = tokens.split_first()?;
+    if !program.contains('/') {
+        return None;
+    }
+    find(behind).map(|found| (found, GuardShape::Wrapper))
 }
 
 /// One segment with its launch wrappers removed.
@@ -408,6 +432,9 @@ fn matches(tokens: &[String], cwd: &Path, sig: &LaunchSignature) -> bool {
                 _ => i += 1,
             }
         } else if complete {
+            if sig.no_arguments && !is_flag_value(tokens, i) {
+                return false;
+            }
             i += 1;
         } else {
             return false;
@@ -429,10 +456,19 @@ fn matches(tokens: &[String], cwd: &Path, sig: &LaunchSignature) -> bool {
                 .is_some_and(|e| sig.target_extensions.iter().any(|x| e == x.as_str())))
 }
 
+/// Whether `tokens[at]` is the value of the `--flag value` pair before it. A
+/// `--flag=value` token has its value inside.
+fn is_flag_value(tokens: &[String], at: usize) -> bool {
+    at.checked_sub(1)
+        .and_then(|before| tokens.get(before))
+        .is_some_and(|flag| flag.starts_with("--") && !flag.contains('='))
+}
+
 fn pattern_matches(pattern: &TokenPattern, token: &str, program: bool, cwd: &Path) -> bool {
     let candidates = match pattern {
         TokenPattern::Exact(s) => std::slice::from_ref(s),
         TokenPattern::AnyOf(items) => items.as_slice(),
+        TokenPattern::Basename(name) => return basename(token) == name,
     };
     candidates.iter().any(|p| {
         token == p
@@ -503,6 +539,7 @@ mod tests {
                 target_files: Vec::new(),
                 target_extensions: Vec::new(),
                 excluded_words: Vec::new(),
+                no_arguments: false,
                 shape: GuardShape::Direct,
             },
         }
@@ -1306,6 +1343,7 @@ mod boundary_tests {
                 target_files: Vec::new(),
                 target_extensions: Vec::new(),
                 excluded_words: Vec::new(),
+                no_arguments: false,
                 shape: GuardShape::Direct,
             },
         }]
@@ -1531,6 +1569,386 @@ mod boundary_tests {
                         .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+    use crate::testing::TestResult;
+    use proptest::prelude::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn signature(prefix: Vec<TokenPattern>, workdir: Option<&str>) -> LaunchSignature {
+        LaunchSignature {
+            prefix,
+            workdir: workdir.map(PathBuf::from),
+            dir_flags: Vec::new(),
+            target_files: Vec::new(),
+            target_extensions: Vec::new(),
+            excluded_words: Vec::new(),
+            no_arguments: false,
+            shape: GuardShape::Direct,
+        }
+    }
+
+    fn service(name: &str, sig: LaunchSignature) -> ServiceSignature {
+        ServiceSignature {
+            service: ServiceName(name.into()),
+            sig,
+        }
+    }
+
+    fn exact(word: &str) -> TokenPattern {
+        TokenPattern::Exact(word.into())
+    }
+
+    /// `dotnet run` and `dotnet watch` of the project in `/repo/src/backend/Rota.Api`.
+    fn api() -> Vec<ServiceSignature> {
+        ["run", "watch"]
+            .into_iter()
+            .map(|verb| {
+                let mut sig = signature(
+                    vec![exact("dotnet"), exact(verb)],
+                    Some("/repo/src/backend/Rota.Api"),
+                );
+                sig.dir_flags = strings(&["--project", "-p"]);
+                sig.excluded_words = strings(&["test", "build", "--list"]);
+                service("api", sig)
+            })
+            .collect()
+    }
+
+    /// `dotnet <name>.dll` from any directory, with flags only.
+    fn dll(name: &str) -> Vec<ServiceSignature> {
+        let mut sig = signature(
+            vec![
+                exact("dotnet"),
+                TokenPattern::Basename(format!("{name}.dll")),
+            ],
+            None,
+        );
+        sig.no_arguments = true;
+        sig.shape = GuardShape::Dll;
+        vec![service("api", sig)]
+    }
+
+    fn shape(command: &str, cwd: &str, sigs: &[ServiceSignature]) -> Option<GuardShape> {
+        guard_check(command, Path::new(cwd), sigs).map(|hit| hit.shape)
+    }
+
+    #[test]
+    fn wrapper_script_before_a_launch_is_denied() -> TestResult {
+        let sigs = api();
+        for command in [
+            "nohup ./with-test-db.sh dotnet run --project src/backend/Rota.Api --no-launch-profile --urls http://localhost:5227",
+            "/abs/tmp/with-test-db.sh dotnet run --project src/backend/Rota.Api",
+            "FOO=1 nohup setsid ./w.sh dotnet watch --project src/backend/Rota.Api &",
+            "bash ./w.sh dotnet run --project src/backend/Rota.Api",
+            "bash w.sh dotnet run --project src/backend/Rota.Api",
+            "env -C src/backend/Rota.Api ./w.sh dotnet run",
+            "cd src/backend/Rota.Api && ../../../scripts/w.sh dotnet run",
+        ] {
+            let hit = guard_check(command, Path::new("/repo"), &sigs)
+                .ok_or_else(|| format!("no hit: {command}"))?;
+            assert_eq!(hit.shape, GuardShape::Wrapper, "{command}");
+            assert_eq!(hit.service, ServiceName("api".into()), "{command}");
+        }
+        assert_eq!(
+            shape("dotnet run --project src/backend/Rota.Api", "/repo", &sigs),
+            Some(GuardShape::Direct)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_bare_command_before_launch_words_is_not_a_wrapper() {
+        let sigs = api();
+        for command in [
+            "echo dotnet run --project src/backend/Rota.Api",
+            "grep -rn dotnet run src",
+            "git commit -m x dotnet run",
+            "echo ./w.sh dotnet run",
+            "./run-tests.sh dotnet test",
+        ] {
+            assert_eq!(
+                shape(command, "/repo/src/backend/Rota.Api", &sigs),
+                None,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wrapper_rule_applies_once() {
+        let sigs = api();
+        let cwd = "/repo/src/backend/Rota.Api";
+        assert_eq!(shape("./a.sh ./b.sh dotnet run", cwd, &sigs), None);
+        assert_eq!(shape("./a.sh nohup dotnet run", cwd, &sigs), None);
+        assert_eq!(
+            shape("./a.sh dotnet run", cwd, &sigs),
+            Some(GuardShape::Wrapper)
+        );
+    }
+
+    #[test]
+    fn a_wrapper_before_something_that_is_not_the_launch_is_allowed() {
+        let sigs = api();
+        for (command, cwd) in [
+            ("./w.sh dotnet build", "/repo/src/backend/Rota.Api"),
+            ("./w.sh dotnet test --project src/backend/Rota.Api", "/repo"),
+            ("./w.sh dotnet run", "/repo/src/other"),
+            ("./w.sh dotnet run --project src/other", "/repo"),
+            ("./w.sh", "/repo/src/backend/Rota.Api"),
+            ("./w.sh -x", "/repo/src/backend/Rota.Api"),
+            ("./w.sh --help dotnet", "/repo/src/backend/Rota.Api"),
+            ("bash -n ./w.sh dotnet run", "/repo/src/backend/Rota.Api"),
+        ] {
+            assert_eq!(shape(command, cwd, &sigs), None, "{command} in {cwd}");
+        }
+    }
+
+    #[test]
+    fn a_built_dll_is_a_launch_from_any_directory() {
+        let sigs = dll("Rota.Api");
+        for (command, cwd) in [
+            (
+                "dotnet Rota.Api.dll",
+                "/repo/artifacts/bin/Rota.Api/release",
+            ),
+            (
+                "dotnet artifacts/bin/Rota.Api/release/Rota.Api.dll",
+                "/repo",
+            ),
+            (
+                "nohup dotnet /abs/Rota.Api.dll --urls http://127.0.0.1:5391",
+                "/tmp",
+            ),
+            ("dotnet ./Rota.Api.dll --urls=http://x:1 --no-color", "/tmp"),
+            ("./w.sh dotnet Rota.Api.dll", "/tmp"),
+        ] {
+            assert!(shape(command, cwd, &sigs).is_some(), "{command}");
+        }
+        assert_eq!(
+            shape("dotnet Rota.Api.dll", "/tmp", &sigs),
+            Some(GuardShape::Dll)
+        );
+        assert_eq!(
+            shape("./w.sh dotnet Rota.Api.dll", "/tmp", &sigs),
+            Some(GuardShape::Wrapper)
+        );
+    }
+
+    #[test]
+    fn a_dll_that_is_not_the_service_or_has_a_subcommand_is_allowed() {
+        let sigs = dll("Rota.Api");
+        for command in [
+            "dotnet Other.dll",
+            "dotnet Rota.Api.dll.bak",
+            "dotnet Rota.Api.Tests.dll",
+            "dotnet NotRota.Api.dll",
+            "dotnet Rota.Api.dll migrate-database",
+            "dotnet Rota.Api.dll --urls http://x:1 migrate-database",
+            "dotnet Rota.Api.dll --urls=http://x:1 migrate-database",
+            "dotnet Rota.Api.dll -p 5000",
+            "dotnet --roll-forward Major Other.dll",
+            "echo dotnet Rota.Api.dll",
+            "cat Rota.Api.dll",
+            "ls Rota.Api.dll",
+            "Rota.Api.dll",
+        ] {
+            assert_eq!(shape(command, "/tmp", &sigs), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_dll_flag_value_may_follow_a_long_flag() {
+        let sigs = dll("Rota.Api");
+        assert!(hits(
+            "dotnet Rota.Api.dll --urls http://x:1 --environment Development",
+            &sigs
+        ));
+        assert!(hits("dotnet Rota.Api.dll --urls=http://x:1", &sigs));
+        assert!(!hits("dotnet Rota.Api.dll --urls http://x:1 extra", &sigs));
+    }
+
+    fn hits(command: &str, sigs: &[ServiceSignature]) -> bool {
+        guard_check(command, Path::new("/tmp"), sigs).is_some()
+    }
+
+    /// `vite` and the ways to run it, in `/repo/web`.
+    fn vite() -> Vec<ServiceSignature> {
+        let patterns: [Vec<TokenPattern>; 6] = [
+            vec![exact("vite")],
+            vec![exact("npx"), exact("vite")],
+            vec![exact("pnpm"), exact("exec"), exact("vite")],
+            vec![exact("yarn"), exact("vite")],
+            vec![exact("bunx"), exact("vite")],
+            vec![TokenPattern::Basename("vite".into())],
+        ];
+        patterns
+            .into_iter()
+            .map(|prefix| {
+                let mut sig = signature(prefix, Some("/repo/web"));
+                sig.dir_flags = strings(&["--prefix", "-C", "--cwd", "--dir"]);
+                sig.excluded_words = strings(&[
+                    "build",
+                    "preview",
+                    "optimize",
+                    "--help",
+                    "--version",
+                    "-h",
+                    "-v",
+                ]);
+                sig.shape = GuardShape::Binary;
+                service("web", sig)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_binary_of_a_script_is_a_launch_in_its_directory() {
+        let sigs = vite();
+        for command in [
+            "npx vite --port 5299",
+            "vite",
+            "pnpm exec vite",
+            "yarn vite --host",
+            "bunx vite",
+            "node_modules/.bin/vite --host 127.0.0.1",
+            "./node_modules/.bin/vite",
+            "nohup npx vite --port 5299 &",
+            "npx --yes vite",
+        ] {
+            assert_eq!(
+                shape(command, "/repo/web", &sigs),
+                Some(GuardShape::Binary),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            shape("npx vite --prefix web", "/repo", &sigs),
+            Some(GuardShape::Binary)
+        );
+    }
+
+    #[test]
+    fn the_binary_of_a_script_that_does_not_launch_is_allowed() {
+        let sigs = vite();
+        for (command, cwd) in [
+            ("vite build", "/repo/web"),
+            ("npx vite preview --outDir x", "/repo/web"),
+            ("npx vite --help", "/repo/web"),
+            ("npx vite --version", "/repo/web"),
+            ("npx vite optimize", "/repo/web"),
+            ("npx vite --port 5299", "/repo/other"),
+            ("vite", "/repo"),
+            ("node_modules/.bin/vite --host 127.0.0.1", "/repo/api"),
+            ("pnpm exec vite", "/repo"),
+            ("echo vite", "/repo/web"),
+            ("grep vite package.json", "/repo/web"),
+            ("cat node_modules/.bin/vite", "/repo/web"),
+            ("npm run vite", "/repo/web"),
+            ("./scripts/vitest", "/repo/web"),
+        ] {
+            assert_eq!(shape(command, cwd, &sigs), None, "{command} in {cwd}");
+        }
+    }
+
+    fn word() -> impl Strategy<Value = String> {
+        prop_oneof![
+            prop::sample::select(vec![
+                "dotnet",
+                "Rota.Api.dll",
+                "--urls",
+                "http://x:1",
+                "-p",
+                "--",
+                "./w.sh",
+                "nohup",
+                "vite",
+                "npx",
+                "build",
+                "bash",
+                "-c",
+                "'dotnet Rota.Api.dll'",
+                "cd",
+                "&&",
+                "env",
+            ])
+            .prop_map(str::to_owned),
+            "[ -~]{0,6}",
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn the_new_pattern_and_flag_never_panic(words in prop::collection::vec(word(), 0..12)) {
+            let command = words.join(" ");
+            let mut sigs = dll("Rota.Api");
+            sigs.extend(vite());
+            sigs.extend(api());
+            let _ = guard_check(&command, Path::new("/repo/web"), &sigs);
+        }
+
+        #[test]
+        fn a_dll_with_only_flags_and_values_after_it_is_a_launch(
+            flags in prop::collection::vec(
+                ("--[a-z]{1,8}", prop::option::of("[a-z0-9:/.]{1,10}")),
+                0..4,
+            ),
+        ) {
+            let tail = flags
+                .iter()
+                .map(|(flag, value)| value.as_ref().map_or_else(
+                    || flag.clone(),
+                    |v| format!("{flag} {v}"),
+                ))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let command = format!("dotnet Rota.Api.dll {tail}");
+            prop_assert!(hits(&command, &dll("Rota.Api")), "{}", command);
+        }
+
+        #[test]
+        fn a_dll_followed_by_a_bare_word_is_never_a_launch(
+            word in "[a-z][a-z-]{0,10}",
+            flag in prop::option::of("--[a-z]{1,6}=[a-z]{1,6}"),
+        ) {
+            let command = format!(
+                "dotnet Rota.Api.dll {} {word}",
+                flag.unwrap_or_default()
+            );
+            prop_assert!(!hits(&command, &dll("Rota.Api")), "{}", command);
+        }
+
+        #[test]
+        fn a_wrapper_path_before_a_launch_is_always_a_wrapper(
+            dir in "[a-z]{1,6}",
+            script in "[a-z]{1,6}",
+        ) {
+            let command = format!("./{dir}/{script}.sh dotnet run --project src/backend/Rota.Api");
+            prop_assert_eq!(
+                shape(&command, "/repo", &api()),
+                Some(GuardShape::Wrapper),
+                "{}",
+                command
+            );
+        }
+
+        #[test]
+        fn a_word_without_a_slash_is_never_a_wrapper(
+            program in "[a-z]{1,8}".prop_filter("not a wrapper word of the scanner", |p| {
+                !["dotnet", "sh", "env", "exec", "time", "nohup", "bash", "zsh", "dash", "setsid", "command", "timeout"]
+                    .contains(&p.as_str())
+            }),
+        ) {
+            let command = format!("{program} dotnet run --project src/backend/Rota.Api");
+            prop_assert_eq!(shape(&command, "/repo", &api()), None, "{}", command);
         }
     }
 }

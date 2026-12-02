@@ -8,3 +8,4 @@ cc bdbb4ef8a1446ce479a8609b17f77d2363edf2d1188486218bce712db23edbf7 # shrinks to
 cc 79725f8dc43e951ef281c63a1e60fca29e6254bf1adcaa8e61270a645dc710ac # shrinks to pairs = [("--unset ", "A")], command = "npm run dev", cwd = "/repo/web"
 cc 3cea23a62b858dc6f58a42d1604dc4e9eae554be7db416c4b656c2751c3892e2 # shrinks to shell = "bash", options = "-o a ", tail = "-c 'npm run dev'", cwd = "/repo/web"
 cc 84c90f4cd5163a402b03100687a760d07232c82d832492e4cf6e8d4fac3d60e3 # shrinks to command = "FOO=1 npm run dev", form = "-S ", cwd = "/repo/web"
+cc 1d683fbb7a53e96a60dbbf313537430d51fc18cfaa792e5e1db6eb7af6e346e2 # shrinks to program = "sh"

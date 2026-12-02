@@ -45,7 +45,16 @@ touches still exist in that form. A stale diff is a finding in itself.
    on every hook event.
 5. **The launch guard.** Check both directions: a false deny of a harmless command (`grep "npm run
    dev" README.md`, a heredoc that contains the text) and a miss of a real launch (`pnpm`, `yarn`,
-   `dotnet -p`, a prefix such as `env X=1`). New launch signatures need tests for both.
+   `dotnet -p`, a prefix such as `env X=1`). New launch signatures need tests for both. A
+   rule that is in doubt allows the command: a false deny costs more than a miss. Shapes that
+   earlier reviews must check: a wrapper rule that applies twice or to a first word with no
+   `/` (`echo ./w.sh dotnet run`, `./run-tests.sh dotnet test`); a `dotnet <name>.dll` of
+   another project, with a subcommand (`migrate-database`), or a name that only ends alike
+   (`Rota.Api.Tests.dll`); the binary of an npm script outside the service directory, as
+   `build`, `preview` or `--help`, or from a script body with a shell operator, an
+   assignment, a path or a runner as its first word. `load_for_guard` stays one bounded
+   file read with no git call and no process, and a missing or broken `package.json` gives no
+   fact and no error: the hook has 5 s.
 6. **Fakes against real adapters.** If the diff changes a fake in `timeshare-app/src/testing/`
    or a test depends on a fake, check that the fake behaves like the real adapter (partial lines,
    lock contention, process groups, errors). A fake that is kinder than the real adapter hides bugs.

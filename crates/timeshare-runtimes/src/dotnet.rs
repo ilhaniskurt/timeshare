@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use timeshare_app::config::ServiceConfig;
 use timeshare_app::runtime::{
-    ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
+    ChildStdin, GuardFacts, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError,
+    StopSignal,
 };
 use timeshare_domain::fingerprint::ReloadMode;
 use timeshare_domain::guard::{GuardShape, LaunchSignature, TokenPattern};
@@ -72,6 +73,17 @@ fn parse(svc: &ServiceConfig, root: &Path) -> Result<Parsed, RuntimeError> {
         watch: entry.boolean("watch")?.unwrap_or(true),
         launch_profile: entry.string("launch_profile")?.map(String::from),
     })
+}
+
+/// The name of the built assembly: the stem of the project file, or the name of the
+/// project directory (a directory at the root of the repository has none that we can trust).
+fn project_name(parsed: &Parsed, root: &Path) -> Option<String> {
+    let path = match &parsed.csproj {
+        Some(csproj) => csproj.file_stem(),
+        None if parsed.dir == root => None,
+        None => parsed.dir.file_name(),
+    };
+    path.and_then(|name| name.to_str()).map(str::to_owned)
 }
 
 impl RuntimeAdapter for DotnetRuntime {
@@ -141,11 +153,16 @@ impl RuntimeAdapter for DotnetRuntime {
         })
     }
 
-    fn launch_signatures(&self, svc: &ServiceConfig, root: &Path) -> Vec<LaunchSignature> {
+    fn launch_signatures(
+        &self,
+        svc: &ServiceConfig,
+        root: &Path,
+        _: &GuardFacts,
+    ) -> Vec<LaunchSignature> {
         let Ok(parsed) = parse(svc, root) else {
             return Vec::new();
         };
-        ["watch", "run"]
+        let mut sigs: Vec<LaunchSignature> = ["watch", "run"]
             .into_iter()
             .map(|verb| LaunchSignature {
                 prefix: vec![
@@ -157,9 +174,24 @@ impl RuntimeAdapter for DotnetRuntime {
                 target_files: parsed.csproj.iter().cloned().collect(),
                 target_extensions: strings(&[PROJECT_EXTENSION]),
                 excluded_words: strings(&EXCLUDED_WORDS),
+                no_arguments: false,
                 shape: GuardShape::Direct,
             })
-            .collect()
+            .collect();
+        sigs.extend(project_name(&parsed, root).map(|name| LaunchSignature {
+            prefix: vec![
+                TokenPattern::Exact("dotnet".into()),
+                TokenPattern::Basename(format!("{name}.dll")),
+            ],
+            workdir: None,
+            dir_flags: Vec::new(),
+            target_files: Vec::new(),
+            target_extensions: Vec::new(),
+            excluded_words: Vec::new(),
+            no_arguments: true,
+            shape: GuardShape::Dll,
+        }));
+        sigs
     }
 
     fn default_inputs(&self, svc: &ServiceConfig, root: &Path) -> Vec<String> {
@@ -314,7 +346,7 @@ mod tests {
     #[test]
     fn signatures_target_project() {
         let svc = svc(json!({"project": "src/Api/Api.csproj"}));
-        let sigs = DotnetRuntime.launch_signatures(&svc, root());
+        let sigs = DotnetRuntime.launch_signatures(&svc, root(), &GuardFacts::default());
         let excluded: Vec<String> = [
             "test", "build", "publish", "pack", "clean", "restore", "format", "msbuild", "tool",
             "--list",
@@ -331,9 +363,23 @@ mod tests {
             target_files: vec![PathBuf::from("/repo/src/Api/Api.csproj")],
             target_extensions: vec!["csproj".into()],
             excluded_words: excluded.clone(),
+            no_arguments: false,
             shape: GuardShape::Direct,
         };
-        assert_eq!(sigs, vec![expected("watch"), expected("run")]);
+        let dll = LaunchSignature {
+            prefix: vec![
+                TokenPattern::Exact("dotnet".into()),
+                TokenPattern::Basename("Api.dll".into()),
+            ],
+            workdir: None,
+            dir_flags: vec![],
+            target_files: vec![],
+            target_extensions: vec![],
+            excluded_words: vec![],
+            no_arguments: true,
+            shape: GuardShape::Dll,
+        };
+        assert_eq!(sigs, vec![expected("watch"), expected("run"), dll]);
 
         let hit = |cmd: &str| guarded(&DotnetRuntime, &svc, root(), cmd);
         assert!(hit("dotnet watch --project src/Api/Api.csproj run"));
@@ -353,22 +399,100 @@ mod tests {
     }
 
     #[test]
+    fn built_dll_is_denied() {
+        let api = svc(json!({"project": "src/backend/Rota.Api"}));
+        let worker = svc(json!({"project": "src/backend/Rota.Worker/Rota.Worker.csproj"}));
+        let hit = |svc: &ServiceConfig, cwd: &str, cmd: &str| {
+            guarded(&DotnetRuntime, svc, Path::new(cwd), cmd)
+        };
+        assert!(hit(
+            &worker,
+            "/repo/artifacts/bin",
+            "dotnet Rota.Worker.dll"
+        ));
+        assert!(hit(&worker, "/tmp", "dotnet Rota.Worker.dll"));
+        assert!(hit(
+            &api,
+            "/repo",
+            "dotnet artifacts/bin/Rota.Api/release/Rota.Api.dll"
+        ));
+        assert!(hit(
+            &api,
+            "/",
+            "nohup dotnet /abs/Rota.Api.dll --urls http://127.0.0.1:5391"
+        ));
+        assert!(hit(&api, "/repo", "./with-db.sh dotnet Rota.Api.dll"));
+    }
+
+    #[test]
+    fn dll_signature_has_the_dll_shape_and_no_directory() {
+        let api = svc(json!({"project": "src/backend/Rota.Api"}));
+        let sigs = DotnetRuntime.launch_signatures(&api, root(), &GuardFacts::default());
+        assert_eq!(
+            sigs.last(),
+            Some(&LaunchSignature {
+                prefix: vec![
+                    TokenPattern::Exact("dotnet".into()),
+                    TokenPattern::Basename("Rota.Api.dll".into()),
+                ],
+                workdir: None,
+                dir_flags: vec![],
+                target_files: vec![],
+                target_extensions: vec![],
+                excluded_words: vec![],
+                no_arguments: true,
+                shape: GuardShape::Dll,
+            })
+        );
+    }
+
+    #[test]
+    fn dll_with_a_subcommand_is_allowed() {
+        let api = svc(json!({"project": "src/backend/Rota.Api"}));
+        let hit = |cmd: &str| guarded(&DotnetRuntime, &api, root(), cmd);
+        assert!(!hit("dotnet Rota.Api.dll migrate-database"));
+        assert!(!hit("dotnet /abs/Rota.Api.dll seed --urls http://x:1"));
+        assert!(hit("dotnet Rota.Api.dll --urls http://127.0.0.1:5391"));
+    }
+
+    #[test]
+    fn another_dll_is_allowed() {
+        let api = svc(json!({"project": "src/backend/Rota.Api"}));
+        let hit = |cmd: &str| guarded(&DotnetRuntime, &api, root(), cmd);
+        assert!(!hit("dotnet Other.dll"));
+        assert!(!hit("dotnet /abs/Rota.Api.Tests.dll"));
+        assert!(!hit("dotnet Rota.Api.dll.bak"));
+        assert!(!hit("dotnet Rota.Api"));
+        assert!(!hit("cat Rota.Api.dll"));
+        assert!(!hit("echo dotnet Rota.Api.dll"));
+        assert!(!hit("dotnet build Rota.Api.dll"));
+    }
+
+    #[test]
+    fn a_project_at_the_root_has_no_dll_signature_without_a_csproj_name() {
+        let at_root = svc(json!({"project": "."}));
+        let sigs = DotnetRuntime.launch_signatures(&at_root, root(), &GuardFacts::default());
+        assert_eq!(sigs.len(), 2);
+        assert!(sigs.iter().all(|sig| sig.shape == GuardShape::Direct));
+    }
+
+    #[test]
     fn csproj_path_project_resolves_dir() {
         let csproj = svc(json!({"project": "./src/Api/Api.csproj"}));
         assert_eq!(
             DotnetRuntime.default_inputs(&csproj, root()),
             ["src/Api/**", "!src/Api/**/bin/**", "!src/Api/**/obj/**"]
         );
-        let sigs = DotnetRuntime.launch_signatures(&csproj, root());
+        let sigs = DotnetRuntime.launch_signatures(&csproj, root(), &GuardFacts::default());
         assert_eq!(sigs[0].workdir, Some(PathBuf::from("/repo/src/Api")));
 
         let dir = svc(json!({"project": "src/Api"}));
-        let sigs = DotnetRuntime.launch_signatures(&dir, root());
+        let sigs = DotnetRuntime.launch_signatures(&dir, root(), &GuardFacts::default());
         assert_eq!(sigs[0].workdir, Some(PathBuf::from("/repo/src/Api")));
         assert_eq!(sigs[0].target_files, Vec::<PathBuf>::new());
 
         let bare = svc(json!({"project": "Api.csproj"}));
-        let sigs = DotnetRuntime.launch_signatures(&bare, root());
+        let sigs = DotnetRuntime.launch_signatures(&bare, root(), &GuardFacts::default());
         assert_eq!(sigs[0].workdir, Some(PathBuf::from("/repo")));
         assert_eq!(
             DotnetRuntime.default_inputs(&bare, root()),
@@ -390,7 +514,9 @@ mod tests {
                 "{project}"
             );
             assert!(
-                DotnetRuntime.launch_signatures(&svc, root()).is_empty(),
+                DotnetRuntime
+                    .launch_signatures(&svc, root(), &GuardFacts::default())
+                    .is_empty(),
                 "{project}"
             );
         }

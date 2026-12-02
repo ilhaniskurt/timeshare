@@ -19,7 +19,9 @@ Other sessions, and the user, depend on the instances you see.
 2. **Never start a project's service outside timeshare.** No `npm run dev`, `vite`,
    `dotnet run`, `dotnet watch`, `python -m http.server` or a project launch script for a
    configured service, even when the user names that command. Use `timeshare up <service>`.
-   A guard hook denies such commands; its message names the `timeshare up` command to run.
+   A guard hook denies such commands, also behind a wrapper script (`./with-db.sh dotnet
+   run`), as a built dll (`dotnet Api.dll`) and as the binary of the npm script (`npx vite`);
+   its message names the `timeshare up` command to run.
 3. **Prefer joining.** `timeshare up web` (mode `auto`) joins a matching `web` and resolves
    its dependencies (e.g. `api`) the same way. For frontend-only work, share the running
    backend. Start a backend of your own only for a backend change the running one lacks.

@@ -12,8 +12,8 @@ use timeshare_app::config::{ReadyOverride, ServiceConfig, Toggle, VariantService
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::runtime::{
-    ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, RuntimeRegistry,
-    StopSignal,
+    ChildStdin, GuardFacts, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError,
+    RuntimeRegistry, StopSignal,
 };
 use timeshare_app::testing::{TestResult, World, expect_err};
 use timeshare_app::usecases::launch::render_launch;
@@ -56,7 +56,12 @@ impl RuntimeAdapter for Stub {
             stdin: ChildStdin::Terminal,
         })
     }
-    fn launch_signatures(&self, _: &ServiceConfig, _: &Path) -> Vec<LaunchSignature> {
+    fn launch_signatures(
+        &self,
+        _: &ServiceConfig,
+        _: &Path,
+        _: &GuardFacts,
+    ) -> Vec<LaunchSignature> {
         Vec::new()
     }
     fn default_inputs(&self, _: &ServiceConfig, _: &Path) -> Vec<String> {

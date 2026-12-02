@@ -3111,6 +3111,7 @@ dependencies = [
 name = "timeshare-runtimes"
 version = "0.1.2"
 dependencies = [
+ "proptest",
  "serde_json",
  "timeshare-app",
  "timeshare-domain",

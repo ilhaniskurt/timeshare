@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use timeshare_app::config::{ProjectConfig, ReadyOverride, Toggle};
-use timeshare_app::ports::config::{ConfigError, ConfigLoader, LoadedConfig};
+use timeshare_app::ports::config::{ConfigError, ConfigLoader, GuardConfig, LoadedConfig};
 use timeshare_app::ports::git::{CheckoutInfo, GitError, GitInfo};
+use timeshare_app::runtime::GuardFacts;
 use timeshare_app::testing::{FakeGit, TestResult, expect_err};
 use timeshare_domain::ids::{CapabilityName, ServiceName, VariantName};
 use timeshare_domain::resolution::Mode;
@@ -940,13 +941,145 @@ fn load_for_guard_needs_only_the_root_and_matches_load() -> TestResult {
         .load_for_guard(&dir.path().join("src"), &default_registry())?
         .ok_or("a config")?;
     let full = load_at(&canonical, &canonical.join("src"))?.ok_or("a config")?;
-    assert_eq!(guard, full.config);
+    assert_eq!(guard.config, full.config);
 
     // The walk stops at the root: a config above it does not count.
     let inner = canonical.join("src");
     let none = TomlConfigLoader::new(Arc::new(RootOnly(Some(inner.clone()))))
         .load_for_guard(&inner, &default_registry())?;
     assert_eq!(none, None);
+    Ok(())
+}
+
+const WEB: &str = r#"name = "p"
+
+[services.web]
+runtime = "npm"
+dir = "web"
+
+[services.api]
+runtime = "command"
+cmd = ["run", "{port}"]
+"#;
+
+/// The guard config of `dir`, loaded without a git call.
+#[track_caller]
+fn guard_of(dir: &TempDir) -> TestResult<GuardConfig> {
+    let canonical = fs::canonicalize(dir.path())?;
+    let loader = TomlConfigLoader::new(Arc::new(RootOnly(Some(canonical))));
+    Ok(loader
+        .load_for_guard(dir.path(), &default_registry())?
+        .ok_or("a config")?)
+}
+
+fn facts_of(guard: &GuardConfig, service: &str) -> Option<GuardFacts> {
+    guard.facts.get(&ServiceName(service.into())).cloned()
+}
+
+fn body(text: &str) -> GuardFacts {
+    GuardFacts {
+        script_body: Some(text.into()),
+    }
+}
+
+#[test]
+fn load_for_guard_reads_the_script_body() -> TestResult {
+    let dir = project(&[
+        ("timeshare.toml", WEB),
+        (
+            "web/package.json",
+            r#"{"name": "web", "scripts": {"dev": "vite --port 5173", "build": "vite build"}}"#,
+        ),
+    ])?;
+
+    let guard = guard_of(&dir)?;
+
+    assert_eq!(facts_of(&guard, "web"), Some(body("vite --port 5173")));
+    // A runtime without a script file has no facts.
+    assert_eq!(facts_of(&guard, "api"), None);
+    Ok(())
+}
+
+#[test]
+fn load_for_guard_reads_the_script_that_the_service_names() -> TestResult {
+    let text = WEB.replace("dir = \"web\"", "dir = \"web\"\nscript = \"serve\"");
+    let dir = project(&[
+        ("timeshare.toml", &text),
+        (
+            "web/package.json",
+            r#"{"scripts": {"dev": "a", "serve": "vite"}}"#,
+        ),
+    ])?;
+
+    assert_eq!(facts_of(&guard_of(&dir)?, "web"), Some(body("vite")));
+    Ok(())
+}
+
+#[test]
+fn a_broken_package_json_gives_no_body_and_no_error() -> TestResult {
+    let huge = format!(
+        r#"{{"scripts": {{"dev": "vite"}}, "pad": "{}"}}"#,
+        "x".repeat(2 << 20)
+    );
+    for (label, text) in [
+        ("not json", "{"),
+        ("empty", ""),
+        ("no scripts", r#"{"name": "web"}"#),
+        ("no such script", r#"{"scripts": {"build": "x"}}"#),
+        (
+            "script is not a string",
+            r#"{"scripts": {"dev": ["vite"]}}"#,
+        ),
+        ("scripts is not an object", r#"{"scripts": "vite"}"#),
+        ("too big", huge.as_str()),
+    ] {
+        let dir = project(&[("timeshare.toml", WEB), ("web/package.json", text)])?;
+        let guard = guard_of(&dir)?;
+        assert_eq!(
+            facts_of(&guard, "web"),
+            Some(GuardFacts::default()),
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_or_odd_package_json_gives_no_body_and_no_error() -> TestResult {
+    let missing = project(&[("timeshare.toml", WEB)])?;
+    assert_eq!(
+        facts_of(&guard_of(&missing)?, "web"),
+        Some(GuardFacts::default())
+    );
+
+    let a_directory = project(&[("timeshare.toml", WEB), ("web/package.json/x", "")])?;
+    assert_eq!(
+        facts_of(&guard_of(&a_directory)?, "web"),
+        Some(GuardFacts::default())
+    );
+
+    let outside = project(&[
+        ("timeshare.toml", WEB),
+        ("real.json", r#"{"scripts": {"dev": "vite"}}"#),
+    ])?;
+    fs::create_dir_all(outside.path().join("web"))?;
+    symlink(
+        outside.path().join("real.json"),
+        outside.path().join("web/package.json"),
+    )?;
+    assert_eq!(facts_of(&guard_of(&outside)?, "web"), Some(body("vite")));
+    Ok(())
+}
+
+#[test]
+fn a_disabled_service_has_no_facts() -> TestResult {
+    let text = WEB.replace("dir = \"web\"", "dir = \"web\"\nenabled = false");
+    let dir = project(&[
+        ("timeshare.toml", &text),
+        ("web/package.json", r#"{"scripts": {"dev": "vite"}}"#),
+    ])?;
+
+    assert_eq!(facts_of(&guard_of(&dir)?, "web"), None);
     Ok(())
 }
 

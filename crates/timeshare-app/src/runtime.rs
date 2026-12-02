@@ -18,10 +18,34 @@ pub trait RuntimeAdapter: Send + Sync {
     /// How to launch `svc`; argv and env are still templated.
     /// Adapters ignore `svc.ready`. The use case applies `ReadyOverride`.
     fn plan(&self, svc: &ServiceConfig, root: &Path) -> Result<LaunchPlan, RuntimeError>;
-    /// Commands that launch `svc` outside timeshare.
-    fn launch_signatures(&self, svc: &ServiceConfig, root: &Path) -> Vec<LaunchSignature>;
+    /// Commands that launch `svc` outside timeshare. `facts` come from the project's files.
+    fn launch_signatures(
+        &self,
+        svc: &ServiceConfig,
+        root: &Path,
+        facts: &GuardFacts,
+    ) -> Vec<LaunchSignature>;
+    /// The script of a JSON file that holds the launch command of `svc`, for the guard.
+    /// Most runtimes have none.
+    fn script_source(&self, _svc: &ServiceConfig, _root: &Path) -> Option<ScriptSource> {
+        None
+    }
     /// Input globs used when the config names none.
     fn default_inputs(&self, svc: &ServiceConfig, root: &Path) -> Vec<String>;
+}
+
+/// What the guard learns from the project's files about one service.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuardFacts {
+    /// The text of the script that a [`ScriptSource`] names, when it could be read.
+    pub script_body: Option<String>,
+}
+
+/// The script `script` in the `scripts` object of the JSON file `file`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptSource {
+    pub file: PathBuf,
+    pub script: String,
 }
 
 /// A templated launch: argv and env still hold `{port}` and friends.
@@ -142,7 +166,12 @@ mod tests {
                 message: self.1.into(),
             })
         }
-        fn launch_signatures(&self, _: &ServiceConfig, _: &Path) -> Vec<LaunchSignature> {
+        fn launch_signatures(
+            &self,
+            _: &ServiceConfig,
+            _: &Path,
+            _: &GuardFacts,
+        ) -> Vec<LaunchSignature> {
             Vec::new()
         }
         fn default_inputs(&self, _: &ServiceConfig, _: &Path) -> Vec<String> {
