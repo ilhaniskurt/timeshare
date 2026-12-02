@@ -4,7 +4,7 @@
 //! of the record can undo it. The store takes no locks: a write goes to a temp file and is
 //! renamed over the target, so a reader never sees a torn record.
 //!
-//! `list` and `list_all` skip every record they cannot use (corrupt, another schema, not
+//! `list` and `list_all` skip every record they cannot use (corrupt, a schema above ours, not
 //! matching its path), so one bad file never hides the others. `get` reports it.
 
 use crate::fsx::{

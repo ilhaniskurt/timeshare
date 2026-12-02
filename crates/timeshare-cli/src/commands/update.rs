@@ -555,7 +555,7 @@ fn check_block(check: &UpdateCheck) -> Vec<String> {
     lines
 }
 
-/// What runs now: the instances that keep the old binary, and the files of another schema.
+/// What runs now: the instances that keep the old binary, and the files of a schema above ours.
 pub(super) fn running_parts(check: &UpdateCheck) -> Vec<String> {
     let n = check.running.len();
     let mut running = Vec::new();

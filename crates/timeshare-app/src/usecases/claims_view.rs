@@ -3,6 +3,7 @@
 use crate::deps::Deps;
 use crate::error::AppError;
 use crate::ports::process::{ChildHandle, ProcessIdentityProbe, SignalError};
+use crate::ports::store::StoreError;
 use crate::usecases::caller::{emit_at, stop_events};
 use std::path::Path;
 use std::time::Duration;
@@ -264,12 +265,32 @@ impl Reaped {
     }
 }
 
+/// Writes the first `orphan_since` stamp of `inst`, and no later one. The store may refuse
+/// to rewrite the record of an older timeshare (`StoreError::Schema`): that is returned as
+/// the reason, and the record goes once its group is empty (a delete is allowed).
+fn stamp_orphan(
+    deps: &Deps,
+    inst: &mut Instance,
+    now: Timestamp,
+) -> Result<Option<String>, AppError> {
+    if inst.orphan_since.is_some() {
+        return Ok(None);
+    }
+    inst.orphan_since = Some(now);
+    match deps.store.put_instance(inst) {
+        Ok(()) => Ok(None),
+        Err(e @ StoreError::Schema { .. }) => Ok(Some(e.to_string())),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Removes every instance of `project` whose supervisor is not proven alive.
 ///
 /// The child is killed only when its identity is proven; otherwise no process is touched.
 /// A group that still has members keeps its record (`pending`): the first such
 /// pass stamps `orphan_since`, and the record is removed only when the group is empty. A
-/// failed signal is recorded and the next instance is reaped. The caller holds the project
+/// failed signal, or a record that the store refuses to rewrite (an older schema), is recorded
+/// and the next instance is reaped. The caller holds the project
 /// lock.
 pub fn reap_dead_supervisors(deps: &Deps, project: &ProjectId) -> Result<Reaped, AppError> {
     let now = deps.clock.now();
@@ -310,10 +331,9 @@ pub fn reap_dead_supervisors(deps: &Deps, project: &ProjectId) -> Result<Reaped,
         if let Some(pgid) = inst.child_pgid
             && !deps.signaller.group_empty(pgid)
         {
-            // Write only the first stamp, not every pass.
-            if inst.orphan_since.is_none() {
-                inst.orphan_since = Some(now);
-                deps.store.put_instance(&inst)?;
+            if let Some(refusal) = stamp_orphan(deps, &mut inst, now)? {
+                reaped.errors.push((inst.id, refusal));
+                continue;
             }
             reaped.pending.push(inst.id);
             continue;

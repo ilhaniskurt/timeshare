@@ -7,7 +7,7 @@
 //! Files are replaced atomically but not fsynced: counters need no power-loss durability,
 //! and an fsync per fact would slow the commands that record them.
 //!
-//! A day or month file that cannot be read, is torn or has an unknown schema is skipped by
+//! A day or month file that cannot be read, is torn or has a schema above ours is skipped by
 //! `load`. `add` treats such a file for today as empty and overwrites it.
 
 use crate::fsx::{

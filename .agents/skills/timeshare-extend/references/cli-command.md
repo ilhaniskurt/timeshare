@@ -40,7 +40,7 @@ Tests first (AGENTS.md TDD order): a use-case test against fakes, then a cli tes
      that thread (`output::write_stdout` and `write_stderr` assert it in debug builds). Drop the
      area before a prompt, before the summary and before an error. The summary goes to stdout and
      the area goes to stderr. Never hide the cursor or use raw mode.
-4. **Schema policy.** `schema_policy` in `compose.rs` refuses state files of another schema for
+4. **Schema policy.** `schema_policy` in `compose.rs` refuses state files of a schema above ours for
    every command, also a new one. Change it only if the command must run during an upgrade (like
    `doctor` and `update`).
 5. **tokio.** Not allowed outside the four edges (MCP server, `__supervise`, the `view` viewer in `view/edge.rs`, `release.rs`).

@@ -230,6 +230,31 @@ fn seq_recovers_from_garbage_seq_file() -> TestResult {
 }
 
 #[test]
+fn a_log_and_seq_file_of_schema_1_are_read_and_continued() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let log = JsonlEventLog::new(dir.path().to_path_buf());
+    log.append(event("a"))?;
+    log.append(event("b"))?;
+    // Both files as a build of schema 1 wrote them.
+    let lines = dir.path().join("events.jsonl");
+    let text = fs::read_to_string(&lines)?;
+    assert_eq!(text.matches("\"schema\":2").count(), 2);
+    fs::write(&lines, text.replace("\"schema\":2", "\"schema\":1"))?;
+    fs::write(dir.path().join("seq"), r#"{"schema":1,"value":2}"#)?;
+
+    assert_eq!(log.last_seq()?, 2);
+    assert_eq!(seqs(&after(&log, 0)?), vec![1, 2]);
+    assert_eq!(log.append(event("c"))?, 3);
+    assert_eq!(seqs(&after(&log, 0)?), vec![1, 2, 3]);
+    assert_eq!(
+        read_json(&dir.path().join("seq"))?,
+        json!({"schema": timeshare_infra::STATE_SCHEMA, "value": 3}),
+        "the counter is written in this schema"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_seq_file_of_a_future_schema_is_an_error() -> TestResult {
     let dir = tempfile::tempdir()?;
     let log = JsonlEventLog::new(dir.path().to_path_buf());

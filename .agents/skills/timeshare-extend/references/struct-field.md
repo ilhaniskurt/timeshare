@@ -14,9 +14,12 @@ Examples from earlier sessions: `Instance.config_hash` (11 construction sites), 
    - A change that old binaries cannot read needs a new state schema: `SCHEMA` in
      `crates/timeshare-infra/src/fsx.rs` (exported as `STATE_SCHEMA`). That affects
      `timeshare update` (exit 19 path) and `scripts/release-meta.sh`. Ask the user first.
-     The store takes only files of its own schema, so the new binary also refuses old files.
-     After the bump, tests that write a literal schema (`"schema":2` as "a future file",
-     `schema 1` in a refusal text, `state_schema` 1) fail in `timeshare-infra` and
+     The store reads files of every older schema and refuses only a newer one, so the new binary
+     still reads the old files (check that the old shape loads: step above). It never overwrites an
+     instance file of an older schema (an older supervisor may still run it); a path that must
+     only remove a dead instance has to delete, not rewrite.
+     After the bump, tests that write a literal schema (`"schema":3` as "a future file",
+     `schema 2` in a refusal text, `state_schema` 2) fail in `timeshare-infra` and
      `timeshare-cli`: raise each. Run `scripts/release-meta.sh target/debug/timeshare` and
      check that it prints the new number.
    - Every write path must keep `guard_newer_schema`, so this binary never overwrites a file

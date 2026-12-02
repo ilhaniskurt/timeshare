@@ -62,7 +62,8 @@ pub fn sweep(deps: &Deps) -> Result<SweepReport, AppError> {
                 .into_iter()
                 .map(|(id, e)| format!("could not reap {}: {e}", id.0)),
         );
-        drop_released_claims(deps, &project)?;
+        let unwritable = drop_released_claims(deps, &project)?;
+        report.warnings.extend(unwritable);
     }
     report.released_sessions = delete_released_sessions(deps)?;
     report.deleted_files = delete_old_logs(deps)?;
@@ -85,8 +86,10 @@ fn record_reaps(deps: &Deps, project: &ProjectId, dead: usize, orphans: usize) {
 }
 
 /// Removes the claims of Released holders from the project's instances. The caller holds
-/// the project lock.
-fn drop_released_claims(deps: &Deps, project: &ProjectId) -> Result<(), AppError> {
+/// the project lock. A record that the store refuses to rewrite (`StoreError::Schema`: an
+/// older timeshare may still run the instance) keeps its claims; each one is a warning.
+fn drop_released_claims(deps: &Deps, project: &ProjectId) -> Result<Vec<String>, AppError> {
+    let mut warnings = Vec::new();
     let now = deps.clock.now();
     for mut inst in deps.store.instances()? {
         if inst.key.project != *project || inst.state.is_stopped() {
@@ -101,7 +104,17 @@ fn drop_released_claims(deps: &Deps, project: &ProjectId) -> Result<(), AppError
         }
         inst.holders
             .retain(|c| !released.iter().any(|gone| gone.claim.session == c.session));
-        deps.store.put_instance(&inst)?;
+        match deps.store.put_instance(&inst) {
+            Ok(()) => {}
+            Err(e @ StoreError::Schema { .. }) => {
+                warnings.push(format!(
+                    "could not drop the released claims of {}: {e}",
+                    inst.id.0
+                ));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
         for gone in &released {
             record_left(deps, &inst, &gone.claim, now);
         }
@@ -110,7 +123,7 @@ fn drop_released_claims(deps: &Deps, project: &ProjectId) -> Result<(), AppError
             emit_at(deps, &inst, actor, EventKind::HolderLeft, now)?;
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 /// Deletes every session that is Released now. Each is judged again under the sessions

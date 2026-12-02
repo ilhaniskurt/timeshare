@@ -406,7 +406,7 @@ starts one for this checkout). A mismatch hint that offers `--shared-deps` maps 
 shared_deps: true. \
 ls is read-only; up is idempotent and is how you get a URL. Other codes: \
 capacity_refused, take_refused, forbidden, readiness_failed (see logs), busy (try again \
-in a few seconds), state_schema (a state file has another schema version: tell the user), \
+in a few seconds), state_schema (a state file is from a newer timeshare, or an instance of an older one is still recorded: tell the user), \
 external_failed, unknown_install, needs_yes, source_conflict (the last four come from \
 `timeshare setup` and `timeshare update`, which you run only when the user asks). Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."

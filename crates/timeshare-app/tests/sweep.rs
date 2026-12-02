@@ -290,6 +290,70 @@ fn sweep_reaps_every_project_one_at_a_time() -> TestResult {
 }
 
 #[test]
+fn sweep_goes_on_when_the_record_of_an_older_schema_cannot_be_rewritten() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = web(&world, 100)?;
+    let ghost = anchored(
+        900,
+        Activity::Active {
+            since: Timestamp(0),
+        },
+    );
+    claim(&world, &mut inst, &ghost)?;
+    world.store().delete_session(&ghost.key)?;
+    // An older timeshare may still run the instance: the store refuses to rewrite it.
+    world
+        .store()
+        .fail_next_put_instance(StoreError::Schema { found: 1, ours: 2 });
+
+    let report = sweep(&deps(&world))?;
+
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains(&inst.id.0),
+        "{:?}",
+        report.warnings
+    );
+    let kept = stored_opt(&world, &inst)?.ok_or("the instance is not stored")?;
+    assert_eq!(kept.holders, inst.holders, "the record is as it was");
+    Ok(())
+}
+
+#[test]
+fn sweep_goes_on_when_the_stamp_of_an_older_schema_orphan_cannot_be_written() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let inst = orphan(&world, 100)?;
+    world
+        .store()
+        .fail_next_put_instance(StoreError::Schema { found: 1, ours: 2 });
+
+    let report = sweep(&deps(&world))?;
+
+    assert_eq!(report.reaped, Vec::<InstanceId>::new());
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains(&inst.id.0),
+        "{:?}",
+        report.warnings
+    );
+    let kept = stored_opt(&world, &inst)?.ok_or("the record stays")?;
+    assert_eq!(kept.orphan_since, None);
+    Ok(())
+}
+
+#[test]
+fn a_failing_write_that_is_no_schema_refusal_still_ends_the_sweep() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    orphan(&world, 100)?;
+    world
+        .store()
+        .fail_next_put_instance(StoreError::Io("disk".into()));
+
+    assert!(sweep(&deps(&world)).is_err());
+    Ok(())
+}
+
+#[test]
 fn pending_reap_kept_while_group_not_empty() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let inst = orphan(&world, 100)?;

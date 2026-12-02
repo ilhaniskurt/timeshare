@@ -253,7 +253,7 @@ fn scans_refuse_a_file_with_another_schema() -> TestResult {
 }
 
 #[test]
-fn scans_refuse_an_older_schema_too() -> TestResult {
+fn schema_0_never_existed_and_is_refused() -> TestResult {
     let (dir, store) = store()?;
     store.put_session(&session(1))?;
     fs::write(
@@ -629,30 +629,122 @@ fn an_older_schema_reader_refuses_a_state_file_of_this_schema() -> TestResult {
     store.put_instance(&inst)?;
     let path = dir.path().join(format!("instances/{}.json", inst.id.0));
 
-    // A binary of the schema before variants takes only files of its own schema, so it
-    // refuses this file and cannot read the variant instance as the default one.
+    // This test cannot run a binary of schema 1. It shows the rule that such a binary has
+    // in its own code (a store takes no file of a schema above its own): the file of a
+    // variant instance has a schema above 1, and this store refuses a file of a schema
+    // above ours in the same way. It does not run the old binary.
     let raw = read_json(&path)?;
     assert_eq!(raw["schema"], timeshare_infra::STATE_SCHEMA);
     assert_ne!(raw["schema"], SCHEMA_BEFORE_VARIANTS);
     const { assert!(timeshare_infra::STATE_SCHEMA > SCHEMA_BEFORE_VARIANTS) };
 
-    // This binary treats the files of that older schema the same way.
-    let older = json!({"schema": SCHEMA_BEFORE_VARIANTS, "value": raw["value"]});
-    fs::write(&path, older.to_string())?;
-    assert_eq!(
-        store.instance(&inst.id),
-        Err(StoreError::Schema {
-            found: SCHEMA_BEFORE_VARIANTS,
-            ours: timeshare_infra::STATE_SCHEMA
-        })
-    );
+    let above = timeshare_infra::STATE_SCHEMA + 1;
+    fs::write(
+        &path,
+        json!({"schema": above, "value": raw["value"]}).to_string(),
+    )?;
+    let refused = StoreError::Schema {
+        found: above,
+        ours: timeshare_infra::STATE_SCHEMA,
+    };
+    assert_eq!(store.instance(&inst.id), Err(refused.clone()));
     assert_eq!(
         store.put_instance(&inst),
-        Err(StoreError::Schema {
-            found: SCHEMA_BEFORE_VARIANTS,
-            ours: timeshare_infra::STATE_SCHEMA
-        }),
-        "it never overwrites a file of another schema"
+        Err(refused),
+        "it never overwrites a file of a newer schema"
+    );
+    Ok(())
+}
+
+/// Rewrites the file as a build of schema 1 wrote it: the same value under schema 1.
+#[track_caller]
+fn make_schema_1(path: &Path) -> TestResult {
+    let raw = read_json(path)?;
+    let older = json!({"schema": SCHEMA_BEFORE_VARIANTS, "value": raw["value"]});
+    fs::write(path, older.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn a_session_or_marks_file_of_schema_1_is_read_and_upgraded_on_write() -> TestResult {
+    let (dir, store) = store()?;
+    let s = session(42);
+    store.put_session(&s)?;
+    store.add_bad_port(20001, Timestamp(10))?;
+    let id = instance(0).id;
+    store.put_request(&id, &stop())?;
+    let sessions = dir.path().join("sessions");
+    let session_path = sessions.join(&names(&sessions)?[0]);
+    let marks_path = dir.path().join("ports.bad.json");
+    let request_path = dir.path().join(format!("requests/{}.json", id.0));
+    for path in [&session_path, &marks_path, &request_path] {
+        make_schema_1(path)?;
+    }
+
+    assert_eq!(store.sessions()?, vec![s.clone()]);
+    assert_eq!(store.session(&s.key)?, Some(s.clone()));
+    assert_eq!(store.bad_ports(Timestamp(0))?, BTreeSet::from([20001]));
+    assert_eq!(store.unreadable()?, vec![]);
+
+    // A write over a file that is no instance upgrades it in place.
+    store.put_session(&s)?;
+    assert_eq!(
+        read_json(&session_path)?["schema"],
+        timeshare_infra::STATE_SCHEMA
+    );
+    store.add_bad_port(20002, Timestamp(10))?;
+    assert_eq!(
+        read_json(&marks_path)?["schema"],
+        timeshare_infra::STATE_SCHEMA
+    );
+    assert_eq!(
+        store.bad_ports(Timestamp(0))?,
+        BTreeSet::from([20001, 20002])
+    );
+    // A pending request of schema 1 is read.
+    assert_eq!(store.take_request(&id)?, Some(stop()));
+    Ok(())
+}
+
+#[test]
+fn an_instance_file_of_schema_1_is_read_and_deleted_but_never_overwritten() -> TestResult {
+    let (dir, store) = store()?;
+    let inst = instance(0);
+    store.put_instance(&inst)?;
+    let path = dir.path().join(format!("instances/{}.json", inst.id.0));
+    make_schema_1(&path)?;
+    let before = fs::read_to_string(&path)?;
+
+    assert_eq!(store.instances()?, vec![inst.clone()]);
+    assert_eq!(store.instance(&inst.id)?, Some(inst.clone()));
+    assert_eq!(store.other_schema_instances()?, vec![]);
+    assert_eq!(store.unreadable()?, vec![]);
+
+    // A build of schema 1 may still run this instance and could not read a newer file.
+    let refused = StoreError::Schema {
+        found: SCHEMA_BEFORE_VARIANTS,
+        ours: timeshare_infra::STATE_SCHEMA,
+    };
+    assert_eq!(store.put_instance(&inst), Err(refused.clone()));
+    assert_eq!(store.put_request(&inst.id, &stop()), Err(refused));
+    assert_eq!(fs::read_to_string(&path)?, before);
+    assert_eq!(
+        names(&dir.path().join("instances"))?.len(),
+        1,
+        "no temp file"
+    );
+    assert!(
+        !dir.path().join("requests").exists(),
+        "no request for a supervisor that cannot read it"
+    );
+
+    store.delete_instance(&inst.id)?;
+    assert_eq!(store.instance(&inst.id)?, None);
+    store.put_instance(&inst)?;
+    assert_eq!(
+        read_json(&path)?["schema"],
+        timeshare_infra::STATE_SCHEMA,
+        "a new record of the id is of this schema"
     );
     Ok(())
 }

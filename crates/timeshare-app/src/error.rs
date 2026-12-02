@@ -55,7 +55,9 @@ pub enum AppError {
     Internal(String),
     /// The caller cancelled an `up` that was running.
     Cancelled,
-    /// A state file has another schema version than this binary uses.
+    /// A state file has a schema above this binary's (`found` > `ours`: written by a newer
+    /// timeshare), or an older instance record could not be replaced (`found` < `ours`: an
+    /// older timeshare may still run the instance).
     StateSchema {
         found: u32,
         ours: u32,
@@ -214,9 +216,13 @@ impl fmt::Display for AppError {
             | Self::NeedsYes(m)
             | Self::SourceConflict(m)
             | Self::Internal(m) => f.write_str(m),
+            Self::StateSchema { found, ours } if found > ours => write!(
+                f,
+                "state files have schema {found}, written by a newer timeshare; this one uses schema {ours}; run timeshare update, or restart the session that runs this older binary"
+            ),
             Self::StateSchema { found, ours } => write!(
                 f,
-                "state files have schema {found}, this timeshare uses schema {ours}; stop the running instances with the binary that started them, or run timeshare update"
+                "an instance started by an older timeshare (state schema {found}; this one uses schema {ours}) is still recorded; stop it with the binary that started it, or end it and let timeshare sweep remove it"
             ),
             Self::External { tool, message } => write!(f, "{tool}: {message}"),
             Self::Config(e) => write!(f, "config error: {e}"),
@@ -563,9 +569,30 @@ mod tests {
     }
 
     #[test]
-    fn state_schema_text_names_both_versions_and_the_fix() {
+    fn state_schema_text_of_a_newer_file_names_both_versions_and_the_fix() {
         let t = AppError::StateSchema { found: 2, ours: 1 }.to_string();
-        assert!(t.contains("schema 2") && t.contains("schema 1") && t.contains("timeshare update"));
+        assert!(t.contains("schema 2") && t.contains("schema 1"), "{t}");
+        assert!(t.contains("newer timeshare"), "{t}");
+        assert!(
+            t.contains("timeshare update") && t.contains("restart the session"),
+            "{t}"
+        );
+        assert!(!t.contains("sweep"), "{t}");
+    }
+
+    #[test]
+    fn state_schema_text_of_an_older_instance_names_both_versions_and_the_fix() {
+        let t = AppError::StateSchema { found: 1, ours: 2 }.to_string();
+        assert!(t.contains("schema 1") && t.contains("schema 2"), "{t}");
+        assert!(
+            t.contains("older timeshare") && t.contains("still recorded"),
+            "{t}"
+        );
+        assert!(
+            t.contains("binary that started it") && t.contains("sweep"),
+            "{t}"
+        );
+        assert!(!t.contains("restart the session"), "{t}");
     }
 
     #[test]

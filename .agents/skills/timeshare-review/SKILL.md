@@ -35,7 +35,8 @@ touches still exist in that form. A stale diff is a finding in itself.
 2. **Locks and partial writes.** A read-modify-write of state happens under the lock, and a
    failure in the middle leaves the old state or a complete new one, never half of each. Look for
    a state change that is spread over two lock scopes, or work done after the lock is dropped.
-3. **State schema.** Every write path keeps `guard_newer_schema`. An old file without a new field
+3. **State schema.** Every write path keeps `guard_newer_schema` (an instance file also keeps
+   `guard_older_schema`: `write_current_only`). An old file without a new field
    still loads. A new command gets `SchemaPolicy::Refuse` unless there is a reason.
 4. **Hooks.** A hook is fast (under 20 ms in release), silent on stdout unless it answers, and
    exits 0 on every internal error. Internal errors go to `<state dir>/hook-errors.log`

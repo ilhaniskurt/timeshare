@@ -708,6 +708,27 @@ fn doctor_json_has_install_and_binary() -> TestResult {
 }
 
 #[test]
+fn a_dead_instance_of_schema_1_is_listed_and_the_sweep_removes_it() -> TestResult {
+    let world = World::new()?;
+    let inst = world.put_web(InstanceState::Ready, None)?;
+    let path = world
+        .state
+        .path()
+        .join(format!("instances/{}.json", inst.id.0));
+    let raw: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let older = serde_json::json!({"schema": 1, "value": raw["value"]}).to_string();
+    fs::write(&path, &older)?;
+
+    let out = stdout_of(world.cmd().args(["--json", "ls"]))?;
+    assert!(out.contains(&inst.id.0), "{out}");
+
+    // Nothing runs it: a delete is allowed, though a rewrite is not.
+    world.cmd().arg("sweep").assert().success();
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
 fn another_state_schema_refuses_commands_but_not_doctor() -> TestResult {
     let world = World::new()?;
     let dir = world.state.path().join("instances");
@@ -718,8 +739,8 @@ fn another_state_schema_refuses_commands_but_not_doctor() -> TestResult {
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(
         err.contains(
-            "state files have schema 3, this timeshare uses schema 2; stop the running \
-             instances with the binary that started them, or run timeshare update"
+            "state files have schema 3, written by a newer timeshare; this one uses schema 2; \
+             run timeshare update, or restart the session that runs this older binary"
         ),
         "{err}"
     );

@@ -208,6 +208,83 @@ fn repo_path(world: &World) -> TestResult<PathBuf> {
     Ok(fs::canonicalize(world.repo.path())?)
 }
 
+/// Rewrites every envelope of `files` as a timeshare of state schema 1 wrote it.
+#[track_caller]
+fn make_schema_1(files: &[PathBuf]) -> TestResult {
+    for file in files {
+        let text = fs::read_to_string(file)?;
+        assert!(
+            text.contains("{\"schema\":2,"),
+            "{}: {text}",
+            file.display()
+        );
+        fs::write(file, text.replace("{\"schema\":2,", "{\"schema\":1,"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn up_works_on_a_state_dir_that_timeshare_of_schema_1_left_without_instances() -> TestResult {
+    let world = World::new()?;
+    world.ok("sess-ab12", &["up", "api"])?;
+    world.ok("sess-ab12", &["stop", "api"])?;
+    assert!(
+        try_wait_until(|| Ok(world.instances()?.is_empty()))?,
+        "the instance file is deleted"
+    );
+    // What is left: `seq`, `sessions/` and `events.jsonl`.
+    let root = world.state.path();
+    let mut files = vec![root.join("seq"), root.join("events.jsonl")];
+    for entry in fs::read_dir(root.join("sessions"))? {
+        files.push(entry?.path());
+    }
+    make_schema_1(&files)?;
+
+    world.ok("sess-ab12", &["up", "api"])?;
+
+    assert!(!world.api()?.state.is_stopped());
+    let seq: Value = serde_json::from_slice(&fs::read(root.join("seq"))?)?;
+    assert_eq!(seq["schema"], timeshare_infra::STATE_SCHEMA);
+    Ok(())
+}
+
+#[test]
+fn a_running_instance_of_schema_1_is_not_stopped_by_this_binary() -> TestResult {
+    let world = World::new()?;
+    world.ok("sess-ab12", &["up", "api"])?;
+    let api = world.api()?;
+    let path = world
+        .state
+        .path()
+        .join(format!("instances/{}.json", api.id.0));
+    let current = fs::read_to_string(&path)?;
+    make_schema_1(std::slice::from_ref(&path))?;
+    let older = fs::read_to_string(&path)?;
+
+    // Its supervisor may be of schema 1 and could not read a request or a record of ours.
+    let out = world.run("sess-ab12", &["stop", "api"])?;
+    assert_eq!(out.status.code(), Some(19));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "an instance started by an older timeshare (state schema 1; this one uses schema 2) \
+             is still recorded; stop it with the binary that started it, or end it and let \
+             timeshare sweep remove it"
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        older,
+        "the record stays as it was"
+    );
+    assert!(!world.state.path().join("requests").exists());
+    assert!(answers(api.port), "the instance runs on");
+    // The cleanup of `World` stops the instance with this binary.
+    fs::write(&path, current)?;
+    Ok(())
+}
+
 #[test]
 fn up_starts_ready_and_ls_shows_it() -> TestResult {
     let world = World::new()?;

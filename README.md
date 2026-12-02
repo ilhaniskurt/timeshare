@@ -337,7 +337,7 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 | 16 | `agent_session` | `dev`, `view`, `stop --linger` or `stop --every` refused in an agent session |
 | 17 | `not_found` | Instance or service not found |
 | 18 | `busy` | The instance slot is still stopping; run the command again in a few seconds |
-| 19 | `state_schema` | A state file has another schema version than this binary uses; stop the running instances with the binary that started them, or run `timeshare update` |
+| 19 | `state_schema` | Either a state file was written by a newer timeshare than this binary (run `timeshare update`, or restart the session that runs this older binary), or an instance that an older timeshare started is still recorded, and this binary does not rewrite its record (stop it with the binary that started it, or end it and let `timeshare sweep` remove it). A state file of an older schema is read, not refused |
 | 20 | `external_failed` | cargo, claude or the release download failed |
 | 21 | `unknown_install` | `update` cannot tell how this binary was installed |
 | 22 | `needs_yes` | No terminal to confirm on, and no `--yes` |

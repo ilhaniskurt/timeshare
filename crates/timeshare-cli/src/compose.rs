@@ -23,12 +23,12 @@ compile_error!("timeshare supports Linux (WSL2) only");
 
 /// Every port wired to its real adapter, for a caller of `mode` running `command` (a
 /// CLI command; `None` for the hook and the MCP server), in the environment of this
-/// process. The state store reads other schemas as [`schema_policy`] decides.
+/// process. The state store treats a schema above ours as [`schema_policy`] decides.
 pub(crate) fn deps_for(mode: CallerMode, command: Option<&UserCommand>) -> Deps {
     deps_with(&EnvSnapshot::capture(), mode, schema_policy(mode, command))
 }
 
-/// How a caller of `mode` running `command` treats state files with another schema.
+/// How a caller of `mode` running `command` treats state files with a schema above ours.
 /// The hook reads state leniently and the MCP server refuses. Of the CLI commands, the
 /// supervisor keeps running, `doctor` reports them and `update` must still work; every
 /// other command, also a new one, refuses.
