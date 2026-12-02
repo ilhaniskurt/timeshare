@@ -4,7 +4,8 @@
 mod common;
 
 use common::{
-    MAIN, WT, hold, identity, name, project, running, stored_opt, svc, with_variant, world,
+    MAIN, WT, hold, identity, name, project, running, running_variant, stored_opt, svc,
+    with_variant, world,
 };
 use std::path::Path;
 use std::time::Duration;
@@ -25,7 +26,7 @@ use timeshare_domain::claim::Claim;
 use timeshare_domain::event::EventKind;
 use timeshare_domain::guard::GuardShape;
 use timeshare_domain::ids::SessionId;
-use timeshare_domain::instance::{Instance, InstanceState, StopReason};
+use timeshare_domain::instance::{Instance, InstanceState, StopReason, VariantOrigin};
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
 
@@ -264,6 +265,93 @@ fn parked_with_stopping_instance_says_stopping() -> TestResult {
     assert_eq!(
         message.as_deref(),
         Some("[timeshare] instance web is stopping; run: timeshare up web in a moment")
+    );
+    Ok(())
+}
+
+#[test]
+fn parked_with_a_stopped_variant_instance_names_the_variant_in_the_command() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    put_idle_session(&world, "s-1", 31 * MIN)?;
+    let mut api = running_variant(&world, "api", MAIN, 100, "testdb")?;
+    api.state = InstanceState::Stopped {
+        reason: StopReason::Swept,
+    };
+    claim(&world, &mut api)?;
+
+    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
+
+    assert_eq!(
+        message.as_deref(),
+        Some(
+            "[timeshare] instance api (variant testdb) stopped; run: timeshare up api --variant testdb"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn parked_with_a_crashed_or_stopping_variant_instance_names_the_variant() -> TestResult {
+    let world = world(&[svc("api"), svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    put_idle_session(&world, "s-1", 31 * MIN)?;
+    let mut api = running_variant(&world, "api", MAIN, 100, "testdb")?;
+    api.state = InstanceState::Crashed;
+    claim(&world, &mut api)?;
+    let mut web = running_variant(&world, "web", MAIN, 200, "testdb")?;
+    web.state = InstanceState::Stopping {
+        reason: StopReason::Requested,
+    };
+    claim(&world, &mut web)?;
+
+    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
+
+    assert_eq!(
+        message.as_deref(),
+        Some(
+            "[timeshare] instance api (variant testdb) crashed; run: timeshare up api --variant testdb\ninstance web (variant testdb) is stopping; run: timeshare up web --variant testdb in a moment"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn parked_with_a_stopped_adhoc_instance_says_the_env_is_needed_without_a_value() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+    put_idle_session(&world, "s-1", 31 * MIN)?;
+    let mut api = running_variant(&world, "api", MAIN, 100, "scratch")?;
+    api.variant_origin = VariantOrigin::AdHoc;
+    api.env_overrides = [("SECRET".to_owned(), "hunter2".to_owned())].into();
+    api.state = InstanceState::Stopped {
+        reason: StopReason::Swept,
+    };
+    claim(&world, &mut api)?;
+
+    let message =
+        record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?.ok_or("no message")?;
+
+    assert_eq!(
+        message,
+        "[timeshare] instance api (variant scratch) stopped; run: timeshare up api --variant scratch --env …"
+    );
+    assert!(!message.contains("hunter2"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn parked_with_a_running_variant_instance_says_revived_with_its_variant() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    put_idle_session(&world, "s-1", 31 * MIN)?;
+    let mut api = running_variant(&world, "api", MAIN, 100, "testdb")?;
+    claim(&world, &mut api)?;
+
+    let message = record_activity(&world.deps(), &hint(), ActivityKind::Active, None)?;
+
+    assert_eq!(
+        message.as_deref(),
+        Some("[timeshare] instance api (variant testdb) revived")
     );
     Ok(())
 }

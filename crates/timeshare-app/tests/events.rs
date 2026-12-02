@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{MAIN, hold, project, running, svc, world};
+use common::{MAIN, hold, project, running, running_variant, svc, world};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +11,7 @@ use timeshare_app::ports::events::EventLog;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{FakeSessions, TestResult, World};
-use timeshare_app::usecases::events::{events, events_context};
+use timeshare_app::usecases::events::{events, events_context, events_text};
 use timeshare_domain::event::{Event, EventKind, NewEvent};
 use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, SessionId};
 use timeshare_domain::instance::{Instance, ReadinessOutcome, StopReason};
@@ -220,8 +220,12 @@ fn events_context_text_exact() -> TestResult {
         event(&api, 2, None, EventKind::Crashed { code: Some(1) }),
     ];
 
-    let text =
-        events_context(&evs, &urls(&api, "https://localhost:7078")).ok_or("no events text")?;
+    let text = events_context(
+        &evs,
+        &urls(&api, "https://localhost:7078"),
+        &BTreeMap::new(),
+    )
+    .ok_or("no events text")?;
 
     assert_eq!(
         text,
@@ -233,7 +237,10 @@ fn events_context_text_exact() -> TestResult {
 
 #[test]
 fn events_context_is_none_when_empty() {
-    assert_eq!(events_context(&[], &BTreeMap::new()), None);
+    assert_eq!(
+        events_context(&[], &BTreeMap::new(), &BTreeMap::new()),
+        None
+    );
 }
 
 /// One event of every kind, each with its actor.
@@ -312,7 +319,8 @@ fn events_context_renders_every_kind() -> TestResult {
         .map(|(i, (actor, kind))| event(&api, i as u64 + 1, actor, kind))
         .collect();
 
-    let text = events_context(&evs, &urls(&api, "http://u")).ok_or("no events text")?;
+    let text =
+        events_context(&evs, &urls(&api, "http://u"), &BTreeMap::new()).ok_or("no events text")?;
 
     let ready = "Wait for \"ready\" before treating failed requests as bugs.";
     let want = [
@@ -347,6 +355,7 @@ fn events_context_without_a_known_url_omits_it() -> TestResult {
     let text = events_context(
         &[event(&api, 1, None, EventKind::Started)],
         &BTreeMap::new(),
+        &BTreeMap::new(),
     );
 
     assert_eq!(text.ok_or("no events text")?, "[timeshare] api: started.");
@@ -361,7 +370,7 @@ fn events_context_keeps_the_most_recent_20_lines() -> TestResult {
         .map(|i| event(&api, i, Some(&format!("s-{i:02}")), EventKind::HolderJoined))
         .collect();
 
-    let text = events_context(&evs, &BTreeMap::new()).ok_or("no events text")?;
+    let text = events_context(&evs, &BTreeMap::new(), &BTreeMap::new()).ok_or("no events text")?;
 
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 21);
@@ -420,5 +429,35 @@ fn events_unseen_returns_200_at_a_time() -> TestResult {
     let three = events(&world.deps(), &hint(), true)?;
     assert_eq!((three.len(), three[0].seq, three[49].seq), (50, 401, 450));
     assert_eq!(events(&world.deps(), &hint(), true)?, vec![]);
+    Ok(())
+}
+
+#[test]
+fn a_crashed_event_of_a_variant_instance_names_the_variant_in_the_log_command() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+    let api = running_variant(&world, "api", MAIN, 1000, "testdb")?;
+    let evs = vec![event(&api, 1, None, EventKind::Crashed { code: Some(2) })];
+
+    let text = events_text(&world.deps(), &evs).ok_or("no events text")?;
+
+    assert_eq!(
+        text,
+        "[timeshare] api (variant testdb) crashed (exit 2). Log tail: timeshare logs api --variant testdb -n 50"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_crashed_event_of_a_default_instance_has_no_variant_in_events_text() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+    let api = running(&world, "api", MAIN, 1000)?;
+    let evs = vec![event(&api, 1, None, EventKind::Crashed { code: Some(2) })];
+
+    let text = events_text(&world.deps(), &evs).ok_or("no events text")?;
+
+    assert_eq!(
+        text,
+        "[timeshare] api crashed (exit 2). Log tail: timeshare logs api -n 50"
+    );
     Ok(())
 }

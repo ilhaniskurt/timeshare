@@ -57,8 +57,10 @@ Other sessions, and the user, depend on the instances you see.
    can be parked and the instance can stop under the run.
    **After a long idle**, a line like `[timeshare] instance api stopped; run: timeshare up api`
    (or `... crashed; run: ...`, `... is stopping; run: ... in a moment`) means your claim was
-   parked. Run the named command, then rerun the work that failed. `instance api revived`
-   needs no action.
+   parked. Run the named command, then rerun the work that failed. For a variant the line
+   names it (`instance api (variant testdb) stopped; run: timeshare up api --variant testdb`);
+   a `--env …` in the command means an ad hoc variant: give it the `KEY=VALUE` pairs that you
+   used before. `instance api revived` needs no action.
 8. **After a `restarted` event, wait for "ready".** A `[timeshare] ... restarted` line means
    requests failed because the process was down for a moment. Check `timeshare ls` or
    `timeshare events` until the service is ready, then rerun the failed requests or tests

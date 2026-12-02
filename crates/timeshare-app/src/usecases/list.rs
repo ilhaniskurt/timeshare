@@ -17,7 +17,7 @@ use std::time::Duration;
 use timeshare_domain::fingerprint::{
     Comparison, Fingerprint, ReloadMode, stale_groups, with_config,
 };
-use timeshare_domain::ids::{CapabilityName, ProjectId};
+use timeshare_domain::ids::{CapabilityName, InstanceKey, ProjectId};
 use timeshare_domain::instance::{Instance, InstanceState};
 use timeshare_domain::session::{HolderKind, Liveness, Session, SessionKey};
 use timeshare_domain::time::{Timestamp, duration_text};
@@ -580,10 +580,12 @@ fn variant_note(v: &InstanceView) -> String {
         .map_or_default(|variant| format!(", variant {}", variant.0))
 }
 
-/// `timeshare up web`, with `--variant NAME` for an instance in a variant: without it `up`
-/// would start a default instance.
 fn up_command(v: &InstanceView) -> String {
-    let key = &v.instance.key;
+    up_command_of(&v.instance.key)
+}
+
+/// The `up` command that reaches the instance of `key`: `--variant NAME` for a variant.
+pub(crate) fn up_command_of(key: &InstanceKey) -> String {
     match &key.variant {
         Some(variant) => format!("timeshare up {} --variant {}", key.service.0, variant.0),
         None => format!("timeshare up {}", key.service.0),
