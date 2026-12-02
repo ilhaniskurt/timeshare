@@ -219,6 +219,32 @@ fn rates_and_savings() -> TestResult {
 }
 
 #[test]
+fn commands_count_the_counters_with_and_without_a_caller_kind() -> TestResult {
+    let (_w, deps) = setup();
+    let t = tally(&[
+        ("cmd.cli.ls", 1),
+        ("cmd.agent.cli.ls", 2),
+        ("cmd.human.cli.ls", 4),
+        ("cmd.human.cli.view", 32),
+        ("cmd.mcp.ls", 8),
+        ("cmd.agent.mcp.ls", 16),
+    ]);
+    seed(&deps, today(), &web("aaaa1111"), &t)?;
+
+    let r = full(report(&deps, &req(Since::Lifetime, None))?)?;
+    assert_eq!(r.total.commands_cli, 1 + 2 + 4 + 32);
+    assert_eq!(r.total.commands_mcp, 8 + 16);
+    assert_eq!(
+        r.total.commands,
+        [
+            ("view".to_owned(), 32),
+            ("ls".to_owned(), 1 + 2 + 4 + 8 + 16)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn stop_usage_and_started_instances() -> TestResult {
     let (_w, deps) = setup();
     let mut t = tally(&[
