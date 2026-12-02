@@ -68,5 +68,13 @@ pub const PORT_REASSIGNED: &str = "port.reassigned";
 pub const REAP_DEAD: &str = "reap.dead";
 pub const REAP_ORPHAN: &str = "reap.orphan";
 pub const GUARD_DENIED: &str = "guard.denied";
+/// Prefix of the guard denial counters by shape; the shape name follows.
+pub const GUARD_DENIED_SHAPE_PREFIX: &str = "guard.denied.";
+/// Guard denials of a command that a subagent ran.
+pub const GUARD_DENIED_SUBAGENT: &str = "guard.denied.subagent";
 pub const SESSIONS_AGENT: &str = "sessions.agent";
+/// Agent sessions that called `up` at least once.
+pub const SESSIONS_AGENT_UP: &str = "sessions.agent.up";
+/// `up` calls (MCP tool or `timeshare up` in Bash) made inside a subagent.
+pub const UP_CALLS_SUBAGENT: &str = "up.calls.subagent";
 pub const SESSIONS_HUMAN: &str = "sessions.human";

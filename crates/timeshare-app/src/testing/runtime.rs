@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 use timeshare_domain::fingerprint::ReloadMode;
-use timeshare_domain::guard::{LaunchSignature, TokenPattern};
+use timeshare_domain::guard::{GuardShape, LaunchSignature, TokenPattern};
 
 /// Runtime `"fake"`: runs `fake-server --port {port}` in the root and watches files.
 pub struct FakeRuntime;
@@ -55,6 +55,7 @@ impl RuntimeAdapter for FakeRuntime {
             target_files: Vec::new(),
             target_extensions: Vec::new(),
             excluded_words: Vec::new(),
+            shape: GuardShape::Direct,
         }]
     }
     fn default_inputs(&self, _: &ServiceConfig, _: &Path) -> Vec<String> {

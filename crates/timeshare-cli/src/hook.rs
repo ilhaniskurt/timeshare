@@ -25,6 +25,7 @@ use timeshare_app::usecases::guard::guard_command;
 use timeshare_app::usecases::session_hooks::{
     EndReason, StartContext, session_end, session_start, subagent_start,
 };
+use timeshare_domain::guard::is_timeshare_up;
 use timeshare_domain::session::HolderKind;
 use timeshare_domain::telemetry::Fact;
 
@@ -46,16 +47,30 @@ struct HookPayload {
     tool_name: Option<String>,
     tool_input: Option<Value>,
     /// Set when the hook runs for a subagent.
-    #[expect(
-        dead_code,
-        reason = "read by the guard record and the report counters of a later task"
-    )]
     agent_id: Option<String>,
-    #[expect(
-        dead_code,
-        reason = "read by the guard record and the report counters of a later task"
-    )]
+    #[expect(dead_code, reason = "no counter or text reads the agent type yet")]
     agent_type: Option<String>,
+}
+
+impl HookPayload {
+    /// Whether the hook fired inside a subagent.
+    fn in_subagent(&self) -> bool {
+        self.agent_id.as_deref().is_some_and(|id| !id.is_empty())
+    }
+
+    /// Whether the tool call is `up`: the MCP tool of a timeshare server, or a Bash command
+    /// with a `timeshare up` call.
+    fn is_up_call(&self) -> bool {
+        let Some(tool) = self.tool_name.as_deref() else {
+            return false;
+        };
+        if tool == "Bash" {
+            return bash_command(self).is_some_and(is_timeshare_up);
+        }
+        tool.strip_prefix("mcp__")
+            .and_then(|rest| rest.strip_suffix("__up"))
+            .is_some_and(|server| server.contains("timeshare"))
+    }
 }
 
 /// The hook events timeshare acts on.
@@ -206,16 +221,26 @@ fn dispatch(
             Some(cwd) => Ok(start_context(event, subagent_start(&deps, cwd, &hint)?)),
             None => Ok(None),
         },
-        HookEvent::UserPromptSubmit | HookEvent::PostToolUse => news(ActivityKind::Active),
+        HookEvent::UserPromptSubmit => news(ActivityKind::Active),
+        HookEvent::PostToolUse => {
+            // Counted before the activity, so that a failure there loses nothing.
+            if input.in_subagent() && input.is_up_call() {
+                count(Fact::SubagentUp);
+            }
+            news(ActivityKind::Active)
+        }
         HookEvent::PreToolUse => {
             if input.tool_name.as_deref() == Some("Bash")
                 && let Some(command) = bash_command(input)
                 && let Some(cwd) = project
             {
                 match guard_command(&deps, cwd, command) {
-                    Ok(Some(reason)) => {
-                        count(Fact::GuardDenied);
-                        return Ok(Some(deny(&reason)));
+                    Ok(Some(denial)) => {
+                        count(Fact::GuardDenied {
+                            shape: denial.shape,
+                            subagent: input.in_subagent(),
+                        });
+                        return Ok(Some(deny(&denial.reason)));
                     }
                     Ok(None) => {}
                     // A guard that fails never denies; the activity still counts.

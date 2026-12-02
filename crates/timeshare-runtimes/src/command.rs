@@ -10,7 +10,7 @@ use timeshare_app::runtime::{
     ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
 };
 use timeshare_domain::fingerprint::ReloadMode;
-use timeshare_domain::guard::{LaunchSignature, TokenPattern};
+use timeshare_domain::guard::{GuardShape, LaunchSignature, TokenPattern};
 
 /// Runs `cmd` as given.
 pub(crate) struct CommandRuntime;
@@ -92,6 +92,7 @@ impl RuntimeAdapter for CommandRuntime {
             target_files: Vec::new(),
             target_extensions: Vec::new(),
             excluded_words: Vec::new(),
+            shape: GuardShape::Direct,
         }]
     }
 
@@ -237,6 +238,7 @@ mod tests {
                 target_files: vec![],
                 target_extensions: vec![],
                 excluded_words: vec![],
+                shape: GuardShape::Direct,
             }]
         );
     }

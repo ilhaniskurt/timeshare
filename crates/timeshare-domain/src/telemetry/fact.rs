@@ -1,6 +1,7 @@
 use super::metric;
 use super::tally::Tally;
 use crate::capacity::CapacityScope;
+use crate::guard::GuardShape;
 use crate::instance::StopReason;
 use crate::session::HolderKind;
 
@@ -91,10 +92,18 @@ pub enum Fact {
     Reaped {
         kind: ReapKind,
     },
-    GuardDenied,
+    GuardDenied {
+        shape: GuardShape,
+        /// The denied command ran in a subagent.
+        subagent: bool,
+    },
     SessionSeen {
         caller: HolderKind,
     },
+    /// An agent session called `up` for the first time.
+    SessionCalledUp,
+    /// A subagent called `up` (MCP tool or `timeshare up` in Bash).
+    SubagentUp,
 }
 
 fn stop_reason(reason: StopReason) -> &'static str {
@@ -143,6 +152,17 @@ fn fold_command(
     t.add(&format!("{prefix}{name}"), 1);
     if let Some(code) = error {
         t.add(&format!("{}{code}", metric::ERR_PREFIX), 1);
+    }
+}
+
+fn fold_guard_denied(t: &mut Tally, shape: GuardShape, subagent: bool) {
+    t.add(metric::GUARD_DENIED, 1);
+    t.add(
+        &format!("{}{}", metric::GUARD_DENIED_SHAPE_PREFIX, shape.name()),
+        1,
+    );
+    if subagent {
+        t.add(metric::GUARD_DENIED_SUBAGENT, 1);
     }
 }
 
@@ -249,7 +269,7 @@ pub fn fold(t: &mut Tally, f: &Fact) {
             },
             1,
         ),
-        Fact::GuardDenied => t.add(metric::GUARD_DENIED, 1),
+        Fact::GuardDenied { shape, subagent } => fold_guard_denied(t, *shape, *subagent),
         Fact::SessionSeen { caller } => t.add(
             match caller {
                 HolderKind::Agent => metric::SESSIONS_AGENT,
@@ -257,6 +277,8 @@ pub fn fold(t: &mut Tally, f: &Fact) {
             },
             1,
         ),
+        Fact::SessionCalledUp => t.add(metric::SESSIONS_AGENT_UP, 1),
+        Fact::SubagentUp => t.add(metric::UP_CALLS_SUBAGENT, 1),
     }
 }
 
@@ -482,12 +504,57 @@ mod tests {
     }
 
     #[test]
+    fn fold_guard_denied_counts_the_shape_and_the_subagent() {
+        let t = folded(&Fact::GuardDenied {
+            shape: GuardShape::Script,
+            subagent: true,
+        });
+        assert_eq!(
+            counters(&t),
+            [
+                ("guard.denied", 1),
+                ("guard.denied.script", 1),
+                ("guard.denied.subagent", 1)
+            ]
+        );
+        for (shape, name) in [
+            (GuardShape::Direct, "guard.denied.direct"),
+            (GuardShape::Script, "guard.denied.script"),
+            (GuardShape::Wrapper, "guard.denied.wrapper"),
+            (GuardShape::Dll, "guard.denied.dll"),
+            (GuardShape::Binary, "guard.denied.binary"),
+        ] {
+            let t = folded(&Fact::GuardDenied {
+                shape,
+                subagent: false,
+            });
+            assert_eq!(t.get("guard.denied"), 1, "{name}");
+            assert_eq!(t.get(name), 1, "{name}");
+            assert_eq!(t.counters.len(), 2, "{name}");
+        }
+    }
+
+    #[test]
     fn fold_misc() {
         assert_eq!(
             counters(&folded(&Fact::PortReassigned)),
             [("port.reassigned", 1)]
         );
-        assert_eq!(counters(&folded(&Fact::GuardDenied)), [("guard.denied", 1)]);
+        assert_eq!(
+            counters(&folded(&Fact::GuardDenied {
+                shape: GuardShape::Direct,
+                subagent: false
+            })),
+            [("guard.denied", 1), ("guard.denied.direct", 1)]
+        );
+        assert_eq!(
+            counters(&folded(&Fact::SessionCalledUp)),
+            [("sessions.agent.up", 1)]
+        );
+        assert_eq!(
+            counters(&folded(&Fact::SubagentUp)),
+            [("up.calls.subagent", 1)]
+        );
         assert_eq!(
             counters(&folded(&Fact::Reaped {
                 kind: ReapKind::Dead

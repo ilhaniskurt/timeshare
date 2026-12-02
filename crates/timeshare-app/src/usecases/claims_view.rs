@@ -171,6 +171,7 @@ fn placeholder(claim: &Claim) -> Session {
         last_command_at: claim.since,
         cwd: None,
         work_dir: None,
+        called_up: false,
     }
 }
 

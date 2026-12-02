@@ -7,7 +7,7 @@ use crate::ports::config::LoadedConfig;
 use crate::ports::fingerprint::InputSpec;
 use crate::ports::lock::LockGuard;
 use crate::ports::session::CallerIdentity;
-use crate::usecases::caller::{parse_note, touch_session};
+use crate::usecases::caller::{parse_note, update_session};
 use crate::usecases::claims_view::{Holder, waiting_for_group};
 use crate::usecases::config_error;
 use crate::usecases::launch::runtime_of;
@@ -370,8 +370,20 @@ fn enabled_service<'a>(
         .ok_or_else(|| AppError::NotFound(format!("service '{}'", name.0)))
 }
 
+/// Touches the caller's session. The first `up` of an agent session sets `called_up` in the
+/// same write and counts the session once, whatever project it calls `up` in.
 fn upsert_session(deps: &Deps, caller: &CallerIdentity, now: Timestamp) -> Result<(), AppError> {
-    touch_session(deps, caller, now)?;
+    let mut first_up = false;
+    update_session(deps, caller, now, |s| {
+        s.touch(now);
+        if s.kind == HolderKind::Agent && !s.called_up {
+            s.called_up = true;
+            first_up = true;
+        }
+    })?;
+    if first_up {
+        deps.record_outside_project(&[Fact::SessionCalledUp]);
+    }
     Ok(())
 }
 

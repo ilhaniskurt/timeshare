@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{MAIN, WT, identity, project, running, stored_opt, svc, world};
+use common::{MAIN, WT, hold, identity, name, project, running, stored_opt, svc, world};
 use std::path::Path;
 use std::time::Duration;
 use timeshare_app::ports::config::ConfigError;
@@ -14,12 +14,13 @@ use timeshare_app::testing::{self, TestResult, World};
 use timeshare_app::usecases::activity::{
     ActivityKind, record_activity, record_work_dir, track_activity,
 };
-use timeshare_app::usecases::guard::guard_command;
+use timeshare_app::usecases::guard::{GuardDenial, guard_command};
 use timeshare_app::usecases::session_hooks::{
     EndReason, StartContext, session_end, session_start, subagent_start,
 };
 use timeshare_domain::claim::Claim;
 use timeshare_domain::event::EventKind;
+use timeshare_domain::guard::GuardShape;
 use timeshare_domain::ids::SessionId;
 use timeshare_domain::instance::{Instance, InstanceState, StopReason};
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
@@ -338,11 +339,31 @@ fn guard_denies_service_launch_with_up_hint() -> TestResult {
 
     assert_eq!(
         verdict,
-        Ok(Some(
-            "web is managed by timeshare. Use: timeshare up web".into()
-        ))
+        Ok(Some(GuardDenial {
+            service: name("web"),
+            shape: GuardShape::Direct,
+            reason: "web is managed by timeshare. Use: timeshare up web".into(),
+        }))
     );
     assert_eq!(world.lock().project_count(&project()), 0);
+    Ok(())
+}
+
+#[test]
+fn guard_denial_of_a_guard_pattern_has_the_script_shape() -> TestResult {
+    let mut web = svc("web");
+    web.guard = vec!["scripts/dev.sh".into()];
+    let world = world(&[web], &[]);
+
+    let denial = guard_command(&world.deps(), MAIN.as_ref(), "./scripts/dev.sh")?
+        .ok_or("the script was not denied")?;
+
+    assert_eq!(denial.shape, GuardShape::Script);
+    assert_eq!(denial.service, name("web"));
+    assert_eq!(
+        denial.reason,
+        "web is managed by timeshare. Use: timeshare up web"
+    );
     Ok(())
 }
 
@@ -360,7 +381,7 @@ fn guard_denies_a_guard_pattern() {
         "/w/main/scripts/dev.sh",
     ] {
         assert_eq!(
-            guard_command(&deps, MAIN.as_ref(), command),
+            guard_command(&deps, MAIN.as_ref(), command).map(|denial| denial.map(|d| d.reason)),
             Ok(Some(
                 "web is managed by timeshare. Use: timeshare up web".into()
             )),
@@ -832,13 +853,40 @@ fn session_start_with_a_broken_config_and_no_git_says_so_in_the_intro() -> TestR
 
     let context = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
 
-    assert!(
-        context
-            .intro
-            .ok_or("no notice")?
-            .starts_with("[timeshare] ")
-    );
+    let intro = context.intro.ok_or("no notice")?;
+    assert!(intro.starts_with("[timeshare] "), "{intro}");
+    assert!(intro.contains("was not found on PATH"), "{intro}");
     assert_eq!(context.instances, None);
+    Ok(())
+}
+
+/// The cap that `hook.rs` puts on the instance block, in chars.
+const INSTANCE_BLOCK_CAP: usize = 2000;
+/// What Claude Code accepts as `additionalContext`, in chars.
+const CONTEXT_LIMIT: usize = 10_000;
+
+#[test]
+fn the_start_context_of_a_big_project_fits_the_claude_code_limit() -> TestResult {
+    let services: Vec<_> = (0..40).map(|i| svc(&format!("service-{i:02}"))).collect();
+    let world = world(&services, &[]);
+    for i in 0..40 {
+        let mut inst = running(&world, &format!("service-{i:02}"), MAIN, 100 + 2 * i)?;
+        hold(&world, &mut inst, "sess-a", HolderKind::Agent)?;
+    }
+    set_caller(&world, "sess-a");
+
+    let context = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
+
+    let intro = context.intro.ok_or("no intro")?.chars().count();
+    let instances = context.instances.ok_or("no instance block")?;
+    assert_eq!(
+        instances.lines().count(),
+        15,
+        "the block is full, with its `more` line"
+    );
+    // The intro is never cut, the instance block is cut to its cap, and one newline joins them.
+    let joined = intro + 1 + instances.chars().count().min(INSTANCE_BLOCK_CAP);
+    assert!(joined < CONTEXT_LIMIT, "{joined} chars (intro {intro})");
     Ok(())
 }
 

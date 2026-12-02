@@ -110,6 +110,7 @@ pub fn session(key: SessionKey, now: Timestamp) -> Session {
         last_command_at: now,
         cwd: None,
         work_dir: None,
+        called_up: false,
     }
 }
 

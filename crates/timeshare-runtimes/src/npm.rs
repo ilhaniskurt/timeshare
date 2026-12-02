@@ -10,7 +10,7 @@ use timeshare_app::runtime::{
     ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
 };
 use timeshare_domain::fingerprint::ReloadMode;
-use timeshare_domain::guard::{LaunchSignature, TokenPattern};
+use timeshare_domain::guard::{GuardShape, LaunchSignature, TokenPattern};
 
 /// Runs a package script with `npm`, `pnpm` or `yarn`.
 pub(crate) struct NpmRuntime;
@@ -171,6 +171,7 @@ impl RuntimeAdapter for NpmRuntime {
             target_files: Vec::new(),
             target_extensions: Vec::new(),
             excluded_words: Vec::new(),
+            shape: GuardShape::Direct,
         };
         let mut sigs = vec![signature(vec![
             managers(),
@@ -358,6 +359,7 @@ mod tests {
                 target_files: vec![],
                 target_extensions: vec![],
                 excluded_words: vec![],
+                shape: GuardShape::Direct,
             }]
         );
 

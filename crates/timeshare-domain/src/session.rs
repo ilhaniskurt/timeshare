@@ -62,6 +62,9 @@ pub struct Session {
     /// an explicit `cwd`); it wins over `cwd` until a hook reports another directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<PathBuf>,
+    /// Whether this agent session has called `up` (counted once for the telemetry).
+    #[serde(default)]
+    pub called_up: bool,
 }
 
 /// What a probe says about a session's anchor process.
@@ -252,6 +255,7 @@ mod tests {
             last_command_at: m(0),
             cwd: None,
             work_dir: None,
+            called_up: false,
         }
     }
 
@@ -459,6 +463,17 @@ mod tests {
                 "{field} is not written when None"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn session_without_called_up_reads_as_false_and_the_flag_round_trips() -> TestResult {
+        let read: Session = serde_json::from_str(OLD_SESSION)?;
+        assert!(!read.called_up);
+        let mut set = session(SessionKey::Id(SessionId("a".into())));
+        set.called_up = true;
+        let back: Session = serde_json::from_value(serde_json::to_value(&set)?)?;
+        assert!(back.called_up);
         Ok(())
     }
 

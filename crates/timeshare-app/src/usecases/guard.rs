@@ -3,12 +3,28 @@
 use crate::deps::Deps;
 use crate::error::AppError;
 use std::path::Path;
-use timeshare_domain::guard::{LaunchSignature, ServiceSignature, TokenPattern, guard_check};
+use timeshare_domain::guard::{
+    GuardShape, LaunchSignature, ServiceSignature, TokenPattern, guard_check,
+};
+use timeshare_domain::ids::ServiceName;
 
-/// The deny reason when `command`, run in `cwd`, launches a service of the project, or
+/// Why a command was denied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardDenial {
+    pub service: ServiceName,
+    pub shape: GuardShape,
+    /// The text shown to the agent.
+    pub reason: String,
+}
+
+/// The denial when `command`, run in `cwd`, launches a service of the project, or
 /// `None` when it may run. It reads only the config: no session, no store and no lock,
 /// because it runs before every Bash call. A missing or broken config allows everything.
-pub fn guard_command(deps: &Deps, cwd: &Path, command: &str) -> Result<Option<String>, AppError> {
+pub fn guard_command(
+    deps: &Deps,
+    cwd: &Path,
+    command: &str,
+) -> Result<Option<GuardDenial>, AppError> {
     let Ok(Some(config)) = deps.config.load_for_guard(cwd, &deps.runtimes) else {
         return Ok(None);
     };
@@ -28,6 +44,7 @@ pub fn guard_command(deps: &Deps, cwd: &Path, command: &str) -> Result<Option<St
             target_files: Vec::new(),
             target_extensions: Vec::new(),
             excluded_words: Vec::new(),
+            shape: GuardShape::Script,
         });
         sigs.extend(
             from_runtime
@@ -41,6 +58,10 @@ pub fn guard_command(deps: &Deps, cwd: &Path, command: &str) -> Result<Option<St
     }
     Ok(guard_check(command, cwd, &sigs).map(|hit| {
         let service = &hit.service.0;
-        format!("{service} is managed by timeshare. Use: timeshare up {service}")
+        GuardDenial {
+            reason: format!("{service} is managed by timeshare. Use: timeshare up {service}"),
+            shape: hit.shape,
+            service: hit.service,
+        }
     }))
 }

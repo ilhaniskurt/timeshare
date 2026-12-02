@@ -9,6 +9,34 @@ pub enum TokenPattern {
     AnyOf(Vec<String>),
 }
 
+/// The kind of command that a guard signature matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardShape {
+    /// A runtime's own launch command, such as `npm run dev` or `dotnet watch`.
+    Direct,
+    /// A script that a `guard = [...]` entry names.
+    Script,
+    /// A wrapper around a launch command.
+    Wrapper,
+    /// A built assembly run through `dotnet <name>.dll`.
+    Dll,
+    /// A built binary of the project.
+    Binary,
+}
+
+impl GuardShape {
+    /// The name of the shape in the telemetry counters.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Script => "script",
+            Self::Wrapper => "wrapper",
+            Self::Dll => "dll",
+            Self::Binary => "binary",
+        }
+    }
+}
+
 /// How a managed service is launched outside timeshare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchSignature {
@@ -26,6 +54,7 @@ pub struct LaunchSignature {
     /// Words and flags that, after the prefix, show the command is not a launch
     /// (for example `test` or `--list` after `dotnet watch`).
     pub excluded_words: Vec<String>,
+    pub shape: GuardShape,
 }
 
 /// A launch signature tied to the service it launches.
@@ -40,11 +69,51 @@ pub struct ServiceSignature {
 pub struct GuardHit {
     pub service: ServiceName,
     pub segment: String,
+    pub shape: GuardShape,
 }
 
 /// Finds the first segment of `command` (run from `cwd`) that matches a signature.
 pub fn guard_check(command: &str, cwd: &Path, sigs: &[ServiceSignature]) -> Option<GuardHit> {
     scan(command, cwd, sigs, true)
+}
+
+/// Whether any segment of `command` is a `timeshare up` call: the program is `timeshare`
+/// (behind the same wrappers that the guard removes) and the first argument that is not a
+/// flag is `up`.
+pub fn is_timeshare_up(command: &str) -> bool {
+    calls_up(command, true)
+}
+
+/// `may_recurse` is false inside a `bash -c` string, as in `scan`.
+fn calls_up(command: &str, may_recurse: bool) -> bool {
+    split_segments(command)
+        .iter()
+        .any(|segment| match unwrap_segment(segment).command {
+            Unwrapped::Inline(script) => may_recurse && calls_up(&script, false),
+            Unwrapped::Run(tokens) => is_up_call(&tokens),
+        })
+}
+
+/// The global flags of `timeshare` that take their value as the next argument
+/// (`Global` in the cli crate's `args.rs`).
+const TIMESHARE_VALUE_FLAGS: [&str; 2] = ["--session", "--as"];
+
+fn is_up_call(tokens: &[String]) -> bool {
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    if basename(program) != "timeshare" {
+        return false;
+    }
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if TIMESHARE_VALUE_FLAGS.contains(&arg.as_str()) {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return arg == "up";
+        }
+    }
+    false
 }
 
 /// `may_recurse` is false inside a `bash -c` string, so nesting is followed once.
@@ -75,6 +144,7 @@ fn scan(
                     return Some(GuardHit {
                         service: found.service.clone(),
                         segment: segment.join(" "),
+                        shape: found.sig.shape,
                     });
                 }
             }
@@ -409,6 +479,7 @@ mod tests {
                 target_files: Vec::new(),
                 target_extensions: Vec::new(),
                 excluded_words: Vec::new(),
+                shape: GuardShape::Direct,
             },
         }
     }
@@ -1128,6 +1199,72 @@ mod boundary_tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn a_timeshare_up_call_is_found_in_any_segment() {
+        for command in [
+            "timeshare up web --json",
+            "cd x && timeshare up api",
+            "/usr/bin/timeshare up",
+            "FOO=1 timeshare up web",
+            "env -C sub timeshare up web",
+            "nohup timeout 5 timeshare up web",
+            "timeshare --session abc up web",
+            "timeshare --json --as bot up web",
+            "timeshare --session=abc up web",
+            "bash -c 'timeshare up web'",
+            "echo hi; timeshare up web | cat",
+        ] {
+            assert!(is_timeshare_up(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn other_commands_are_not_a_timeshare_up_call() {
+        for command in [
+            "",
+            "timeshare",
+            "timeshare ls",
+            "timeshare dev up",
+            "timeshare --as up ls",
+            "timeshare --session up",
+            "timeshare --json",
+            "echo timeshare up",
+            "grep 'timeshare up' README.md",
+            "my-timeshare up",
+            "timeshare-x up",
+            "cat timeshare up",
+            "bash -c 'bash -c \"timeshare up\"'",
+        ] {
+            assert!(!is_timeshare_up(command), "{command}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn is_timeshare_up_never_panics(command in "\\PC{0,60}") {
+            let _ = is_timeshare_up(&command);
+        }
+
+        #[test]
+        fn a_shell_word_soup_never_panics_is_timeshare_up(
+            words in prop::collection::vec(
+                prop::sample::select(vec![
+                    "timeshare", "up", "--session", "--as", "-", "--", "&&", ";", "|",
+                    "env", "nohup", "bash", "-c", "'", "\"", "FOO=1", "x",
+                ]),
+                0..10,
+            ),
+        ) {
+            let _ = is_timeshare_up(&words.join(" "));
+        }
+
+        #[test]
+        fn timeshare_up_behind_a_cd_is_always_found(dir in "[a-z]{1,8}", service in "[a-z]{1,8}") {
+            let command = format!("cd {dir} && timeshare up {service}");
+            prop_assert!(is_timeshare_up(&command));
+        }
+    }
+
     fn one_sig(
         prefix: &[&str],
         workdir: Option<&str>,
@@ -1145,6 +1282,7 @@ mod boundary_tests {
                 target_files: Vec::new(),
                 target_extensions: Vec::new(),
                 excluded_words: Vec::new(),
+                shape: GuardShape::Direct,
             },
         }]
     }

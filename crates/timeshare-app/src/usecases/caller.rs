@@ -52,6 +52,7 @@ pub(crate) fn update_session(
         last_command_at: now,
         cwd: None,
         work_dir: None,
+        called_up: false,
     });
     rename(&mut session, caller);
     f(&mut session);

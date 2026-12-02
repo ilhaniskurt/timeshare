@@ -9,7 +9,7 @@ use timeshare_app::runtime::{
     ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
 };
 use timeshare_domain::fingerprint::ReloadMode;
-use timeshare_domain::guard::{LaunchSignature, TokenPattern};
+use timeshare_domain::guard::{GuardShape, LaunchSignature, TokenPattern};
 
 /// Runs a .NET project with `dotnet watch` (default) or `dotnet run`.
 pub(crate) struct DotnetRuntime;
@@ -157,6 +157,7 @@ impl RuntimeAdapter for DotnetRuntime {
                 target_files: parsed.csproj.iter().cloned().collect(),
                 target_extensions: strings(&[PROJECT_EXTENSION]),
                 excluded_words: strings(&EXCLUDED_WORDS),
+                shape: GuardShape::Direct,
             })
             .collect()
     }
@@ -330,6 +331,7 @@ mod tests {
             target_files: vec![PathBuf::from("/repo/src/Api/Api.csproj")],
             target_extensions: vec!["csproj".into()],
             excluded_words: excluded.clone(),
+            shape: GuardShape::Direct,
         };
         assert_eq!(sigs, vec![expected("watch"), expected("run")]);
 
