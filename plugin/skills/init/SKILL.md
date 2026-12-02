@@ -168,6 +168,10 @@ variant has an optional `linger`, and for each service it changes: `env`, `args`
   user to create that file with `KEY=VALUE` lines. Do not write it yourself.
 - Put into `env` and `args` only what is not secret, for example a flag that turns a
   background worker off.
+- An env file holds `KEY=VALUE` lines. A line whose first non-blank character is `#` is a
+  comment, and a line of only whitespace is blank.
+- Tell the user that a session starts the variant with `timeshare up <service> --variant <name>`,
+  and that it reads the env file at each launch.
 
 ```toml
 [variants.testdb]

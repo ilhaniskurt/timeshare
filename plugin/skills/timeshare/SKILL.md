@@ -65,10 +65,21 @@ Other sessions, and the user, depend on the instances you see.
     hold, do not run them; ask the user.
 11. **Leave when done.** `timeshare leave <service>` (or `timeshare leave --all`) when you
     no longer need it. Do not leave while a background command still uses it.
-12. **Brief your subagents.** When you start a subagent that needs a running server, say in
-    its brief that the project's servers run through timeshare: it calls `up` for the URL
-    and `leave` when it has finished, and it does not start the service itself. A subagent
-    gets a short timeshare note at its start, but the brief is where it reads its task.
+12. **Brief your subagents.** When you start a subagent that needs a running server, name
+    timeshare in its brief and, when necessary, the variant (rule 13). Say that the
+    project's servers run through timeshare: it calls `up` for the URL and `leave` when it
+    has finished, and it does not start the service itself. A subagent gets a short
+    timeshare note at its start, but the brief is where it reads its task.
+13. **A separate instance with other settings: a variant.** When your task needs a service
+    with other env, for example a test database, and the `[timeshare]` context lists
+    `Variants: ...`, run `timeshare up <service> --variant <name>` (MCP: `variant`). It runs
+    next to the default instance of the checkout and never joins it, and `up` without
+    `--variant` never joins it. Its dependencies run in the variant too. `ls` shows
+    `variant <name>` on its row, and the URL that `up` prints is the one to use. Only a
+    variant that `timeshare.toml` names exists; an unknown name is a usage error that lists
+    them. Do not ask for the content of the variant's env file or put a secret on the
+    command line. A variant instance never holds a capability, so `--take` with `--variant`
+    is a usage error. `leave` it like any other service.
 
 ## Setup and update
 
@@ -101,6 +112,14 @@ curl "http://127.0.0.1:<port from up>/orders?status=paid"
 timeshare leave api
 ```
 
+A test against a separate database, when `ls` or the context lists the variant `testdb`:
+
+```sh
+timeshare up web --variant testdb                # web and api in testdb, next to the default ones
+# ... run the tests against the URL it prints ...
+timeshare leave web api
+```
+
 End of turn with a 25-minute background e2e run:
 
 ```sh
@@ -113,6 +132,7 @@ timeshare hold --for 30m
 | --- | --- |
 | `timeshare ls [--mine]` | What runs, URLs, holders, notes, stale groups |
 | `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--note T]` | Join or start |
+| `timeshare up svc --variant NAME` | Start or join the service (and its dependencies) in a variant of `timeshare.toml`: a separate instance with other env |
 | `timeshare up svc --take CAP [--from INSTANCE]` | Take a capability (never from an instance others hold; ask the user) |
 | `timeshare note [svc...] "text"` / `note --clear [svc...]` | Set or clear your note |
 | `timeshare hold --for 30m` | Stay live while idle (max 60m) |
@@ -130,7 +150,8 @@ Add `--json` for the envelope:
 ## MCP tools
 
 The same operations as tools: `mcp__plugin_timeshare_timeshare__up` (mode `auto`,
-`shared`, `here`; `shared_deps: true` for `--shared-deps`), `..._leave`, `..._note`,
+`shared`, `here`; `shared_deps: true` for `--shared-deps`; `variant: "<name>"` for
+`--variant`), `..._leave`, `..._note`,
 `..._hold` (`{"minutes": 30}`, max 60), `..._events`, `..._ls`,
 `..._logs`, `..._restart`, `..._doctor`. Each returns the JSON envelope. Use them or the
 CLI, whichever is at hand; the rules are the same.
@@ -174,7 +195,7 @@ primary checkout, not your change.
 - You are about to pick `--shared` after a mismatch because it is faster, while your change
   is in a group that differs. Use `--here`.
 - You are about to start a subagent that needs a server, and its brief does not name
-  timeshare.
+  timeshare, or the variant it needs.
 - You are about to end a turn with a background run that hits the app and no `hold`.
 - Tests fail with ECONNREFUSED or 502 right after a `restarted` event, and you start
   debugging. Wait for ready, then rerun.

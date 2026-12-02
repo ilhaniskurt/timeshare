@@ -174,11 +174,27 @@ Key notes:
     `export A=1` are errors.
   - The value is the rest of the line, not trimmed and not expanded (`$HOME` stays as it
     is). One pair of double quotes around the value is removed. An empty value is allowed.
-  - Blank lines and lines that start with `#` are ignored. A later pair with the same key
-    replaces the earlier one. A bad line is reported by its number, never by its text.
+  - A blank line is ignored: a line of only whitespace is blank. A comment is ignored too: a
+    line whose first non-blank character is `#`. A later pair with the same key replaces the
+    earlier one. A bad line is reported by its number, never by its text.
 
   An env file outside the repository is the place for a secret (a connection string).
-  Never put one in `timeshare.toml`.
+  Never put one in `timeshare.toml`. The supervisor reads the file at each launch, so a
+  change of the file shows after a restart. A file that is missing or has a bad line makes
+  `up` fail before it starts anything.
+
+  Start a service in a variant with `timeshare up <service> --variant <name>` (MCP: the
+  `variant` parameter of `up`). Every service of the call, and the services it depends on,
+  run in that variant, and `{services.<name>.url}` in their env points at the instances of
+  the variant. An instance in a variant is its own instance, next to the default one in the
+  same checkout: it never joins the default instance, and `up` without `--variant` never
+  joins it. It gets a port from the range (never `preferred_port`), counts against
+  `max_instances`, and never holds a capability (`--take` with `--variant` is a usage
+  error). It stays up for the `linger` of the variant, else for the default linger. An
+  unknown name is a usage error that lists the variants of the config. `ls` shows
+  `variant <name>` after the place of a row, and `ls --json`, `up --json` and the MCP
+  results have `"variant"` (`null` for a default instance). `ls` warns when the config no
+  longer has the variant of a running instance: a relaunch of it fails.
 
 ## User config and telemetry
 
@@ -214,7 +230,8 @@ instance shows as "repeat ups" and is left out of the share rate.
 
 The report tells who ran the commands. `Agents` counts the commands of agents (MCP and
 CLI, with the share of each), the sessions that started in a timeshare project, how many
-of them called `up`, the `up` calls made inside subagents, and the guard denials by shape.
+of them called `up`, the `up` calls made inside subagents, the guard denials by shape and
+the `up` calls that named a variant (`variants`; one for each call, never the name).
 `You` counts the commands that a person typed in a terminal. Days that were recorded
 before the caller was kept (before 0.1.3) show as one block, `Before 0.1.3`, and only
 while such days are in the period. The `Errors` section has no caller kind. A start
@@ -225,6 +242,7 @@ Agents
   commands   up 12  ls 6  leave 5   (mcp 80%, cli 20%)
   sessions   in timeshare projects 44   called up 14   up calls in subagents 9
   guard denials  9  (direct 3  script 4  wrapper 1  dll 1; in subagents 8)
+  variants   up with variant 6
   a start outside timeshare that the guard does not recognise is not counted
 
 You
@@ -240,7 +258,7 @@ Errors
 `report --json` has, in `data.total` and in each project, the fields `agent_commands`,
 `human_commands` and `unclassified_commands` (lists of `[name, count]`, most first),
 `agent_mcp_share` (MCP commands over all agent commands, 0 when there are none),
-`sessions_called_up`, `subagent_ups`, `guard_denied_by_shape` (`[shape, count]`, only
+`sessions_called_up`, `subagent_ups`, `variant_ups`, `guard_denied_by_shape` (`[shape, count]`, only
 shapes with a denial) and `guard_denied_subagent`. The older fields stay: `commands`,
 `commands_cli` and `commands_mcp` count every command of every caller, old days included;
 `sessions_agent` counts session starts in a timeshare project; `sessions_human` is always
@@ -252,7 +270,7 @@ agent command while `up.by.human` counts its resolution.
 
 | Command | What it does |
 | --- | --- |
-| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT]` | Join or start services. With no names, every enabled service |
+| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--variant NAME]` | Join or start services. With no names, every enabled service. `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database |
 | `timeshare restart <svc> [--take CAP [--from INSTANCE]] [--force]` | Restart a service you hold, in place, on the same port (`--force` restarts one you do not hold) |
 | `timeshare ls [--mine] [--all-projects]` | List instances, URLs, holders, notes |
 | `timeshare leave [svc...] [--all]` | Stop holding services |
