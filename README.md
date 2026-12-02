@@ -287,8 +287,8 @@ Agents
   commands   up 12  ls 6  leave 5   (mcp 80%, cli 20%)
   sessions   in timeshare projects 44   called up 14   up calls in subagents 9
   guard denials  9  (direct 3  script 4  wrapper 1  dll 1; in subagents 8)
-  variants   up with variant 6
   a start outside timeshare that the guard does not recognise is not counted
+  variants   up with variant 6
 
 You
   commands   view 31  doctor 21  dev 11

@@ -340,3 +340,15 @@ fn guard_detail_is_empty_without_shapes_and_subagent_denials() {
 fn variants_count_is_one_phrase() {
     assert_eq!(variants(&summary()), "up with variant 6");
 }
+
+#[test]
+fn variants_come_after_the_note_about_what_the_guard_does_not_see() {
+    let out = text(&ReportView::Report(report()), &request(), 120);
+    let at = |needle: &str| out.find(needle).unwrap_or(usize::MAX);
+    let (denials, note, variants) = (
+        at("guard denials"),
+        at("a start outside timeshare that the guard does not recognise is not counted"),
+        at("up with variant 6"),
+    );
+    assert!(denials < note && note < variants, "{out}");
+}

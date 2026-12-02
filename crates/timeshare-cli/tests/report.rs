@@ -297,8 +297,8 @@ fn report_divides_the_commands_of_agents_a_human_and_old_days() -> TestResult {
             "  commands   up 12  ls 6  leave 2   (mcp 80%, cli 20%)",
             "  sessions   in timeshare projects 44   called up 14   up calls in subagents 9",
             "  guard denials  9  (direct 3  script 4  wrapper 1  dll 1; in subagents 8)",
-            "  variants   up with variant 6",
             "  a start outside timeshare that the guard does not recognise is not counted",
+            "  variants   up with variant 6",
         ]
     );
     assert_eq!(
@@ -363,8 +363,8 @@ fn report_without_commands_says_none_and_leaves_out_the_old_block() -> TestResul
             "  commands   none",
             "  sessions   in timeshare projects 0   called up 0   up calls in subagents 0",
             "  guard denials  0",
-            "  variants   up with variant 0",
             "  a start outside timeshare that the guard does not recognise is not counted",
+            "  variants   up with variant 0",
         ]
     );
     assert_eq!(section(&text, "You")?, ["  commands   none"]);

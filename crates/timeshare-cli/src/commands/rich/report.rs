@@ -23,8 +23,8 @@ const NARROW_VALUE: usize = 24;
 /// A value in a section: its label and the line that shows it.
 type Fact = (&'static str, Line);
 
-/// A section: its title, its values and a dim note under them.
-type Section = (&'static str, Vec<Fact>, Option<&'static str>);
+/// A section: its title, its values, a dim note under them and the values that follow the note.
+type Section = (&'static str, Vec<Fact>, Option<&'static str>, Vec<Fact>);
 
 fn value(text: impl Into<String>) -> Line {
     tone(Tone::Bold, text)
@@ -74,19 +74,41 @@ fn footer(block: &mut Block, data_dir: &Path) {
     block.wrapped(dim("Turn off: [telemetry] enabled = false"), 10);
 }
 
+fn fact_rows(block: &mut Block, facts: Vec<Fact>, keys: usize, narrow: bool, room: usize) {
+    for (label, line) in facts {
+        if !narrow {
+            let row = Line::new()
+                .text(Tone::Dim, format!("{label:<keys$}"))
+                .text(Tone::Plain, "  ")
+                .append(line);
+            block.wrapped_in(2, row, keys + 2);
+            continue;
+        }
+        let own = label.chars().count() + 2 + line.width();
+        if own + 2 <= room {
+            let row = dim(label).text(Tone::Plain, "  ").append(line);
+            block.wrapped_in(2, row, 0);
+        } else {
+            block.line(indented(2, dim(label)));
+            block.wrapped_in(4, line, 0);
+        }
+    }
+}
+
 fn report(block: &mut Block, r: &Report, req: &ReportRequest, room: usize) {
     head(block, r, req);
     let one_project = req.project.is_some();
     let mut sections: Vec<Section> = vec![
-        ("Sharing", sharing(&r.total), None),
-        ("Savings (estimated)", savings(&r.total), None),
-        ("Processes", processes(&r.total), None),
+        ("Sharing", sharing(&r.total), None, Vec::new()),
+        ("Savings (estimated)", savings(&r.total), None, Vec::new()),
+        ("Processes", processes(&r.total), None, Vec::new()),
         (
             "Agents",
             agents(&r.total, one_project),
             (!one_project).then_some(GUARD_BLIND_SPOT),
+            after_the_note(&r.total),
         ),
-        ("You", you(&r.total, one_project), None),
+        ("You", you(&r.total, one_project), None, Vec::new()),
     ];
     if !one_project && !r.total.unclassified_commands.is_empty() {
         sections.push((
@@ -96,42 +118,28 @@ fn report(block: &mut Block, r: &Report, req: &ReportRequest, room: usize) {
                 plain(command_list(&r.total.unclassified_commands)),
             )],
             None,
+            Vec::new(),
         ));
     }
-    sections.push(("Errors", errors(&r.total, one_project), None));
-    sections.push(("Housekeeping", housekeeping(&r.total), None));
-    for (title, facts, note) in sections {
+    sections.push(("Errors", errors(&r.total, one_project), None, Vec::new()));
+    sections.push(("Housekeeping", housekeeping(&r.total), None, Vec::new()));
+    for (title, facts, note, after) in sections {
         block.gap();
         block.line(section(title));
         let keys = facts
             .iter()
+            .chain(&after)
             .map(|(label, _)| label.chars().count())
             .max()
             .unwrap_or(0);
         // In a narrow terminal the labels would leave no room for a value: a row that fits
         // stays on one line with its own label, and one that does not puts the value under.
         let narrow = room.saturating_sub(2 + keys + 2) < NARROW_VALUE;
-        for (label, line) in facts {
-            if !narrow {
-                let row = Line::new()
-                    .text(Tone::Dim, format!("{label:<keys$}"))
-                    .text(Tone::Plain, "  ")
-                    .append(line);
-                block.wrapped_in(2, row, keys + 2);
-                continue;
-            }
-            let own = label.chars().count() + 2 + line.width();
-            if own + 2 <= room {
-                let row = dim(label).text(Tone::Plain, "  ").append(line);
-                block.wrapped_in(2, row, 0);
-            } else {
-                block.line(indented(2, dim(label)));
-                block.wrapped_in(4, line, 0);
-            }
-        }
+        fact_rows(block, facts, keys, narrow, room);
         if let Some(note) = note {
             block.wrapped_in(2, dim(note), 0);
         }
+        fact_rows(block, after, keys, narrow, room);
     }
     block.gap();
     block.line(section("Projects"));
@@ -228,7 +236,6 @@ fn agents(t: &Summary, one_project: bool) -> Vec<Fact> {
             ("commands", none()),
             ("sessions", none()),
             ("guard denials", none()),
-            ("variants", plain(variants(t))),
         ];
     }
     vec![
@@ -238,8 +245,12 @@ fn agents(t: &Summary, one_project: bool) -> Vec<Fact> {
             "guard denials",
             value(t.guard_denials.to_string()).text(Tone::Dim, guard_detail(t)),
         ),
-        ("variants", plain(variants(t))),
     ]
+}
+
+/// The `variants` row sits under the note about what the guard does not see.
+fn after_the_note(t: &Summary) -> Vec<Fact> {
+    vec![("variants", plain(variants(t)))]
 }
 
 fn you(t: &Summary, one_project: bool) -> Vec<Fact> {
