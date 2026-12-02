@@ -8,7 +8,6 @@ use crate::term::table::{home_path, mark};
 use crate::term::{Line, Tone};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
-use timeshare_app::usecases::leave::NOT_STOPPED;
 use timeshare_domain::time::{Timestamp, duration_text};
 
 /// `leave`: what was left, what stops, what stays up and why, what lingers, and the warnings.
@@ -27,11 +26,9 @@ pub(crate) fn leave(v: &LeaveView, now: Timestamp) -> Block {
     }
     for kept in &v.kept {
         block.wrapped(marked(mark::pending(), bold(&kept.instance)), 2);
-        let why = kept.holders.join(", ");
-        let note = if why.starts_with(NOT_STOPPED) {
-            why
-        } else {
-            format!("held by {why}")
+        let note = match &kept.reason {
+            Some(reason) => format!("not stopped: {reason}"),
+            None => format!("held by {}", kept.holders.join(", ")),
         };
         note_row(&mut block, 4, &note);
     }

@@ -491,7 +491,7 @@ until (milliseconds since the epoch); to free the port and the process now, call
 with now. With now: true, each instance that this call leaves \
 and that nobody else holds stops at once, and its port is free. Use it before a command \
 that starts its own servers in this checkout. data.stopped lists the ids that stop, and \
-data.kept the left instances that stay up, with the labels of their holders. variant \
+data.kept the left instances that stay up: holders has the labels of their live holders, and reason says why an instance did not stop when no live holder keeps it. variant \
 limits it to the instances in that variant of the services (without it the default \
 instance and every variant instance). code \"usage\": give services or all, not both. \
 Pass cwd when you work outside the session's project dir (e.g. a worktree)."

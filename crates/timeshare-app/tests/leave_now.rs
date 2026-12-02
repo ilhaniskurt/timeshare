@@ -12,7 +12,7 @@ use timeshare_app::ports::process::SignalError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{CallbackLog, FakeSessions, TestResult, World};
-use timeshare_app::usecases::leave::{LeaveReport, Lingering, Target, leave_report};
+use timeshare_app::usecases::leave::{Kept, LeaveReport, Lingering, Target, leave_report};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::ids::{Generation, InstanceId, ProjectId, VariantName};
 use timeshare_domain::instance::{Instance, InstanceState, StopReason};
@@ -99,7 +99,11 @@ fn leave_now_keeps_an_instance_that_another_session_holds() -> TestResult {
     assert_eq!(report.stopped, Vec::<InstanceId>::new());
     assert_eq!(
         report.kept,
-        vec![(inst.id.clone(), vec!["other".to_owned()])]
+        vec![Kept {
+            id: inst.id.clone(),
+            holders: vec!["other".to_owned()],
+            reason: None,
+        }]
     );
     assert_eq!(report.lingering, vec![]);
     assert_eq!(world.stored(&inst.id)?.state, InstanceState::Ready);
@@ -143,7 +147,11 @@ fn leave_now_after_a_join_in_between_keeps_it() -> TestResult {
     assert_eq!(report.stopped, Vec::<InstanceId>::new());
     assert_eq!(
         report.kept,
-        vec![(inst.id.clone(), vec!["late".to_owned()])]
+        vec![Kept {
+            id: inst.id.clone(),
+            holders: vec!["late".to_owned()],
+            reason: None,
+        }]
     );
     assert_eq!(world.stored(&inst.id)?.state, InstanceState::Ready);
     assert_eq!(world.store().pending_request(&inst.id), None);
@@ -381,12 +389,14 @@ fn leave_now_names_an_instance_that_cannot_stop_yet_and_does_not_fail() -> TestR
     assert_eq!(report.left.len(), 2);
     assert_eq!(report.stopped, vec![fine.id]);
     assert_eq!(report.kept.len(), 1);
-    assert_eq!(report.kept[0].0, stuck.id);
-    let reason = report.kept[0].1.join(" ");
+    assert_eq!(report.kept[0].id, stuck.id);
+    assert_eq!(report.kept[0].holders, Vec::<String>::new());
+    let reason = report.kept[0].reason.clone().ok_or("no reason")?;
     assert!(
-        reason.contains("not stopped") && reason.contains("doctor"),
+        reason.contains(&stuck.id.0) && reason.contains("doctor"),
         "{reason}"
     );
+    assert!(!reason.starts_with("not stopped"), "{reason}");
     assert!(
         report.warnings.iter().any(|w| w.starts_with(&stuck.id.0)),
         "{:?}",

@@ -85,7 +85,7 @@ Other sessions, and the user, depend on the instances you see.
     `leave` with `now: true`) for the services of this checkout, or point the test at the
     timeshare URL that `up` printed. With `--now`, each instance that this call leaves and
     that nobody else holds stops at once and its port is free (`data.stopped`); an instance
-    that another session holds keeps running and is listed in `data.kept`. It never stops an
+    that another session holds keeps running and is listed in `data.kept` (its `holders`; an instance that could not stop has a `reason` instead). It never stops an
     instance you did not hold. Without `--now`, an instance that an agent started lingers 2
     minutes by default (10 minutes when a person started it), unless the service sets its own
     `linger`.

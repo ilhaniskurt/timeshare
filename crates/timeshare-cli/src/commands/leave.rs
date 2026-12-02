@@ -15,8 +15,8 @@ pub(crate) struct LeaveView {
     pub(super) left: Vec<String>,
     /// With `now`: the instances that stop.
     pub(super) stopped: Vec<String>,
-    /// With `now`: the instances that stay up, with the labels of the live holders (or the
-    /// reason that an instance did not stop).
+    /// With `now`: the instances that stay up, with the labels of the live holders or the
+    /// reason that an instance did not stop.
     pub(super) kept: Vec<KeptView>,
     /// Without `now`: the instances that wait out their linger.
     pub(super) lingering: Vec<LingeringView>,
@@ -27,7 +27,11 @@ pub(crate) struct LeaveView {
 #[derive(Serialize)]
 pub(crate) struct KeptView {
     pub(super) instance: String,
+    /// The labels of the live holders that keep it up.
     pub(super) holders: Vec<String>,
+    /// Why it did not stop, when no live holder is the reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -46,9 +50,10 @@ impl From<LeaveReport> for LeaveView {
             kept: r
                 .kept
                 .into_iter()
-                .map(|(id, holders)| KeptView {
-                    instance: id.0,
-                    holders,
+                .map(|k| KeptView {
+                    instance: k.id.0,
+                    holders: k.holders,
+                    reason: k.reason,
                 })
                 .collect(),
             lingering: r

@@ -1,6 +1,7 @@
 use super::*;
 use crate::commands::leave::{KeptView, LingeringView};
 use crate::commands::rich::support::{assert_fits, look};
+use timeshare_app::testing::TestResult;
 
 fn render(block: &Block, columns: usize) -> String {
     block.render(&look(columns))
@@ -33,6 +34,7 @@ fn leave_now_shows_what_stops_and_who_keeps_the_rest_up() {
     v.kept = vec![KeptView {
         instance: "demo.web.1.0".into(),
         holders: vec!["s-ab12".into(), "alice".into()],
+        reason: None,
     }];
     let out = render(&leave(&v, NOW), 80);
     let rows: Vec<&str> = out.lines().collect();
@@ -47,12 +49,40 @@ fn leave_now_shows_the_reason_of_an_instance_that_did_not_stop() {
     let mut v = view(&["demo.api.1.0"]);
     v.kept = vec![KeptView {
         instance: "demo.api.1.0".into(),
-        holders: vec![format!("{NOT_STOPPED}demo.api.1.0 is still stopping")],
+        holders: Vec::new(),
+        reason: Some("demo.api.1.0 is still stopping".into()),
     }];
     v.warnings = vec!["demo.api.1.0 is still stopping".into()];
     let out = render(&leave(&v, NOW), 80);
     assert!(out.contains("not stopped: demo.api.1.0 is still stopping"), "{out}");
     assert!(!out.contains("held by"), "{out}");
+}
+
+#[test]
+fn a_kept_entry_has_a_reason_in_json_only_when_the_stop_did_not_happen() -> TestResult {
+    let held = serde_json::to_value(KeptView {
+        instance: "demo.web.1.0".into(),
+        holders: vec!["s-ab12".into()],
+        reason: None,
+    })?;
+    assert_eq!(
+        held,
+        serde_json::json!({"instance": "demo.web.1.0", "holders": ["s-ab12"]})
+    );
+    let stuck = serde_json::to_value(KeptView {
+        instance: "demo.api.1.0".into(),
+        holders: Vec::new(),
+        reason: Some("demo.api.1.0 is still stopping".into()),
+    })?;
+    assert_eq!(
+        stuck,
+        serde_json::json!({
+            "instance": "demo.api.1.0",
+            "holders": [],
+            "reason": "demo.api.1.0 is still stopping"
+        })
+    );
+    Ok(())
 }
 
 #[test]
@@ -75,6 +105,7 @@ fn leave_rows_fit_a_narrow_terminal() {
     v.kept = vec![KeptView {
         instance: "demo.web.1.0".into(),
         holders: vec!["a-long-session-label".into(), "another-long-label".into()],
+        reason: None,
     }];
     v.lingering = vec![LingeringView {
         instance: "demo.worker.1.0".into(),

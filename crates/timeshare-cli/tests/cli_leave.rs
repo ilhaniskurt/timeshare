@@ -122,6 +122,10 @@ fn leave_now_keeps_an_instance_that_another_session_holds() -> TestResult {
     assert_eq!(data["lingering"], serde_json::json!([]));
     let kept = &data["kept"][0];
     assert_eq!(kept["instance"], api.id.0.as_str(), "{data}");
+    assert!(
+        kept.get("reason").is_none(),
+        "a live holder is no reason: {data}"
+    );
     let holders = kept["holders"].as_array().ok_or("no holders list")?;
     assert_eq!(holders.len(), 1, "{data}");
     assert!(

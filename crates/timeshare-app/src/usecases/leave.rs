@@ -37,9 +37,15 @@ pub enum Target {
     ProjectId(ProjectId),
 }
 
-/// Starts the label that `kept` gives for an instance that `now` could not stop; the
-/// reason follows. Any other label names a live holder.
-pub const NOT_STOPPED: &str = "not stopped: ";
+/// A left instance that `now` did not stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub id: InstanceId,
+    /// The labels of the live holders that keep it up.
+    pub holders: Vec<String>,
+    /// Why the stop did not happen, when no live holder is the reason.
+    pub reason: Option<String>,
+}
 
 /// An instance that the call left, that no live holder uses, and that waits out its linger.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +66,7 @@ pub struct LeaveReport {
     pub stopped: Vec<InstanceId>,
     /// With `now`: left instances that stay up, with the labels of the live holders, or
     /// with the reason when the stop did not happen.
-    pub kept: Vec<(InstanceId, Vec<String>)>,
+    pub kept: Vec<Kept>,
     /// Without `now`: left instances with no live holder that linger.
     pub lingering: Vec<Lingering>,
     /// Problems that did not fail the call, such as a supervisor that could not be notified.
@@ -276,13 +282,17 @@ fn stop_unheld(
         .into_iter()
         .map(|(target, lines)| {
             let live = lines.into_iter().filter(|l| l.liveness == Liveness::Live);
-            (target.instance, live.map(|l| l.label).collect())
+            Kept {
+                id: target.instance,
+                holders: live.map(|l| l.label).collect(),
+                reason: None,
+            }
         })
         .collect();
     report.warnings = down.warnings;
     for target in targets {
         let id = target.instance;
-        let settled = report.stopped.contains(&id) || report.kept.iter().any(|(k, _)| *k == id);
+        let settled = report.stopped.contains(&id) || report.kept.iter().any(|k| k.id == id);
         if settled {
             continue;
         }
@@ -297,9 +307,11 @@ fn stop_unheld(
             // Gone since the claim was removed: nothing is left to stop.
             (None, None) => continue,
         };
-        report
-            .kept
-            .push((id, vec![format!("{NOT_STOPPED}{reason}")]));
+        report.kept.push(Kept {
+            id,
+            holders: Vec::new(),
+            reason: Some(reason),
+        });
     }
 }
 
