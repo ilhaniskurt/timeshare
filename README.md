@@ -179,6 +179,42 @@ In the report, each `up` attempt for a service counts as one resolution, so a mi
 followed by a `--here` retry counts twice. An `up` by a session that already holds the
 instance shows as "repeat ups" and is left out of the share rate.
 
+The report tells who ran the commands. `Agents` counts the commands of agents (MCP and
+CLI, with the share of each), the sessions that started in a timeshare project, how many
+of them called `up`, the `up` calls made inside subagents, and the guard denials by shape.
+`You` counts the commands that a person typed in a terminal. Days that were recorded
+before the caller was kept (before 0.1.3) show as one block, `Before 0.1.3`, and only
+while such days are in the period. The `Errors` section has no caller kind. A start
+outside timeshare that the guard does not recognise is not counted. Example:
+
+```text
+Agents
+  commands   up 12  ls 6  leave 5   (mcp 80%, cli 20%)
+  sessions   in timeshare projects 44   called up 14   up calls in subagents 9
+  guard denials  9  (direct 3  script 4  wrapper 1  dll 1; in subagents 8)
+  a start outside timeshare that the guard does not recognise is not counted
+
+You
+  commands   view 31  doctor 21  dev 11
+
+Before 0.1.3 (caller not recorded)
+  commands   ls 58  view 31
+
+Errors
+  errors     config_error 7  internal 1
+```
+
+`report --json` has, in `data.total` and in each project, the fields `agent_commands`,
+`human_commands` and `unclassified_commands` (lists of `[name, count]`, most first),
+`agent_mcp_share` (MCP commands over all agent commands, 0 when there are none),
+`sessions_called_up`, `subagent_ups`, `guard_denied_by_shape` (`[shape, count]`, only
+shapes with a denial) and `guard_denied_subagent`. The older fields stay: `commands`,
+`commands_cli` and `commands_mcp` count every command of every caller, old days included;
+`sessions_agent` counts session starts in a timeshare project; `sessions_human` is always
+0; `mcp_share` is `agent_mcp_share` once any command has a recorded caller, else the MCP
+share of all commands. An MCP `up` from a client that is not Claude Code can count as an
+agent command while `up.by.human` counts its resolution.
+
 ## Commands
 
 | Command | What it does |

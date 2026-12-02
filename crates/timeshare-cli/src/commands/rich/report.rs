@@ -4,8 +4,9 @@
 
 use super::{bold, dim, indented, plain, tone, warn_rows};
 use crate::commands::report::{
-    LOCAL_ONLY, NOT_PER_PROJECT, approx, commands, count, duration, megabytes, or_dash, pairs,
-    percent, why_not_joined,
+    BEFORE_TITLE, GUARD_BLIND_SPOT, LOCAL_ONLY, NOT_PER_PROJECT, agent_commands, approx,
+    command_list, count, duration, guard_detail, megabytes, or_dash, pairs, percent, sessions,
+    why_not_joined,
 };
 use crate::term::block::{Block, INDENT};
 use crate::term::look::Look;
@@ -21,6 +22,9 @@ const NARROW_VALUE: usize = 24;
 
 /// A value in a section: its label and the line that shows it.
 type Fact = (&'static str, Line);
+
+/// A section: its title, its values and a dim note under them.
+type Section = (&'static str, Vec<Fact>, Option<&'static str>);
 
 fn value(text: impl Into<String>) -> Line {
     tone(Tone::Bold, text)
@@ -72,14 +76,31 @@ fn footer(block: &mut Block, data_dir: &Path) {
 
 fn report(block: &mut Block, r: &Report, req: &ReportRequest, room: usize) {
     head(block, r, req);
-    let sections: Vec<(&str, Vec<Fact>)> = vec![
-        ("Sharing", sharing(&r.total)),
-        ("Savings (estimated)", savings(&r.total)),
-        ("Processes", processes(&r.total)),
-        ("Agent behaviour", agents(&r.total, req.project.is_some())),
-        ("Housekeeping", housekeeping(&r.total)),
+    let one_project = req.project.is_some();
+    let mut sections: Vec<Section> = vec![
+        ("Sharing", sharing(&r.total), None),
+        ("Savings (estimated)", savings(&r.total), None),
+        ("Processes", processes(&r.total), None),
+        (
+            "Agents",
+            agents(&r.total, one_project),
+            (!one_project).then_some(GUARD_BLIND_SPOT),
+        ),
+        ("You", you(&r.total, one_project), None),
     ];
-    for (title, facts) in sections {
+    if !one_project && !r.total.unclassified_commands.is_empty() {
+        sections.push((
+            BEFORE_TITLE,
+            vec![(
+                "commands",
+                plain(command_list(&r.total.unclassified_commands)),
+            )],
+            None,
+        ));
+    }
+    sections.push(("Errors", errors(&r.total, one_project), None));
+    sections.push(("Housekeeping", housekeeping(&r.total), None));
+    for (title, facts, note) in sections {
         block.gap();
         block.line(section(title));
         let keys = facts
@@ -107,6 +128,9 @@ fn report(block: &mut Block, r: &Report, req: &ReportRequest, room: usize) {
                 block.line(indented(2, dim(label)));
                 block.wrapped_in(4, line, 0);
             }
+        }
+        if let Some(note) = note {
+            block.wrapped_in(2, dim(note), 0);
         }
     }
     block.gap();
@@ -204,25 +228,35 @@ fn agents(t: &Summary, one_project: bool) -> Vec<Fact> {
             ("commands", none()),
             ("sessions", none()),
             ("guard denials", none()),
-            ("errors", none()),
         ];
     }
     vec![
-        ("commands", plain(commands(t))),
-        (
-            "sessions",
-            plain(format!(
-                "agent {}  human {}",
-                t.sessions_agent, t.sessions_human
-            )),
-        ),
+        ("commands", plain(agent_commands(t))),
+        ("sessions", plain(sessions(t))),
         (
             "guard denials",
-            value(t.guard_denials.to_string())
-                .text(Tone::Dim, " (agents tried to start a dev script directly)"),
+            value(t.guard_denials.to_string()).text(Tone::Dim, guard_detail(t)),
         ),
-        ("errors", plain(pairs(&t.errors, "  ", usize::MAX))),
     ]
+}
+
+fn you(t: &Summary, one_project: bool) -> Vec<Fact> {
+    let commands = if one_project {
+        dim(NOT_PER_PROJECT)
+    } else {
+        plain(command_list(&t.human_commands))
+    };
+    vec![("commands", commands)]
+}
+
+/// Errors have no caller kind, so they are not part of `Agents` or `You`.
+fn errors(t: &Summary, one_project: bool) -> Vec<Fact> {
+    let errors = if one_project {
+        dim(NOT_PER_PROJECT)
+    } else {
+        plain(pairs(&t.errors, "  ", usize::MAX))
+    };
+    vec![("errors", errors)]
 }
 
 fn housekeeping(t: &Summary) -> Vec<Fact> {

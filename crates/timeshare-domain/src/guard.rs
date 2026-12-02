@@ -25,6 +25,15 @@ pub enum GuardShape {
 }
 
 impl GuardShape {
+    /// Every shape, in the order of the enum.
+    pub const ALL: [Self; 5] = [
+        Self::Direct,
+        Self::Script,
+        Self::Wrapper,
+        Self::Dll,
+        Self::Binary,
+    ];
+
     /// The name of the shape in the telemetry counters.
     pub const fn name(self) -> &'static str {
         match self {
@@ -463,6 +472,21 @@ mod tests {
 
     fn exact(s: &str) -> TokenPattern {
         TokenPattern::Exact(s.into())
+    }
+
+    #[test]
+    fn all_lists_every_shape_in_the_order_of_the_enum() {
+        // An exhaustive match: a new variant does not compile until it gets an index here.
+        let index = |shape: GuardShape| match shape {
+            GuardShape::Direct => 0,
+            GuardShape::Script => 1,
+            GuardShape::Wrapper => 2,
+            GuardShape::Dll => 3,
+            GuardShape::Binary => 4,
+        };
+        for (i, shape) in GuardShape::ALL.into_iter().enumerate() {
+            assert_eq!(index(shape), i);
+        }
     }
 
     fn any(items: &[&str]) -> TokenPattern {

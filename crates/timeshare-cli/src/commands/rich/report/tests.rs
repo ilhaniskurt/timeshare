@@ -1,6 +1,7 @@
 use super::*;
 use crate::commands::report::{
-    approx, commands, duration, megabytes, pairs, percent, why_not_joined,
+    agent_commands, approx, command_list, duration, guard_detail, megabytes, pairs, percent,
+    sessions, why_not_joined,
 };
 use crate::commands::rich::support::{WIDTHS, assert_fits, column_of, look};
 use std::path::PathBuf;
@@ -45,10 +46,18 @@ fn summary() -> Summary {
         reaped_orphans: 3,
         guard_denials: 9,
         sessions_agent: 40,
-        sessions_human: 7,
-        commands: vec![("up".into(), 120), ("ls".into(), 30)],
+        sessions_human: 0,
+        sessions_called_up: 14,
+        subagent_ups: 9,
+        guard_denied_by_shape: vec![("direct".into(), 3), ("script".into(), 6)],
+        guard_denied_subagent: 8,
+        commands: vec![("up".into(), 120), ("ls".into(), 30), ("view".into(), 31)],
         commands_mcp: 100,
-        commands_cli: 50,
+        commands_cli: 81,
+        agent_commands: vec![("up".into(), 120), ("ls".into(), 30)],
+        agent_mcp_share: 0.66,
+        human_commands: vec![("view".into(), 31)],
+        unclassified_commands: vec![("old".into(), 5)],
         mcp_share: Some(0.66),
         errors: vec![("mismatch".into(), 6)],
         raw: Tally::default(),
@@ -89,7 +98,7 @@ fn text(view: &ReportView, req: &ReportRequest, columns: usize) -> String {
 }
 
 #[test]
-fn it_has_a_heading_five_sections_the_projects_and_a_footer() {
+fn it_has_a_heading_the_sections_the_projects_and_a_footer() {
     let out = text(&ReportView::Report(report()), &request(), 100);
     let heads: Vec<&str> = out
         .lines()
@@ -99,7 +108,10 @@ fn it_has_a_heading_five_sections_the_projects_and_a_footer() {
         "Sharing",
         "Savings (estimated)",
         "Processes",
-        "Agent behaviour",
+        "Agents",
+        "You",
+        "Before 0.1.3 (caller not recorded)",
+        "Errors",
         "Housekeeping",
         "Projects",
     ] {
@@ -108,6 +120,7 @@ fn it_has_a_heading_five_sections_the_projects_and_a_footer() {
             "{head}: {out}"
         );
     }
+    assert!(!out.contains("Agent behaviour"), "{out}");
     assert!(out.starts_with("  timeshare report  since "), "{out}");
     assert!(out.contains("2 projects"), "{out}");
     assert!(
@@ -145,9 +158,12 @@ fn every_fact_of_the_plain_text_is_there() {
         megabytes(s.peak_process_rss_p50_mb),
         megabytes(s.peak_process_rss_p90_mb),
         approx(s.cpu_total_ms),
-        commands(&s),
-        format!("agent {}  human {}", s.sessions_agent, s.sessions_human),
+        agent_commands(&s),
+        command_list(&s.human_commands),
+        command_list(&s.unclassified_commands),
+        sessions(&s),
         s.guard_denials.to_string(),
+        guard_detail(&s),
         pairs(&s.errors, "  ", usize::MAX),
         "/var/state/timeshare/telemetry".to_owned(),
     ];
@@ -179,7 +195,41 @@ fn one_project_says_the_agent_numbers_are_not_per_project() {
     };
     let out = text(&ReportView::Report(report()), &req, 100);
     assert!(out.contains(", project rota"), "{out}");
-    assert_eq!(out.matches("not tracked per project").count(), 4, "{out}");
+    // Agents: commands, sessions, guard denials; You: commands; Errors: errors.
+    assert_eq!(out.matches("not tracked per project").count(), 5, "{out}");
+    assert!(!out.contains("Before 0.1.3"), "{out}");
+}
+
+#[test]
+fn the_errors_are_a_section_after_you_and_the_old_block_shows_only_when_there_is_one() {
+    let out = text(&ReportView::Report(report()), &request(), 120);
+    let at = |needle: &str| out.find(needle).unwrap_or(usize::MAX);
+    let (agents, you, before, errors, housekeeping) = (
+        at("  Agents\n"),
+        at("  You\n"),
+        at("  Before 0.1.3"),
+        at("  Errors\n"),
+        at("  Housekeeping\n"),
+    );
+    assert!(
+        agents < you && you < before && before < errors && errors < housekeeping,
+        "{out}"
+    );
+    assert!(out.find("mismatch 6").is_some_and(|i| i > errors), "{out}");
+    assert!(
+        out.contains("a start outside timeshare that the guard does not recognise is not counted"),
+        "{out}"
+    );
+    let mut r = report();
+    r.total.unclassified_commands.clear();
+    r.total.agent_commands.clear();
+    r.total.human_commands.clear();
+    r.total.guard_denials = 0;
+    r.total.guard_denied_by_shape.clear();
+    let out = text(&ReportView::Report(r), &request(), 120);
+    assert!(!out.contains("Before 0.1.3"), "{out}");
+    assert_eq!(out.matches("commands").count(), 2, "{out}");
+    assert!(!out.contains("(mcp"), "{out}");
 }
 
 #[test]
@@ -265,9 +315,10 @@ fn a_narrow_terminal_keeps_a_label_with_its_value_and_wide_values_under_their_la
         flat.contains("no instance 24 fingerprint differed 6 (deps 3) capacity 2"),
         "{out}"
     );
-    // No value is cut into pieces of a few letters.
+    // No value is cut into pieces of a few letters; `You` is a title.
     assert!(
         !rows.iter().any(|r| !r.trim().is_empty()
+            && *r != "  You"
             && r.trim().len() < 4
             && r.trim().chars().all(char::is_alphabetic)),
         "{out}"

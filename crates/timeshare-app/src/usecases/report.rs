@@ -6,6 +6,7 @@ use crate::ports::telemetry::PeriodKey;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use timeshare_domain::guard::GuardShape;
 use timeshare_domain::telemetry::{DAY_FILE_DAYS, Day, Since, Tallies, Tally, metric};
 use timeshare_domain::time::Timestamp;
 
@@ -106,13 +107,30 @@ pub struct Summary {
     pub reaped_dead: u64,
     pub reaped_orphans: u64,
     pub guard_denials: u64,
+    /// Session starts in a timeshare project.
     pub sessions_agent: u64,
+    /// Kept for the JSON contract; always 0.
     pub sessions_human: u64,
-    /// Commands over both channels, most first.
+    /// Agent sessions that called `up`.
+    pub sessions_called_up: u64,
+    /// `up` calls made inside subagents.
+    pub subagent_ups: u64,
+    /// Guard denials by shape, in the order of `GuardShape`; shapes with no denial are left out.
+    pub guard_denied_by_shape: Vec<(String, u64)>,
+    pub guard_denied_subagent: u64,
+    /// Commands of all channels and callers, old counters included, most first.
     pub commands: Vec<(String, u64)>,
     pub commands_mcp: u64,
     pub commands_cli: u64,
-    /// MCP commands over all commands.
+    /// Commands of agents, cli and mcp summed by name, most first.
+    pub agent_commands: Vec<(String, u64)>,
+    /// MCP commands over all commands of agents; 0 when agents ran none.
+    pub agent_mcp_share: f64,
+    /// Commands of a human in a terminal, most first.
+    pub human_commands: Vec<(String, u64)>,
+    /// Commands of days before the caller was recorded, most first.
+    pub unclassified_commands: Vec<(String, u64)>,
+    /// The agent share when a counter has a caller kind; else MCP commands over all commands.
     pub mcp_share: Option<f64>,
     /// Errors by code, most first.
     pub errors: Vec<(String, u64)>,
@@ -130,6 +148,22 @@ const RESOLUTIONS: [&str; 9] = [
     metric::UP_FORCED_HERE,
     metric::UP_REFUSED_CAPACITY_SERVICE,
     metric::UP_REFUSED_CAPACITY_GLOBAL,
+];
+
+const JOINS: [&str; 3] = [
+    metric::UP_JOINED,
+    metric::UP_JOINED_DESPITE,
+    metric::UP_JOINED_LINGERING,
+];
+const CAPACITY_REFUSALS: [&str; 2] = [
+    metric::UP_REFUSED_CAPACITY_SERVICE,
+    metric::UP_REFUSED_CAPACITY_GLOBAL,
+];
+/// Counters of an instance that started: cold starts, forced starts here and relaunches.
+const STARTS: [&str; 3] = [
+    metric::UP_STARTED_COLD,
+    metric::UP_FORCED_HERE,
+    metric::UP_RESTARTED_CRASHED,
 ];
 
 #[expect(
@@ -170,15 +204,15 @@ const CLI_PREFIXES: [&str; 3] = [
     metric::CMD_AGENT_CLI_PREFIX,
     metric::CMD_HUMAN_CLI_PREFIX,
 ];
+const AGENT_PREFIXES: [&str; 2] = [metric::CMD_AGENT_MCP_PREFIX, metric::CMD_AGENT_CLI_PREFIX];
+const HUMAN_PREFIXES: [&str; 1] = [metric::CMD_HUMAN_CLI_PREFIX];
+/// Counters of days before the caller was recorded.
+const UNCLASSIFIED_PREFIXES: [&str; 2] = [metric::CMD_MCP_PREFIX, metric::CMD_CLI_PREFIX];
 
-/// Commands over both channels, most first.
-fn commands_by_name(t: &Tally) -> Vec<(String, u64)> {
+/// The commands under `prefixes`, summed by name, most first.
+fn commands_by_name(t: &Tally, prefixes: &[&str]) -> Vec<(String, u64)> {
     let mut commands: BTreeMap<String, u64> = BTreeMap::new();
-    for (name, n) in MCP_PREFIXES
-        .into_iter()
-        .chain(CLI_PREFIXES)
-        .flat_map(|prefix| with_prefix(t, prefix))
-    {
+    for (name, n) in prefixes.iter().flat_map(|prefix| with_prefix(t, prefix)) {
         *commands.entry(name).or_default() += n;
     }
     let mut commands: Vec<(String, u64)> = commands.into_iter().collect();
@@ -186,24 +220,73 @@ fn commands_by_name(t: &Tally) -> Vec<(String, u64)> {
     commands
 }
 
+/// Denials by shape, in the order of the enum. `guard.denied.subagent` is not a shape.
+fn guard_denied_by_shape(t: &Tally) -> Vec<(String, u64)> {
+    GuardShape::ALL
+        .into_iter()
+        .map(|shape| {
+            let name = shape.name();
+            (
+                name.to_owned(),
+                t.get(&format!("{}{name}", metric::GUARD_DENIED_SHAPE_PREFIX)),
+            )
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+/// The command counters of a tally, divided by caller.
+struct Commands {
+    all: Vec<(String, u64)>,
+    mcp: u64,
+    cli: u64,
+    agent: Vec<(String, u64)>,
+    agent_mcp_share: f64,
+    human: Vec<(String, u64)>,
+    unclassified: Vec<(String, u64)>,
+    mcp_share: Option<f64>,
+}
+
+impl Commands {
+    fn of(t: &Tally) -> Self {
+        let total =
+            |prefixes: &[&str]| -> u64 { prefixes.iter().map(|p| prefix_total(t, p)).sum() };
+        let (mcp, cli) = (total(&MCP_PREFIXES), total(&CLI_PREFIXES));
+        let agent_mcp_share = rate(
+            prefix_total(t, metric::CMD_AGENT_MCP_PREFIX),
+            total(&AGENT_PREFIXES),
+        )
+        .unwrap_or(0.0);
+        let has_caller_kind = AGENT_PREFIXES
+            .iter()
+            .chain(&HUMAN_PREFIXES)
+            .any(|p| !with_prefix(t, p).is_empty());
+        Self {
+            all: commands_by_name(t, &[&MCP_PREFIXES[..], &CLI_PREFIXES[..]].concat()),
+            mcp,
+            cli,
+            agent: commands_by_name(t, &AGENT_PREFIXES),
+            agent_mcp_share,
+            human: commands_by_name(t, &HUMAN_PREFIXES),
+            unclassified: commands_by_name(t, &UNCLASSIFIED_PREFIXES),
+            mcp_share: if has_caller_kind {
+                Some(agent_mcp_share)
+            } else {
+                rate(mcp, mcp + cli)
+            },
+        }
+    }
+}
+
 fn summarize(t: &Tally) -> Summary {
     let resolutions = sum(t, &RESOLUTIONS);
-    let joined = sum(
-        t,
-        &[
-            metric::UP_JOINED,
-            metric::UP_JOINED_DESPITE,
-            metric::UP_JOINED_LINGERING,
-        ],
-    );
+    let joined = sum(t, &JOINS);
     let cold = t.get(metric::UP_STARTED_COLD);
     let unresolved = t.get(metric::UP_UNRESOLVED);
     let forced_here = t.get(metric::UP_FORCED_HERE);
     let readiness_failures: u64 = prefix_total(t, metric::READY_FAIL_PREFIX);
 
-    let commands = commands_by_name(t);
-    let commands_mcp: u64 = MCP_PREFIXES.iter().map(|p| prefix_total(t, p)).sum();
-    let commands_cli: u64 = CLI_PREFIXES.iter().map(|p| prefix_total(t, p)).sum();
+    let c = Commands::of(t);
 
     Summary {
         resolutions,
@@ -217,13 +300,7 @@ fn summarize(t: &Tally) -> Summary {
         forced_here,
         forced_here_rate: rate(forced_here, resolutions),
         restarted_crashed: t.get(metric::UP_RESTARTED_CRASHED),
-        refused_capacity: sum(
-            t,
-            &[
-                metric::UP_REFUSED_CAPACITY_SERVICE,
-                metric::UP_REFUSED_CAPACITY_GLOBAL,
-            ],
-        ),
+        refused_capacity: sum(t, &CAPACITY_REFUSALS),
         up_by_agent: t.get(metric::UP_BY_AGENT),
         up_by_human: t.get(metric::UP_BY_HUMAN),
         miss_groups: with_prefix(t, metric::MISS_GROUP_PREFIX),
@@ -244,14 +321,7 @@ fn summarize(t: &Tally) -> Summary {
         peak_process_rss_p50_mb: quantile(t, metric::STOP_PEAK_RSS_MB, 0.5),
         peak_process_rss_p90_mb: quantile(t, metric::STOP_PEAK_RSS_MB, 0.9),
         cpu_total_ms: t.counters.get(metric::CPU_TOTAL_MS).copied(),
-        instances: sum(
-            t,
-            &[
-                metric::UP_STARTED_COLD,
-                metric::UP_FORCED_HERE,
-                metric::UP_RESTARTED_CRASHED,
-            ],
-        ),
+        instances: sum(t, &STARTS),
         crashes: t.get(metric::CRASH),
         readiness_failures,
         restarts: t.get(metric::RESTART),
@@ -260,11 +330,19 @@ fn summarize(t: &Tally) -> Summary {
         reaped_orphans: t.get(metric::REAP_ORPHAN),
         guard_denials: t.get(metric::GUARD_DENIED),
         sessions_agent: t.get(metric::SESSIONS_AGENT),
-        sessions_human: t.get(metric::SESSIONS_HUMAN),
-        commands,
-        commands_mcp,
-        commands_cli,
-        mcp_share: rate(commands_mcp, commands_mcp + commands_cli),
+        sessions_human: 0,
+        sessions_called_up: t.get(metric::SESSIONS_AGENT_UP),
+        subagent_ups: t.get(metric::UP_CALLS_SUBAGENT),
+        guard_denied_by_shape: guard_denied_by_shape(t),
+        guard_denied_subagent: t.get(metric::GUARD_DENIED_SUBAGENT),
+        commands: c.all,
+        commands_mcp: c.mcp,
+        commands_cli: c.cli,
+        agent_commands: c.agent,
+        agent_mcp_share: c.agent_mcp_share,
+        human_commands: c.human,
+        unclassified_commands: c.unclassified,
+        mcp_share: c.mcp_share,
         errors: with_prefix(t, metric::ERR_PREFIX),
         raw: t.clone(),
     }

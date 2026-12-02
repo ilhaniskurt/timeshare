@@ -13,6 +13,9 @@ pub(super) const LOCAL_ONLY: &str =
     "Telemetry stays on this machine; timeshare sends nothing off it.";
 /// Commands, errors, sessions and guard denials are recorded without a project.
 pub(super) const NOT_PER_PROJECT: &str = "not tracked per project";
+pub(super) const BEFORE_TITLE: &str = "Before 0.1.3 (caller not recorded)";
+pub(super) const GUARD_BLIND_SPOT: &str =
+    "a start outside timeshare that the guard does not recognise is not counted";
 
 /// Exits 0 for every outcome of a successful read, also when telemetry is off or empty.
 pub(crate) fn run(ctx: &Ctx, since: Option<Since>, project: Option<String>) -> Done {
@@ -61,7 +64,7 @@ fn render(r: &Report, req: &ReportRequest) -> String {
     lines.extend(sharing_lines(t));
     lines.extend(savings_lines(t));
     lines.extend(process_lines(t));
-    lines.extend(agent_lines(t, req.project.is_some()));
+    lines.extend(caller_lines(t, req.project.is_some()));
     lines.extend(housekeeping_lines(t));
     lines.extend(project_lines(r));
     lines.push(String::new());
@@ -150,29 +153,45 @@ fn process_lines(t: &Summary) -> Vec<String> {
     ]
 }
 
-fn agent_lines(t: &Summary, one_project: bool) -> Vec<String> {
-    let mut lines = vec![String::new(), "Agent behaviour".to_owned()];
+/// The sections about who ran the commands: agents, a human, old days, and the errors.
+fn caller_lines(t: &Summary, one_project: bool) -> Vec<String> {
+    let mut lines = vec![String::new(), "Agents".to_owned()];
     if one_project {
+        let none = NOT_PER_PROJECT;
         lines.extend([
-            format!("  commands   {NOT_PER_PROJECT}"),
-            format!("  sessions   {NOT_PER_PROJECT}"),
-            format!("  guard denials  {NOT_PER_PROJECT}"),
-            format!("  errors     {NOT_PER_PROJECT}"),
+            format!("  commands   {none}"),
+            format!("  sessions   {none}"),
+            format!("  guard denials  {none}"),
+            String::new(),
+            "You".to_owned(),
+            format!("  commands   {none}"),
+            String::new(),
+            "Errors".to_owned(),
+            format!("  errors     {none}"),
         ]);
-    } else {
+        return lines;
+    }
+    lines.extend([
+        format!("  commands   {}", agent_commands(t)),
+        format!("  sessions   {}", sessions(t)),
+        format!("  guard denials  {}{}", t.guard_denials, guard_detail(t)),
+        format!("  {GUARD_BLIND_SPOT}"),
+        String::new(),
+        "You".to_owned(),
+        format!("  commands   {}", command_list(&t.human_commands)),
+    ]);
+    if !t.unclassified_commands.is_empty() {
         lines.extend([
-            format!("  commands   {}", commands(t)),
-            format!(
-                "  sessions   agent {}  human {}",
-                t.sessions_agent, t.sessions_human
-            ),
-            format!(
-                "  guard denials  {} (agents tried to start a dev script directly)",
-                t.guard_denials
-            ),
-            format!("  errors     {}", pairs(&t.errors, "  ", usize::MAX)),
+            String::new(),
+            BEFORE_TITLE.to_owned(),
+            format!("  commands   {}", command_list(&t.unclassified_commands)),
         ]);
     }
+    lines.extend([
+        String::new(),
+        "Errors".to_owned(),
+        format!("  errors     {}", pairs(&t.errors, "  ", usize::MAX)),
+    ]);
     lines
 }
 
@@ -215,19 +234,48 @@ pub(super) fn why_not_joined(t: &Summary) -> String {
     )
 }
 
-pub(super) fn commands(t: &Summary) -> String {
-    if t.commands.is_empty() {
+/// The first 8 commands as `name n`; `none` when empty.
+pub(super) fn command_list(list: &[(String, u64)]) -> String {
+    let more = if list.len() > 8 { "  ..." } else { "" };
+    if list.is_empty() {
         return "none".to_owned();
     }
-    let more = if t.commands.len() > 8 { "  ..." } else { "" };
-    let share = t.mcp_share.map_or_else(String::new, |share| {
-        format!(
-            "   (mcp {}, cli {})",
-            percent(Some(share)),
-            percent(Some(1.0 - share))
-        )
-    });
-    format!("{}{more}{share}", pairs(&t.commands, "  ", 8))
+    format!("{}{more}", pairs(list, "  ", 8))
+}
+
+/// The commands of agents, with the share of MCP and cli; no share without commands.
+pub(super) fn agent_commands(t: &Summary) -> String {
+    if t.agent_commands.is_empty() {
+        return "none".to_owned();
+    }
+    let share = t.agent_mcp_share;
+    format!(
+        "{}   (mcp {}, cli {})",
+        command_list(&t.agent_commands),
+        percent(Some(share)),
+        percent(Some(1.0 - share))
+    )
+}
+
+pub(super) fn sessions(t: &Summary) -> String {
+    format!(
+        "in timeshare projects {}   called up {}   up calls in subagents {}",
+        t.sessions_agent, t.sessions_called_up, t.subagent_ups
+    )
+}
+
+/// What follows the number of guard denials: the shapes and the denials in subagents.
+pub(super) fn guard_detail(t: &Summary) -> String {
+    if t.guard_denials == 0 {
+        return String::new();
+    }
+    let shapes = pairs(&t.guard_denied_by_shape, "  ", usize::MAX);
+    let in_subagents = format!("in subagents {}", t.guard_denied_subagent);
+    if t.guard_denied_by_shape.is_empty() {
+        format!("  ({in_subagents})")
+    } else {
+        format!("  ({shapes}; {in_subagents})")
+    }
 }
 
 fn project_line(p: &ProjectSummary, label: &str, width: usize) -> String {

@@ -86,9 +86,44 @@ fn sharing_tally() -> Tally {
     t.add("saved.wall_ms", 120_000);
     t.add("ready.count", 3);
     t.observe("ready.cold_ms", 12_000);
-    t.add("cmd.mcp.up", 8);
-    t.add("cmd.cli.ls", 2);
+    t.add("cmd.agent.mcp.up", 8);
+    t.add("cmd.agent.cli.ls", 2);
     t
+}
+
+/// Counters of agents, of a human, of old days, and the session and guard figures.
+fn caller_tally() -> Tally {
+    let mut t = Tally::default();
+    t.add("cmd.agent.mcp.up", 10);
+    t.add("cmd.agent.mcp.ls", 6);
+    t.add("cmd.agent.cli.up", 2);
+    t.add("cmd.agent.cli.leave", 2);
+    t.add("cmd.human.cli.view", 31);
+    t.add("cmd.human.cli.doctor", 21);
+    t.add("cmd.human.cli.dev", 11);
+    t.add("cmd.cli.ls", 58);
+    t.add("cmd.cli.view", 31);
+    t.add("sessions.agent", 44);
+    t.add("sessions.agent.up", 14);
+    t.add("up.calls.subagent", 9);
+    t.add("guard.denied", 9);
+    t.add("guard.denied.direct", 3);
+    t.add("guard.denied.script", 4);
+    t.add("guard.denied.wrapper", 1);
+    t.add("guard.denied.dll", 1);
+    t.add("guard.denied.subagent", 8);
+    t.add("err.config_error", 7);
+    t.add("err.internal", 1);
+    t.add("up.joined", 1);
+    t
+}
+
+/// The rows of one section of the plain text, up to the blank row.
+#[track_caller]
+fn section<'a>(text: &'a str, title: &str) -> TestResult<Vec<&'a str>> {
+    let mut rows = text.lines().skip_while(|row| *row != title).peekable();
+    rows.next().ok_or("no such section")?;
+    Ok(rows.take_while(|row| !row.is_empty()).collect())
 }
 
 #[test]
@@ -207,7 +242,9 @@ fn report_lifetime_shows_sections_and_footer() -> TestResult {
         "Sharing",
         "Savings (estimated)",
         "Processes",
-        "Agent behaviour",
+        "Agents",
+        "You",
+        "Errors",
         "Housekeeping",
         "Projects",
     ] {
@@ -230,7 +267,13 @@ fn report_lifetime_shows_sections_and_footer() -> TestResult {
         text.contains("  peak process memory p50 - p90 -   total CPU -\n"),
         "{text}"
     );
-    assert!(text.contains("sessions   agent 0  human 0"), "{text}");
+    assert!(!text.contains("Agent behaviour"), "{text}");
+    assert!(
+        text.contains(
+            "  sessions   in timeshare projects 0   called up 0   up calls in subagents 0\n"
+        ),
+        "{text}"
+    );
     assert!(!text.contains("month granularity"), "{text}");
     assert!(text.contains("cold starts avoided  6"), "{text}");
     assert!(text.contains("wall time ~2m"), "{text}");
@@ -239,6 +282,109 @@ fn report_lifetime_shows_sections_and_footer() -> TestResult {
     let last_two: Vec<&str> = text.lines().rev().take(2).collect();
     assert_eq!(last_two[1], FOOTER, "{text}");
     assert!(last_two[0].starts_with("Data: "), "{text}");
+    Ok(())
+}
+
+#[test]
+fn report_divides_the_commands_of_agents_a_human_and_old_days() -> TestResult {
+    let world = World::new()?;
+    world.seed("shop-web-1234abcd", &caller_tally())?;
+    let text = stdout(&world.run(&["report"], None)?);
+    assert_eq!(
+        section(&text, "Agents")?,
+        [
+            "  commands   up 12  ls 6  leave 2   (mcp 80%, cli 20%)",
+            "  sessions   in timeshare projects 44   called up 14   up calls in subagents 9",
+            "  guard denials  9  (direct 3  script 4  wrapper 1  dll 1; in subagents 8)",
+            "  a start outside timeshare that the guard does not recognise is not counted",
+        ]
+    );
+    assert_eq!(
+        section(&text, "You")?,
+        ["  commands   view 31  doctor 21  dev 11"]
+    );
+    assert_eq!(
+        section(&text, "Before 0.1.3 (caller not recorded)")?,
+        ["  commands   ls 58  view 31"]
+    );
+    assert_eq!(
+        section(&text, "Errors")?,
+        ["  errors     config_error 7  internal 1"]
+    );
+    let order: Vec<usize> = [
+        "\nAgents\n",
+        "\nYou\n",
+        "\nBefore 0.1.3",
+        "\nErrors\n",
+        "\nHousekeeping\n",
+    ]
+    .iter()
+    .map(|title| text.find(title).ok_or("section missing"))
+    .collect::<Result<_, _>>()?;
+    assert!(order.is_sorted(), "{text}");
+    assert!(!text.contains("sessions   agent"), "{text}");
+    assert!(!text.contains("agents tried to start"), "{text}");
+
+    let v: Value = serde_json::from_slice(&world.run(&["report", "--json"], None)?.stdout)?;
+    let total = &v["data"]["total"];
+    assert_eq!(total["agent_commands"][0], serde_json::json!(["up", 12]));
+    assert_eq!(total["agent_mcp_share"], 0.8);
+    assert_eq!(total["mcp_share"], 0.8);
+    assert_eq!(total["human_commands"][0], serde_json::json!(["view", 31]));
+    assert_eq!(
+        total["unclassified_commands"][0],
+        serde_json::json!(["ls", 58])
+    );
+    assert_eq!(total["sessions_agent"], 44);
+    assert_eq!(total["sessions_human"], 0);
+    assert_eq!(total["sessions_called_up"], 14);
+    assert_eq!(total["subagent_ups"], 9);
+    assert_eq!(total["guard_denied_subagent"], 8);
+    assert_eq!(
+        total["guard_denied_by_shape"][1],
+        serde_json::json!(["script", 4])
+    );
+    Ok(())
+}
+
+#[test]
+fn report_without_commands_says_none_and_leaves_out_the_old_block() -> TestResult {
+    let world = World::new()?;
+    let mut t = Tally::default();
+    t.add("up.joined", 1);
+    world.seed("shop-web-1234abcd", &t)?;
+    let text = stdout(&world.run(&["report"], None)?);
+    assert_eq!(
+        section(&text, "Agents")?,
+        [
+            "  commands   none",
+            "  sessions   in timeshare projects 0   called up 0   up calls in subagents 0",
+            "  guard denials  0",
+            "  a start outside timeshare that the guard does not recognise is not counted",
+        ]
+    );
+    assert_eq!(section(&text, "You")?, ["  commands   none"]);
+    assert_eq!(section(&text, "Errors")?, ["  errors     none"]);
+    assert!(!text.contains("Before 0.1.3"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn report_of_only_old_counters_keeps_the_old_mcp_share_in_json() -> TestResult {
+    let world = World::new()?;
+    let mut t = Tally::default();
+    t.add("cmd.mcp.up", 3);
+    t.add("cmd.cli.ls", 1);
+    world.seed("shop-web-1234abcd", &t)?;
+    let text = stdout(&world.run(&["report"], None)?);
+    assert_eq!(section(&text, "Agents")?[0], "  commands   none");
+    assert_eq!(
+        section(&text, "Before 0.1.3 (caller not recorded)")?,
+        ["  commands   up 3  ls 1"]
+    );
+    let v: Value = serde_json::from_slice(&world.run(&["report", "--json"], None)?.stdout)?;
+    assert_eq!(v["data"]["total"]["mcp_share"], 0.75);
+    assert_eq!(v["data"]["total"]["agent_mcp_share"], 0.0);
     Ok(())
 }
 
@@ -260,14 +406,23 @@ fn report_project_filter_keeps_only_that_project() -> TestResult {
     );
     assert!(!text.contains("shop-web"), "{text}");
     // Commands, errors, sessions and guard denials are recorded without a project.
-    for line in [
-        "  commands   not tracked per project\n",
-        "  sessions   not tracked per project\n",
-        "  guard denials  not tracked per project\n",
-        "  errors     not tracked per project\n",
-    ] {
-        assert!(text.contains(line), "{line}: {text}");
-    }
+    assert_eq!(
+        section(&text, "Agents")?,
+        [
+            "  commands   not tracked per project",
+            "  sessions   not tracked per project",
+            "  guard denials  not tracked per project",
+        ]
+    );
+    assert_eq!(
+        section(&text, "You")?,
+        ["  commands   not tracked per project"]
+    );
+    assert_eq!(
+        section(&text, "Errors")?,
+        ["  errors     not tracked per project"]
+    );
+    assert!(!text.contains("Before 0.1.3"), "{text}");
     // No miss group in this project: no parenthesis after `fingerprint differed`.
     assert!(
         text.contains("no instance 4   fingerprint differed 0   capacity 0"),
