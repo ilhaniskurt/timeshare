@@ -184,7 +184,7 @@ fn build_report(
         foreign,
         warnings,
     };
-    Ok((report, cfg.cloned()))
+    Ok((report, loaded.map(|l| l.config)))
 }
 
 /// What `ls` and the viewer learn by probing ports and other projects' checkouts.
@@ -446,12 +446,12 @@ fn subagent_line() -> String {
     format!("{TAG} Tell each subagent that needs a server to use timeshare.")
 }
 
-/// The first line of the instance block of `context_block`.
-pub fn block_head() -> String {
+fn block_head() -> String {
     format!("{TAG} Shared dev servers for this project:")
 }
 
-/// The `SessionStart` text, or `None` when there is nothing to say. It has at most 15 lines.
+/// The instance block of the `SessionStart` text (the intro is `intro_block`), or `None` when
+/// there is nothing to say. It has at most 15 lines.
 /// Warnings and foreign listeners come first, so that a cut drops instance lines first.
 pub fn context_block(r: &ListReport) -> Option<String> {
     let mut entries: Vec<String> = r

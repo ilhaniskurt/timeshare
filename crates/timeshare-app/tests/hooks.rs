@@ -14,7 +14,7 @@ use timeshare_app::usecases::activity::{
     ActivityKind, record_activity, record_work_dir, track_activity,
 };
 use timeshare_app::usecases::guard::guard_command;
-use timeshare_app::usecases::session_hooks::{EndReason, session_end, session_start};
+use timeshare_app::usecases::session_hooks::{EndReason, StartContext, session_end, session_start};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::event::EventKind;
 use timeshare_domain::ids::SessionId;
@@ -615,11 +615,12 @@ fn session_start_returns_the_context_block() -> TestResult {
     claim(&world, &mut web)?;
     set_caller(&world, "sess-a");
 
-    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
+    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?
+        .instances
+        .ok_or("a running instance gives a block")?;
 
-    let block = block.ok_or("a running instance gives a block")?;
     assert!(
-        block.contains("\n[timeshare] Shared dev servers for this project:\n"),
+        block.starts_with("[timeshare] Shared dev servers for this project:\n"),
         "{block}"
     );
     assert!(block.contains("timeshare: web running at"), "{block}");
@@ -631,9 +632,12 @@ fn session_start_gives_the_intro_when_nothing_runs() -> TestResult {
     let world = world(&[svc("web"), svc("api")], &[]);
     set_caller(&world, "sess-a");
 
-    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
+    let context = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
 
-    let block = block.ok_or("a project with services gives the intro")?;
+    assert_eq!(context.instances, None);
+    let block = context
+        .intro
+        .ok_or("a project with services gives the intro")?;
     let lines: Vec<&str> = block.lines().collect();
     assert_eq!(
         lines,
@@ -648,26 +652,27 @@ fn session_start_gives_the_intro_when_nothing_runs() -> TestResult {
 }
 
 #[test]
-fn session_start_puts_the_intro_before_the_instance_lines() -> TestResult {
+fn session_start_gives_the_intro_and_the_instance_lines_apart() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let mut web = running(&world, "web", MAIN, 100)?;
     claim(&world, &mut web)?;
     set_caller(&world, "sess-a");
 
-    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?
-        .ok_or("a running instance gives a block")?;
+    let context = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
 
-    let lines: Vec<&str> = block.lines().collect();
+    let intro = context.intro.ok_or("the intro is missing")?;
+    assert_eq!(intro.lines().count(), 4, "{intro}");
     assert!(
-        lines[0].starts_with("[timeshare] This project's dev servers run through timeshare."),
-        "{block}"
+        intro.starts_with("[timeshare] This project's dev servers run through timeshare."),
+        "{intro}"
     );
-    let head = lines
-        .iter()
-        .position(|l| *l == "[timeshare] Shared dev servers for this project:")
-        .ok_or("the instance block is missing")?;
-    assert_eq!(head, 4, "the whole intro comes first: {block}");
-    assert!(lines[head + 1].starts_with("timeshare: web running at"));
+    let instances = context.instances.ok_or("the instance block is missing")?;
+    let lines: Vec<&str> = instances.lines().collect();
+    assert_eq!(lines[0], "[timeshare] Shared dev servers for this project:");
+    assert!(
+        lines[1].starts_with("timeshare: web running at"),
+        "{instances}"
+    );
     Ok(())
 }
 
@@ -679,6 +684,7 @@ fn session_start_intro_leaves_out_disabled_services() -> TestResult {
     set_caller(&world, "sess-a");
 
     let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?
+        .intro
         .ok_or("an enabled service gives the intro")?;
 
     assert!(block.contains("Services: web."), "{block}");
@@ -695,7 +701,7 @@ fn session_start_gives_no_intro_when_no_service_is_enabled() {
 
     assert_eq!(
         session_start(&world.deps(), MAIN.as_ref(), &hint()),
-        Ok(None)
+        Ok(StartContext::default())
     );
 }
 
@@ -709,21 +715,23 @@ fn intro_is_complete_when_the_instance_block_is_cut() -> TestResult {
     }
     set_caller(&world, "sess-a");
 
-    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?
-        .ok_or("running instances give a block")?;
+    let context = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
 
-    let lines: Vec<&str> = block.lines().collect();
-    assert!(lines[0].contains("Services: svc00, svc01,"), "{block}");
-    assert!(lines[0].ends_with("svc29."), "{block}");
-    assert!(lines[3].contains("Tell each subagent"), "{block}");
-    assert_eq!(lines[4], "[timeshare] Shared dev servers for this project:");
+    let intro = context.intro.ok_or("an intro is missing")?;
+    let lines: Vec<&str> = intro.lines().collect();
+    assert_eq!(lines.len(), 4, "{intro}");
+    assert!(lines[0].contains("Services: svc00, svc01,"), "{intro}");
+    assert!(lines[0].ends_with("svc29."), "{intro}");
+    assert!(lines[3].contains("Tell each subagent"), "{intro}");
+    let instances = context.instances.ok_or("running instances give a block")?;
+    let lines: Vec<&str> = instances.lines().collect();
+    assert_eq!(lines[0], "[timeshare] Shared dev servers for this project:");
     assert_eq!(
-        lines.len() - 4,
+        lines.len(),
         15,
-        "the instance block keeps its cap: {block}"
+        "the instance block keeps its cap: {instances}"
     );
-    assert!(lines[18].contains("more (timeshare ls)"), "{block}");
-    assert!(block.chars().count() < 10_000, "{}", block.chars().count());
+    assert!(lines[14].contains("more (timeshare ls)"), "{instances}");
     Ok(())
 }
 
@@ -756,9 +764,9 @@ fn session_start_ignores_a_sweep_error() -> TestResult {
         .store()
         .fail_next_put_instance(StoreError::Io("disk".into()));
 
-    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
+    let context = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
 
-    assert!(block.is_some(), "the list still runs");
+    assert!(context.instances.is_some(), "the list still runs");
     session(&world)?;
     Ok(())
 }
@@ -770,7 +778,7 @@ fn session_start_without_config_still_registers() -> TestResult {
 
     let block = session_start(&world.deps(), "/elsewhere".as_ref(), &hint());
 
-    assert_eq!(block, Ok(None));
+    assert_eq!(block, Ok(StartContext::default()));
     assert_eq!(session(&world)?.session_id, SessionId("sess-a".into()));
     Ok(())
 }
@@ -790,7 +798,7 @@ fn session_start_with_a_broken_config_still_registers() -> TestResult {
 
     assert_eq!(
         session_start(&world.deps(), MAIN.as_ref(), &hint()),
-        Ok(None)
+        Ok(StartContext::default())
     );
     session(&world)?;
     Ok(())
@@ -901,7 +909,10 @@ fn hooks_without_identity_do_nothing_and_never_fail() -> TestResult {
         record_activity(&deps, &hint(), ActivityKind::Idle, None),
         Ok(None)
     );
-    assert_eq!(session_start(&deps, MAIN.as_ref(), &hint()), Ok(None));
+    assert_eq!(
+        session_start(&deps, MAIN.as_ref(), &hint()),
+        Ok(StartContext::default())
+    );
     assert_eq!(session_end(&deps, &hint(), EndReason::Clear), Ok(()));
     assert_eq!(session_end(&deps, &hint(), EndReason::Other), Ok(()));
 

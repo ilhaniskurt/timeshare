@@ -22,8 +22,7 @@ use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::activity::{ActivityKind, record_activity, track_activity};
 use timeshare_app::usecases::events::{events, events_text};
 use timeshare_app::usecases::guard::guard_command;
-use timeshare_app::usecases::list::block_head;
-use timeshare_app::usecases::session_hooks::{EndReason, session_end, session_start};
+use timeshare_app::usecases::session_hooks::{EndReason, StartContext, session_end, session_start};
 use timeshare_domain::session::HolderKind;
 use timeshare_domain::telemetry::Fact;
 
@@ -188,7 +187,7 @@ fn dispatch(
                         caller: HolderKind::Agent,
                     });
                 }
-                Ok(started.map(|c| start_context(event, &c)))
+                Ok(start_context(event, started))
             }
             None => news(ActivityKind::Start),
         },
@@ -248,12 +247,16 @@ fn context(event: HookEvent, text: &str) -> String {
     context_json(event, &cap(text, CONTEXT_CAP))
 }
 
-/// The `SessionStart` context. `CONTEXT_CAP` cuts the instance block only: the intro in
-/// front of it is static and always complete.
-fn start_context(event: HookEvent, text: &str) -> String {
-    let at = text.find(&block_head()).unwrap_or(0);
-    let (intro, instances) = text.split_at(at);
-    context_json(event, &format!("{intro}{}", cap(instances, CONTEXT_CAP)))
+/// The context of a start hook, or `None` when it is empty. `CONTEXT_CAP` cuts the instance
+/// lines only: the intro is static and always complete.
+fn start_context(event: HookEvent, parts: StartContext) -> Option<String> {
+    let instances = parts.instances.map(|text| cap(&text, CONTEXT_CAP));
+    let text = [parts.intro, instances]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then(|| context_json(event, &text))
 }
 
 fn context_json(event: HookEvent, text: &str) -> String {
@@ -354,19 +357,52 @@ mod tests {
         assert_eq!(cap("", 3), "");
     }
 
-    #[test]
-    fn the_cap_of_session_start_cuts_the_instance_block_only() -> TestResult {
-        let intro = format!("[timeshare] intro\n{}\n", "i".repeat(CONTEXT_CAP));
-        let text = format!("{intro}{}\n{}", block_head(), "x".repeat(CONTEXT_CAP));
-
-        let json: Value = serde_json::from_str(&start_context(HookEvent::SessionStart, &text))?;
-
-        let out = json["hookSpecificOutput"]["additionalContext"]
+    fn additional_context(out: Option<String>) -> TestResult<String> {
+        let json: Value = serde_json::from_str(&out.ok_or("no output")?)?;
+        Ok(json["hookSpecificOutput"]["additionalContext"]
             .as_str()
-            .ok_or("no additionalContext")?;
-        assert!(out.starts_with(&intro), "the intro is complete");
-        assert_eq!(out.chars().count() - intro.chars().count(), CONTEXT_CAP);
+            .ok_or("no additionalContext")?
+            .to_owned())
+    }
+
+    #[test]
+    fn the_cap_of_a_start_hook_cuts_the_instance_block_only() -> TestResult {
+        let intro = format!("[timeshare] intro\n{}", "i".repeat(CONTEXT_CAP));
+        let parts = StartContext {
+            intro: Some(intro.clone()),
+            instances: Some(format!("head\n{}", "x".repeat(CONTEXT_CAP))),
+        };
+
+        let out = additional_context(start_context(HookEvent::SessionStart, parts))?;
+
+        assert!(
+            out.starts_with(&format!("{intro}\nhead\n")),
+            "the intro is complete"
+        );
+        assert_eq!(out.chars().count() - intro.chars().count() - 1, CONTEXT_CAP);
         assert!(out.ends_with('…'));
         Ok(())
+    }
+
+    #[test]
+    fn an_intro_over_the_cap_without_instances_is_not_cut() -> TestResult {
+        let intro = "i".repeat(CONTEXT_CAP + 500);
+        let parts = StartContext {
+            intro: Some(intro.clone()),
+            instances: None,
+        };
+
+        let out = additional_context(start_context(HookEvent::SessionStart, parts))?;
+
+        assert_eq!(out, intro);
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_start_context_prints_nothing() {
+        assert_eq!(
+            start_context(HookEvent::SessionStart, StartContext::default()),
+            None
+        );
     }
 }

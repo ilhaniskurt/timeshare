@@ -14,7 +14,9 @@ use timeshare_app::ports::port_probe::ListenerInfo;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind, IdentityError};
 use timeshare_app::ports::store::StateStore;
 use timeshare_app::testing::{self, FakeSessions, TestResult, World, expect_err};
-use timeshare_app::usecases::list::{ListReport, ListRequest, context_block, list};
+use timeshare_app::usecases::list::{
+    Audience, ListReport, ListRequest, context_block, intro_block, list,
+};
 use timeshare_domain::claim::{Claim, Note};
 use timeshare_domain::fingerprint::{Fingerprint, ReloadMode};
 use timeshare_domain::ids::{CapabilityName, ProjectId, SessionId};
@@ -553,5 +555,34 @@ fn ls_and_context_warn_about_a_possible_orphan_group() -> TestResult {
         block_lines(&report)?[1],
         format!("[timeshare] warning: {warning}")
     );
+    Ok(())
+}
+
+#[test]
+fn the_intro_of_a_subagent_lacks_the_line_about_subagents() -> TestResult {
+    let world = world(&[svc("web"), svc("api")], &[]);
+    let deps = world.deps();
+    let loaded = deps
+        .config
+        .load(MAIN.as_ref(), &deps.runtimes)?
+        .ok_or("no config")?;
+
+    let main = intro_block(&loaded.config, Audience::Main).ok_or("no main intro")?;
+    let subagent = intro_block(&loaded.config, Audience::Subagent).ok_or("no subagent intro")?;
+
+    assert_eq!(
+        subagent.lines().collect::<Vec<_>>(),
+        [
+            "[timeshare] This project's dev servers run through timeshare. Services: api, web.",
+            "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
+            "[timeshare] When you have finished: `leave`.",
+        ]
+    );
+    assert_eq!(
+        main.lines().take(3).collect::<Vec<_>>(),
+        subagent.lines().collect::<Vec<_>>()
+    );
+    assert!(main.contains("Tell each subagent"), "{main}");
+    assert!(!subagent.contains("Tell each subagent"), "{subagent}");
     Ok(())
 }
