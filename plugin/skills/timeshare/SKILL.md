@@ -62,7 +62,9 @@ Other sessions, and the user, depend on the instances you see.
 8. **After a `restarted` event, wait for "ready".** A `[timeshare] ... restarted` line means
    requests failed because the process was down for a moment. Check `timeshare ls` or
    `timeshare events` until the service is ready, then rerun the failed requests or tests
-   before you treat them as bugs.
+   before you treat them as bugs. Until that rerun, call them unconfirmed: not a bug and not
+   proven harmless. When a background run is still going, rerun after it ends (and keep the
+   `hold` of rule 7 until then).
 9. **After a crash, nothing restarts it for you.** A `[timeshare] <svc> crashed` event, or a
    `timeshare: <svc> crashed ... Restart with: timeshare up <svc>` line, means the instance
    is down until the next `up`. Read `timeshare logs <svc> -n 50`. If the cause is not an
