@@ -144,9 +144,6 @@ impl PlannedService {
     }
 }
 
-/// The `--env` pairs of a service that the call does not name.
-static NO_ENV: BTreeMap<String, String> = BTreeMap::new();
-
 /// How one service resolved.
 enum Planned {
     Action(PlannedAction),
@@ -291,16 +288,7 @@ fn check_variant(cx: &UpCtx<'_>) -> Result<(), AppError> {
         ));
     };
     if !cfg.variants.contains_key(variant) && req.env.is_empty() && !runs_adhoc(cx, variant)? {
-        let known: Vec<&str> = cfg.variants.keys().map(|v| v.0.as_str()).collect();
-        let listed = if known.is_empty() {
-            "this project has no variants".to_owned()
-        } else {
-            format!("the variants of this project are: {}", known.join(", "))
-        };
-        return Err(AppError::Usage(format!(
-            "unknown variant '{}'; {listed}; --env makes an ad hoc variant",
-            variant.0
-        )));
+        return Err(unknown_variant(cfg, variant));
     }
     if !req.take.is_empty() {
         return Err(AppError::Usage(format!(
@@ -311,8 +299,23 @@ fn check_variant(cx: &UpCtx<'_>) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Whether an ad hoc instance of `variant` is recorded and not stopped, so that a call without
-/// `--env` can join it.
+/// The usage error of a variant that the config does not have, for a call without `--env`.
+fn unknown_variant(cfg: &ProjectConfig, variant: &VariantName) -> AppError {
+    let known: Vec<&str> = cfg.variants.keys().map(|v| v.0.as_str()).collect();
+    let listed = if known.is_empty() {
+        "this project has no variants".to_owned()
+    } else {
+        format!("the variants of this project are: {}", known.join(", "))
+    };
+    AppError::Usage(format!(
+        "unknown variant '{}'; {listed}; --env makes an ad hoc variant",
+        variant.0
+    ))
+}
+
+/// A cheap early check, before anything is written: whether an ad hoc instance of `variant`
+/// is recorded and not stopped, so that a call without `--env` can join it. `plan_service`
+/// makes the real check, after the reap, for each service the call names.
 fn runs_adhoc(cx: &UpCtx<'_>, variant: &VariantName) -> Result<bool, AppError> {
     let project = project_of(cx.loaded);
     Ok(project_instances(cx.deps, &project)?.iter().any(|i| {
@@ -401,11 +404,8 @@ fn plan_layers(
         for service in layer {
             let svc = enabled_service(cfg, &service)?;
             let mode = service_mode(req, requested, &service);
-            let env = if requested.contains(&service) {
-                &req.env
-            } else {
-                &NO_ENV
-            };
+            // The pairs go to the services the call names, not to their dependencies.
+            let env = requested.contains(&service).then_some(&req.env);
             match plan_service(scene, svc, mode, req.variant.as_ref(), env)? {
                 Planned::Action(action) => planned.push(PlannedService { service, action }),
                 Planned::Unresolved(report) => reports.push(report),
@@ -491,15 +491,17 @@ pub(super) fn input_spec(
     })
 }
 
-/// `env` are the `--env` pairs for this service. When the call has pairs, only an instance
-/// with the same pairs can be joined, in any checkout; with instances and none of them the
-/// same, nothing is planned.
+/// `env` are the `--env` pairs of a service that the call names (`None`: a dependency). When
+/// the call has pairs, only an instance with the same pairs can be joined, in any checkout;
+/// with instances and none of them the same, nothing is planned. A named service of an ad hoc
+/// variant (not in the config) with no pairs can only be joined, never started: that is the
+/// usage error of an unknown variant.
 fn plan_service(
     scene: &Scene<'_>,
     svc: &ServiceConfig,
     mode: Mode,
     variant: Option<&VariantName>,
-    env: &BTreeMap<String, String>,
+    env: Option<&BTreeMap<String, String>>,
 ) -> Result<Planned, AppError> {
     let deps = scene.deps;
     let cfg = &scene.loaded.config;
@@ -508,6 +510,9 @@ fn plan_service(
     let caller_fp = deps.fingerprinter.fingerprint(root, &spec)?;
     let adhoc = variant.is_some_and(|v| !cfg.variants.contains_key(v));
     let caller_hash = service_in(cfg, svc, variant, adhoc)?.0.launch_hash();
+    let named = env.is_some();
+    let pairs = env.cloned().unwrap_or_default();
+    let env = &pairs;
     let mut live: Vec<&Instance> = scene.available(&svc.name, variant).collect();
     if !env.is_empty() && !live.is_empty() {
         live.retain(|i| i.env_overrides == *env);
@@ -541,6 +546,13 @@ fn plan_service(
             }
         }
         Resolution::StartHere => {
+            if let Some(v) = variant
+                && adhoc
+                && named
+                && env.is_empty()
+            {
+                return Err(unknown_variant(cfg, v));
+            }
             let key = InstanceKey::new(scene.project.clone(), svc.name.clone(), root.clone(), 0)
                 .in_variant(variant.cloned());
             if let Some(busy) = own_slot_busy(scene, &key.id()) {

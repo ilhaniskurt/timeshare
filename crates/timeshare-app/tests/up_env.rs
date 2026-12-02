@@ -15,7 +15,7 @@ use timeshare_app::testing::{TestResult, World, expect_err};
 use timeshare_app::usecases::launch::render_launch;
 use timeshare_app::usecases::up::{UpAction, UpReport, UpRequest, up};
 use timeshare_domain::ids::{InstanceId, InstanceKey, ServiceName, VariantName};
-use timeshare_domain::instance::{Instance, VariantOrigin};
+use timeshare_domain::instance::{Instance, InstanceState, StopReason, VariantOrigin};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
 
@@ -423,5 +423,127 @@ fn no_value_is_in_an_event_a_report_or_telemetry() -> TestResult {
     ] {
         assert!(!text.contains("s3cret-value"), "{what}: {text}");
     }
+    played.check()
+}
+
+/// A live ad hoc instance of `service` in variant `load` of `checkout`, held by another
+/// session, with no pairs.
+#[track_caller]
+fn adhoc_running(world: &World, service: &str, checkout: &str, pid: u32) -> TestResult<Instance> {
+    let mut inst = running_variant(world, service, checkout, pid, "load")?;
+    inst.variant_origin = VariantOrigin::AdHoc;
+    world.store().put_instance(&inst)?;
+    hold(world, &mut inst, "other", HolderKind::Agent)?;
+    world.stored(&inst.id)
+}
+
+/// A call without `--env` for an ad hoc variant must fail as an unknown variant, and leave
+/// every instance and every spawned supervisor as it was.
+#[track_caller]
+fn assert_refused_and_nothing_changed(world: &World, request: &UpRequest) -> TestResult {
+    let before = world.store().instances()?;
+    let supervisors = world.spawner().supervisors();
+    let events = world.events().all();
+
+    let err = expect_err(up(&world.deps(), request))?;
+
+    let AppError::Usage(message) = &err else {
+        return Err(format!("not a usage error: {err:?}").into());
+    };
+    assert!(message.contains("unknown variant 'load'"), "{message}");
+    assert_eq!(world.store().instances()?, before);
+    assert_eq!(world.spawner().supervisors(), supervisors);
+    assert_eq!(world.events().all(), events);
+    Ok(())
+}
+
+#[test]
+fn a_stopping_adhoc_instance_is_not_joined_and_no_pairless_one_starts() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = adhoc_running(&world, "web", MAIN, 100)?;
+    inst.state = InstanceState::Stopping {
+        reason: StopReason::LingerEnded,
+    };
+    world.store().put_instance(&inst)?;
+
+    assert_refused_and_nothing_changed(&world, &call(MAIN, &["web"], Some("load"), &[]))?;
+    assert_refused_and_nothing_changed(&world, &call(WT, &["web"], Some("load"), &[]))
+}
+
+#[test]
+fn an_adhoc_instance_with_a_dead_unreaped_supervisor_is_not_replaced_by_a_pairless_one()
+-> TestResult {
+    let world = world(&[svc("web")], &[]);
+    adhoc_running(&world, "web", MAIN, 100)?;
+    world.processes().kill(100);
+    world.processes().kill(101);
+    world.processes().empty_group(101);
+
+    // The reap of the dead supervisor is its own write; the call starts nothing after it.
+    let supervisors = world.spawner().supervisors();
+    let err = expect_err(up(&world.deps(), &call(MAIN, &["web"], Some("load"), &[])))?;
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+    assert_eq!(world.spawner().supervisors(), supervisors);
+    let live: Vec<_> = world
+        .store()
+        .instances()?
+        .into_iter()
+        .filter(|i| matches!(i.state, InstanceState::Starting | InstanceState::Ready))
+        .collect();
+    assert_eq!(live, vec![]);
+    Ok(())
+}
+
+#[test]
+fn another_service_is_not_started_in_an_adhoc_variant_without_env() -> TestResult {
+    let world = world(&[svc("api"), svc("web")], &[]);
+    adhoc_running(&world, "web", MAIN, 100)?;
+
+    assert_refused_and_nothing_changed(&world, &call(MAIN, &["api"], Some("load"), &[]))
+}
+
+#[test]
+fn a_call_that_names_a_joinable_and_an_unjoinable_service_starts_and_joins_nothing() -> TestResult {
+    let world = world(&[svc("api"), svc("web")], &[]);
+    adhoc_running(&world, "web", MAIN, 100)?;
+
+    for services in [&["web", "api"][..], &["api", "web"]] {
+        assert_refused_and_nothing_changed(&world, &call(MAIN, services, Some("load"), &[]))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn here_without_env_does_not_start_a_pairless_adhoc_instance() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    adhoc_running(&world, "web", WT, 100)?;
+    let request = UpRequest {
+        mode: Mode::Here,
+        ..call(MAIN, &["web"], Some("load"), &[])
+    };
+
+    assert_refused_and_nothing_changed(&world, &request)
+}
+
+#[test]
+fn a_dependency_may_start_in_an_adhoc_variant_when_a_named_service_joins() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![name("api")];
+    let world = world(&[svc("api"), web], &[]);
+    let played = answer(&world);
+    adhoc_running(&world, "web", MAIN, 100)?;
+
+    let report = up(&world.deps(), &call(MAIN, &["web"], Some("load"), &[]))?;
+
+    assert_eq!(
+        actions(&report),
+        vec![
+            (name("api"), UpAction::Started),
+            (name("web"), UpAction::Joined)
+        ]
+    );
+    let api = world.stored(&variant_id("api", MAIN, "load"))?;
+    assert_eq!(api.variant_origin, VariantOrigin::AdHoc);
+    assert_eq!(api.env_overrides, BTreeMap::new());
     played.check()
 }
