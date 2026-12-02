@@ -11,7 +11,7 @@ use std::time::Duration;
 use timeshare_app::ports::process::SignalError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::ports::store::{StateStore, SupervisorRequest};
-use timeshare_app::testing::{FakeSessions, TestResult, World};
+use timeshare_app::testing::{CallbackLog, FakeSessions, TestResult, World};
 use timeshare_app::usecases::leave::{LeaveReport, Lingering, Target, leave_report};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::ids::{Generation, InstanceId, ProjectId, VariantName};
@@ -120,6 +120,8 @@ fn leave_now_after_a_join_in_between_keeps_it() -> TestResult {
     let other = SessionKey::Id(timeshare_domain::ids::SessionId("late".into()));
     store.put_session(&timeshare_app::testing::session(other.clone(), clock))?;
     let hook_store = Arc::clone(&world.deps().store);
+    let log = CallbackLog::default();
+    let recorder = log.clone();
     store.on_put_instance(Box::new(move |i| {
         if joined.swap(true, Ordering::SeqCst) || !i.holders.is_empty() {
             return;
@@ -133,8 +135,7 @@ fn leave_now_after_a_join_in_between_keeps_it() -> TestResult {
             event_cursor: 0,
             rss_at_join: None,
         });
-        // The hook cannot return an error; a failed put shows as a missing holder below.
-        let _ignored = hook_store.put_instance(&now_held);
+        recorder.record(|| Ok(hook_store.put_instance(&now_held)?));
     }));
 
     let report = run(&world, services(&["web"], None), true)?;
@@ -146,7 +147,7 @@ fn leave_now_after_a_join_in_between_keeps_it() -> TestResult {
     );
     assert_eq!(world.stored(&inst.id)?.state, InstanceState::Ready);
     assert_eq!(world.store().pending_request(&inst.id), None);
-    Ok(())
+    log.check()
 }
 
 #[test]
