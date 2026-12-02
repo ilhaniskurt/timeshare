@@ -108,8 +108,11 @@ pub struct Settings {
     pub user_config_path: PathBuf,
     /// Live instances across all projects; `None` is no limit.
     pub max_instances: Option<u32>,
-    /// The linger of a service that sets none.
+    /// The linger of a service that sets none, for an instance that a human started.
     pub default_linger: Duration,
+    /// The linger of an instance that an agent started and that sets none, and of a
+    /// variant instance whose variant sets none.
+    pub agent_linger: Duration,
 }
 
 impl Default for Settings {
@@ -123,6 +126,7 @@ impl Default for Settings {
             user_config_path: PathBuf::new(),
             max_instances: None,
             default_linger: Duration::from_mins(10),
+            agent_linger: Duration::from_mins(2),
         }
     }
 }

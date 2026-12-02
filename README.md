@@ -134,7 +134,16 @@ Key notes:
   instances that can hold an external resource at the same time. A service lists the
   capabilities it can hold, and `without.<name>` gives the env or args to start it
   without one.
-- **`linger`.** How long an instance with no holders stays up. The default is `"10m"`.
+- **`linger`.** How long an instance with no holders stays up. When a service sets no
+  `linger`, the default depends on who started the instance: `"10m"` when a person started
+  it (a command in a terminal, and `timeshare dev up`), `"2m"` when an agent started it. A
+  dependency that the call starts has the same starter. The linger is set when the instance
+  starts: a restart, or a later join by another kind of caller, does not change it. A
+  `linger` on the service wins for both. Set it on a service with a slow start, so that an
+  instance of it that an agent left is not stopped (and started again, slowly) after two
+  minutes. An instance in a variant takes the `linger` of the variant, else the agent
+  default, whoever started it; the `linger` of the service does not apply to it. Change the
+  two defaults in the user config (see "User config and telemetry").
 - **`max_instances`.** The maximum number of running instances of a service on this
   machine.
 - **`guard`.** Paths of extra scripts (e.g. `scripts/launch-dev.sh`) that the guard hook
@@ -192,8 +201,8 @@ Key notes:
   same checkout: it never joins the default instance, and `up` without `--variant` never
   joins it. It gets a port from the range (never `preferred_port`), counts against
   `max_instances`, and never holds a capability (`--take` with `--variant` is a usage
-  error). It stays up for the `linger` of the variant, else for the default linger. An
-  unknown name is a usage error that lists the variants of the config. `ls` shows
+  error). It stays up for the `linger` of the variant, else for the agent linger (2 minutes by
+  default). An unknown name is a usage error that lists the variants of the config. `ls` shows
   `variant <name>` after the place of a row, and `ls --json`, `up --json` and the MCP
   results have `"variant"` (`null` for a default instance). `ls` warns when the config no
   longer has the variant of a running instance: a relaunch of it fails.
@@ -221,7 +230,7 @@ Key notes:
   `without.<capability>` env, are not templates, and do not go to the services that the call
   starts as dependencies. A `--variant NAME` that `timeshare.toml` does not name is allowed
   with `--env`: it makes an ad hoc variant that has no env file and no extra args, and stays
-  up for the default linger. Without `--env`, such a name is a usage error, unless an ad hoc
+  up for the agent linger. Without `--env`, such a name is a usage error, unless an ad hoc
   instance of it runs (a call without `--env` joins it). The pairs belong to the instance:
   they stay when it restarts, and every other `up` for the same service and variant, in any
   checkout, must give the same pairs or none. Other pairs are a mismatch (exit 10, `code`
@@ -243,7 +252,8 @@ enabled = true      # false turns telemetry off
 max_instances = -1  # most running instances over all projects; -1 is no limit
 
 [defaults]
-linger = "10m"      # the linger of a service that sets none
+linger = "10m"      # the linger of a service that sets none, when a person started it
+agent_linger = "2m" # the same, when an agent started it; also the default of a variant
 ```
 
 Environment variables win over the file: `TIMESHARE_TELEMETRY=0|1` (also `false`, `true`,

@@ -757,13 +757,17 @@ fn a_bad_or_unknown_variant_is_a_usage_error_and_starts_nothing() -> TestResult 
 
 const SECRET: &str = "s3cret-value";
 
-/// A world whose ad hoc variants linger for one second, so that `leave --all` ends them.
+/// A world whose instances started by an agent linger for one second, so that `leave --all`
+/// ends them.
 #[track_caller]
 fn world_with_short_linger() -> TestResult<World> {
     let world = World::new()?;
     let dir = world.home.path().join(".config/timeshare");
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("config.toml"), "[defaults]\nlinger = \"1s\"\n")?;
+    fs::write(
+        dir.join("config.toml"),
+        "[defaults]\nagent_linger = \"1s\"\n",
+    )?;
     Ok(world)
 }
 

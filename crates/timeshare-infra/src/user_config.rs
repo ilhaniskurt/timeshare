@@ -75,6 +75,12 @@ fn apply_file(s: &mut Settings, file: &UserConfig, warnings: &mut Vec<String>) {
             Err(_) => warnings.push(invalid("defaults.linger in config.toml", text)),
         }
     }
+    if let Some(text) = &file.agent_linger {
+        match humantime::parse_duration(text) {
+            Ok(d) => s.agent_linger = d,
+            Err(_) => warnings.push(invalid("defaults.agent_linger in config.toml", text)),
+        }
+    }
 }
 
 fn apply_env(s: &mut Settings, env: &EnvSnapshot, warnings: &mut Vec<String>) {
@@ -158,6 +164,8 @@ pub struct UserConfig {
     pub max_instances: Option<i64>,
     /// `[defaults] linger`, a duration such as `"10m"`.
     pub default_linger: Option<String>,
+    /// `[defaults] agent_linger`, a duration such as `"2m"`.
+    pub agent_linger: Option<String>,
 }
 
 /// Reads the user config at `path`. A missing file is the default. A file that cannot be
@@ -209,6 +217,11 @@ fn read_section(key: &str, value: &Value, config: &mut UserConfig, warnings: &mu
             }
             ("defaults.linger", _) => {
                 config.default_linger = string(&full, value, "a duration such as \"10m\"")
+                    .map_err(|w| warnings.push(w))
+                    .ok();
+            }
+            ("defaults.agent_linger", _) => {
+                config.agent_linger = string(&full, value, "a duration such as \"2m\"")
                     .map_err(|w| warnings.push(w))
                     .ok();
             }
@@ -283,12 +296,14 @@ mod tests {
 
     #[test]
     fn settings_from_every_config_section() -> TestResult {
-        let text = "[limits]\nmax_instances = 3\n[defaults]\nlinger = \"90s\"\n";
+        let text =
+            "[limits]\nmax_instances = 3\n[defaults]\nlinger = \"90s\"\nagent_linger = \"30s\"\n";
         let dir = config_dir(text)?;
         let path = dir.path().join("config.toml");
         let s = load_settings(&path, &env(&[])).settings;
         assert_eq!(s.max_instances, Some(3));
         assert_eq!(s.default_linger, Duration::from_secs(90));
+        assert_eq!(s.agent_linger, Duration::from_secs(30));
         assert_eq!(s.user_config_path, path);
         let (s, _) = settings(text, &[("TIMESHARE_MAX_INSTANCES", "7")])?;
         assert_eq!(s.max_instances, Some(7));
@@ -301,6 +316,7 @@ mod tests {
         let s = loaded.settings;
         assert_eq!(s.max_instances, None);
         assert_eq!(s.default_linger, Duration::from_secs(600));
+        assert_eq!(s.agent_linger, Duration::from_secs(120));
         assert_eq!(
             s.user_config_path,
             PathBuf::from("/nonexistent/timeshare/config.toml")
@@ -342,6 +358,8 @@ mod tests {
         assert!(on);
         let (s, _) = settings("[defaults]\nlinger = \"soon\"\n", &[])?;
         assert_eq!(s.default_linger, Duration::from_secs(600));
+        let (s, _) = settings("[defaults]\nagent_linger = \"soon\"\n", &[])?;
+        assert_eq!(s.agent_linger, Duration::from_secs(120));
         Ok(())
     }
 
@@ -394,7 +412,7 @@ mod tests {
     #[test]
     fn each_ignored_value_gives_one_warning_in_order() -> TestResult {
         let dir = config_dir(
-            "port_range = \"9-1\"\nextra = 1\n[limits]\nmax_instances = 0\n[defaults]\nlinger = \"soon\"\n",
+            "port_range = \"9-1\"\nextra = 1\n[limits]\nmax_instances = 0\n[defaults]\nlinger = \"soon\"\nagent_linger = \"2\"\n",
         )?;
         let path = dir.path().join("config.toml");
         let loaded = load_settings(
@@ -413,6 +431,7 @@ mod tests {
                 "ignoring invalid port_range in config.toml \"9-1\"".to_owned(),
                 "ignoring invalid max_instances in config.toml \"0\"".to_owned(),
                 "ignoring invalid defaults.linger in config.toml \"soon\"".to_owned(),
+                "ignoring invalid defaults.agent_linger in config.toml \"2\"".to_owned(),
                 "ignoring invalid TIMESHARE_PORT_RANGE \"x\"".to_owned(),
                 "ignoring invalid max_instances in TIMESHARE_MAX_INSTANCES \"0\"".to_owned(),
                 "ignoring invalid TIMESHARE_IDLE_PARK_MS \"soon\"".to_owned(),

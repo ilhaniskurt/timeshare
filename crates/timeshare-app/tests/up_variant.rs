@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    MAIN, WT, answer, hold, identity, name, pay, project, req, running, running_variant, svc, take,
-    with_variant, world,
+    MAIN, WT, answer, as_human, hold, identity, name, pay, project, req, running, running_variant,
+    svc, take, with_variant, world,
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -411,18 +411,21 @@ fn a_join_reads_no_env_file() -> TestResult {
 }
 
 #[test]
-fn variant_linger_is_the_variant_linger_else_the_default() -> TestResult {
+fn variant_linger_is_the_variant_linger_else_the_agent_linger() -> TestResult {
     let mut web = svc("web");
     web.linger = Some(Duration::from_secs(60));
     let mut world = world(&[web], &[]);
     with_variant(&world, "short", Some(Duration::from_secs(30)), &[])?;
     with_variant(&world, "plain", None, &[])?;
-    world.settings_mut().default_linger = Duration::from_secs(420);
+    with_variant(&world, "by_human", None, &[])?;
+    world.settings_mut().agent_linger = Duration::from_secs(420);
     let played = answer(&world);
 
     up(&world.deps(), &in_variant(MAIN, &["web"], "short"))?;
     up(&world.deps(), &in_variant(MAIN, &["web"], "plain"))?;
     up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+    as_human(&world);
+    up(&world.deps(), &in_variant(MAIN, &["web"], "by_human"))?;
 
     let linger = |id: InstanceId| -> TestResult<Duration> { Ok(world.stored(&id)?.linger) };
     assert_eq!(
@@ -433,6 +436,11 @@ fn variant_linger_is_the_variant_linger_else_the_default() -> TestResult {
         linger(variant_id("web", MAIN, "plain"))?,
         Duration::from_secs(420),
         "the linger of the service does not apply to a variant instance"
+    );
+    assert_eq!(
+        linger(variant_id("web", MAIN, "by_human"))?,
+        Duration::from_secs(420),
+        "a variant instance takes the agent linger whoever started it"
     );
     assert_eq!(linger(plain_id("web", MAIN))?, Duration::from_secs(60));
     played.check()

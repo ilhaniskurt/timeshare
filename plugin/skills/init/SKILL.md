@@ -82,9 +82,11 @@ Common keys:
   `["scripts/run-api.sh"]`), so agents use `timeshare up` instead. Each entry is one script
   path, relative to the repo root, with no arguments. Each runtime's own commands
   (`npm run dev`, `dotnet watch`) are always guarded. Do not list them.
-- Leave `linger` (10m) and `max_instances` (no limit) at their defaults unless the user or
-  the machine's resources call for a limit. A heavy service (a large dotnet solution, an
-  emulator) gets `max_instances = 2`.
+- Leave `linger` (10m when a person starts the instance, 2m when an agent does) and
+  `max_instances` (no limit) at their defaults unless the user or the machine's resources
+  call for a limit. A service with a slow start (a large dotnet solution, an emulator) gets
+  its own `linger`, such as `"10m"`, so that an instance an agent left is not stopped after
+  two minutes. A heavy service gets `max_instances = 2`.
 
 ### dotnet
 

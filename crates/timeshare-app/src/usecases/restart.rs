@@ -120,6 +120,7 @@ pub fn restart_with(
         project,
         key,
         label: caller.label.clone(),
+        kind: caller.kind,
         note: claim.and_then(|c| c.note.clone()),
         options: &UpOptions {
             observer,

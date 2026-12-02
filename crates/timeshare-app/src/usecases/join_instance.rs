@@ -112,6 +112,7 @@ fn join_locked(
         project: project.clone(),
         key: caller.key(),
         label: caller.label.clone(),
+        kind: caller.kind,
         note: None,
         options: &UpOptions {
             observer: &Silent,

@@ -82,6 +82,15 @@ ready = { http = "/" }
 linger = "1s"
 "#;
 
+/// `api` sets no linger: its instance gets the default of whoever started it.
+const NO_LINGER: &str = r#"name = "demo"
+
+[services.api]
+runtime = "command"
+cmd = ["python3", "-I", "-m", "http.server", "{port}", "--bind", "127.0.0.1"]
+ready = { http = "/" }
+"#;
+
 const WAIT: Duration = Duration::from_secs(20);
 /// The argv words of the servers of these tests, besides their port.
 const NEEDLES: &[&str] = &["http.server", "sleep 25"];
@@ -251,6 +260,32 @@ fn dev_up_needs_no_terminal() -> TestResult {
         "{:?}",
         api[0].holders
     );
+    Ok(())
+}
+
+#[test]
+fn dev_up_starts_an_instance_with_the_human_default_linger() -> TestResult {
+    let world = world(NO_LINGER)?;
+
+    let out = world.run(None, &["dev", "up"])?;
+
+    assert_code(&out, 0);
+    let api = world.instances()?;
+    assert_eq!(api.len(), 1);
+    assert_eq!(api[0].linger, Duration::from_mins(10));
+    Ok(())
+}
+
+#[test]
+fn up_by_an_agent_starts_an_instance_with_the_agent_linger() -> TestResult {
+    let world = world(NO_LINGER)?;
+
+    let out = world.run(Some("sess-ab12"), &["up", "api"])?;
+
+    assert_code(&out, 0);
+    let api = world.instances()?;
+    assert_eq!(api.len(), 1);
+    assert_eq!(api[0].linger, Duration::from_mins(2));
     Ok(())
 }
 

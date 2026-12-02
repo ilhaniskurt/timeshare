@@ -14,7 +14,7 @@ fn read(text: &str) -> TestResult<Result<(UserConfig, Vec<String>), String>> {
 #[test]
 fn reads_all_sections() -> TestResult {
     let (config, warnings) = read(
-        "port_range = \"30000-30010\"\n\n[telemetry]\nenabled = false\n\n[limits]\nmax_instances = 4\n\n[defaults]\nlinger = \"90s\"\n",
+        "port_range = \"30000-30010\"\n\n[telemetry]\nenabled = false\n\n[limits]\nmax_instances = 4\n\n[defaults]\nlinger = \"90s\"\nagent_linger = \"30s\"\n",
     )??;
     assert_eq!(
         config,
@@ -23,6 +23,7 @@ fn reads_all_sections() -> TestResult {
             telemetry: Some(false),
             max_instances: Some(4),
             default_linger: Some("90s".into()),
+            agent_linger: Some("30s".into()),
         }
     );
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -71,5 +72,17 @@ fn unreadable_or_unparsable_file_is_an_error() -> TestResult {
     let dir = tempfile::TempDir::new()?;
     // A directory where the file should be cannot be read.
     assert!(read_user_config(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn agent_linger_of_the_wrong_type_warns() -> TestResult {
+    let (config, warnings) = read("[defaults]\nagent_linger = 120\n")??;
+    assert_eq!(config, UserConfig::default());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("defaults.agent_linger must be a duration"),
+        "{warnings:?}"
+    );
     Ok(())
 }

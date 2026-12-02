@@ -1,7 +1,7 @@
 //! Execution for `up`: commits each layer under the project lock, then waits for it.
 
-use crate::config::ServiceConfig;
-use crate::deps::Deps;
+use crate::config::{ServiceConfig, Variant};
+use crate::deps::{Deps, Settings};
 use crate::error::AppError;
 use crate::ports::config::LoadedConfig;
 use crate::ports::lock::LockGuard;
@@ -40,6 +40,8 @@ pub(super) struct Exec<'a> {
     pub(super) project: ProjectId,
     pub(super) key: SessionKey,
     pub(super) label: String,
+    /// The kind of the caller: it sets the linger of an instance this call starts.
+    pub(super) kind: HolderKind,
     pub(super) note: Option<Note>,
     pub(super) options: &'a UpOptions<'a>,
 }
@@ -85,6 +87,7 @@ pub(super) fn execute_plan(
         project: plan.project.clone(),
         key: caller.key(),
         label: caller.label.clone(),
+        kind: caller.kind,
         note: plan.note.clone(),
         options: cx.options,
     };
@@ -570,12 +573,7 @@ fn start(
         .as_ref()
         .is_some_and(|v| !ex.loaded.config.variants.contains_key(v));
     let (applied, _) = service_in(&ex.loaded.config, svc, key.variant.as_ref(), adhoc)?;
-    // The linger of a variant instance is the variant's, none for an ad hoc one; the
-    // service's own does not apply.
-    let linger = match &key.variant {
-        Some(v) => ex.loaded.config.variants.get(v).and_then(|v| v.linger),
-        None => svc.linger,
-    };
+    let linger = new_linger(ex, svc, key);
     let now = deps.clock.now();
     let (port, ports_lock) = allocate_port(deps, svc, is_primary, now, &ex.project)?;
     let scheme = svc.scheme.clone().unwrap_or_else(|| "http".into());
@@ -612,7 +610,7 @@ fn start(
             .collect(),
         holders: Vec::new(),
         started_at: now,
-        linger: linger.unwrap_or(deps.settings.default_linger),
+        linger,
         linger_since: None,
         exit_code: None,
         orphan_since: None,
@@ -636,6 +634,37 @@ fn start(
     inst.supervisor = Some(deps.spawner.spawn_supervisor(&id)?);
     deps.store.put_instance(&inst)?;
     Ok(plan.ready.timeout)
+}
+
+/// The linger of the instance that `ex` starts for `key`. A variant that the config does not
+/// name (an ad hoc one) has no linger.
+fn new_linger(ex: &Exec<'_>, svc: &ServiceConfig, key: &InstanceKey) -> Duration {
+    let variant = key.variant.as_ref().map(|v| {
+        ex.loaded
+            .config
+            .variants
+            .get(v)
+            .cloned()
+            .unwrap_or_default()
+    });
+    linger_for(svc, variant.as_ref(), ex.kind, &ex.deps.settings)
+}
+
+/// The linger of a new instance. A variant instance takes the linger of its variant, else
+/// `agent_linger`; the `linger` of the service does not apply to it. Any other instance takes
+/// the linger of its service, else `agent_linger` when an agent started it, else
+/// `default_linger`. An ad hoc variant has no linger of its own.
+fn linger_for(
+    svc: &ServiceConfig,
+    variant: Option<&Variant>,
+    starter: HolderKind,
+    settings: &Settings,
+) -> Duration {
+    match (variant, starter) {
+        (Some(v), _) => v.linger.unwrap_or(settings.agent_linger),
+        (None, HolderKind::Agent) => svc.linger.unwrap_or(settings.agent_linger),
+        (None, HolderKind::Human) => svc.linger.unwrap_or(settings.default_linger),
+    }
 }
 
 /// Polls until every instance with a wait has a readiness outcome or its deadline
@@ -761,4 +790,91 @@ pub(super) fn report(
         stale: c.stale,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AGENT: Duration = Duration::from_mins(2);
+    const HUMAN: Duration = Duration::from_mins(10);
+
+    fn settings() -> Settings {
+        Settings {
+            default_linger: HUMAN,
+            agent_linger: AGENT,
+            ..Settings::default()
+        }
+    }
+
+    fn service(linger: Option<Duration>) -> ServiceConfig {
+        ServiceConfig {
+            linger,
+            ..ServiceConfig::new("web", "fake")
+        }
+    }
+
+    fn variant(linger: Option<Duration>) -> Variant {
+        Variant {
+            linger,
+            ..Variant::default()
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_two_minutes_for_an_agent_and_ten_for_a_human() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.agent_linger, AGENT);
+        assert_eq!(defaults.default_linger, HUMAN);
+    }
+
+    #[test]
+    fn a_variant_linger_wins_for_any_starter() {
+        let own = Duration::from_secs(30);
+        for starter in [HolderKind::Agent, HolderKind::Human] {
+            let got = linger_for(
+                &service(None),
+                Some(&variant(Some(own))),
+                starter,
+                &settings(),
+            );
+            assert_eq!(got, own);
+        }
+    }
+
+    #[test]
+    fn a_variant_without_linger_takes_the_agent_linger_for_any_starter() {
+        for starter in [HolderKind::Agent, HolderKind::Human] {
+            let got = linger_for(&service(None), Some(&variant(None)), starter, &settings());
+            assert_eq!(got, AGENT);
+        }
+    }
+
+    #[test]
+    fn service_linger_does_not_apply_to_a_variant_instance() {
+        let svc = service(Some(Duration::from_secs(45)));
+        let got = linger_for(&svc, Some(&variant(None)), HolderKind::Human, &settings());
+        assert_eq!(got, AGENT);
+    }
+
+    #[test]
+    fn a_service_linger_wins_for_any_starter() {
+        let own = Duration::from_secs(45);
+        for starter in [HolderKind::Agent, HolderKind::Human] {
+            let got = linger_for(&service(Some(own)), None, starter, &settings());
+            assert_eq!(got, own);
+        }
+    }
+
+    #[test]
+    fn an_agent_starter_without_any_linger_takes_the_agent_linger() {
+        let got = linger_for(&service(None), None, HolderKind::Agent, &settings());
+        assert_eq!(got, AGENT);
+    }
+
+    #[test]
+    fn a_human_starter_without_any_linger_takes_the_default_linger() {
+        let got = linger_for(&service(None), None, HolderKind::Human, &settings());
+        assert_eq!(got, HUMAN);
+    }
 }

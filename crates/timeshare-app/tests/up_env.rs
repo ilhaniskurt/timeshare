@@ -120,7 +120,7 @@ fn a_value_can_have_equals_and_be_empty() -> TestResult {
 #[test]
 fn adhoc_variant_starts_with_the_pairs() -> TestResult {
     let mut world = world(&[web_with_env()], &[]);
-    world.settings_mut().default_linger = Duration::from_secs(420);
+    world.settings_mut().agent_linger = Duration::from_secs(420);
     let played = answer(&world);
     let env = [("LoadTest__Enabled", "true"), ("MODE", "load")];
 

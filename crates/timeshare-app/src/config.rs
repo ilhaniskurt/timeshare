@@ -33,7 +33,8 @@ pub struct ServiceConfig {
     pub enabled: bool,
     pub preferred_port: Option<u16>,
     pub max_instances: Option<u32>,
-    /// `None` takes `Settings::default_linger`.
+    /// `None` takes `Settings::agent_linger` for an instance that an agent started, else
+    /// `Settings::default_linger`.
     pub linger: Option<Duration>,
     /// Script paths relative to the config root, one entry per script. A command that
     /// runs one of them directly is refused with a hint to use `timeshare up`.
@@ -173,7 +174,7 @@ fn canonical_json(v: &serde_json::Value, out: &mut String) {
 /// A named set of overrides for the services of a project.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Variant {
-    /// `None` takes `Settings::default_linger`; the `linger` of the service does not apply.
+    /// `None` takes `Settings::agent_linger`; the `linger` of the service does not apply.
     pub linger: Option<Duration>,
     pub services: BTreeMap<ServiceName, VariantService>,
 }

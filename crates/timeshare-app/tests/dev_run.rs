@@ -554,6 +554,24 @@ fn default_profile_here_creates_human_claim() -> TestResult {
 }
 
 #[test]
+fn an_instance_that_dev_up_started_lingers_the_human_default() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![name("api")];
+    let world = human_world(&[svc("api"), web]);
+    let played = answer(&world);
+
+    let run = begin(&world, None)?;
+    execute(&world, &run)?;
+
+    let instances = world.store().instances()?;
+    assert_eq!(instances.len(), 2);
+    for inst in instances {
+        assert_eq!(inst.linger, Duration::from_mins(10), "{}", inst.id.0);
+    }
+    played.check()
+}
+
+#[test]
 fn named_profile_starts_only_its_services() -> TestResult {
     let world = human_world(&[svc("web"), svc("api")]);
     with_profile(&world, "front", &["web"], Mode::Here)?;
