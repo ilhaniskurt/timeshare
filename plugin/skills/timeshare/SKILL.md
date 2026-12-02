@@ -20,8 +20,15 @@ Other sessions, and the user, depend on the instances you see.
    `dotnet run`, `dotnet watch`, `python -m http.server` or a project launch script for a
    configured service, even when the user names that command. Use `timeshare up <service>`.
    A guard hook denies such commands, also behind a wrapper script (`./with-db.sh dotnet
-   run`), as a built dll (`dotnet Api.dll`) and as the binary of the npm script (`npx vite`);
-   its message names the `timeshare up` command to run.
+   run`), as a built dll (`dotnet Api.dll`) and as the binary of the npm script (`npx vite`).
+   Its message gives three paths. Follow the first one that fits:
+   - **Use the running service:** `timeshare up <service>` (MCP tool `up`). It returns the URL.
+   - **Other settings, for example a test database:** `timeshare up <service> --variant
+     <name>` (rule 13). The message lists the variants of `timeshare.toml`, or says that there
+     is none; `--env KEY=VALUE` adds env for the service.
+   - **Neither does what you need:** stop. Report it to the user, or to the agent that gave
+     you the task. Do not start the service another way: not directly, not through a wrapper
+     script, not with `npx`, not from the build output.
 3. **Prefer joining.** `timeshare up web` (mode `auto`) joins a matching `web` and resolves
    its dependencies (e.g. `api`) the same way. For frontend-only work, share the running
    backend. Start a backend of your own only for a backend change the running one lacks.

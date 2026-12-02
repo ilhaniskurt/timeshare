@@ -37,7 +37,32 @@ project = "src/Api/Api.csproj"
 "#;
 
 const LAUNCH: &str = "dotnet run --project src/Api/Api.csproj";
-const DENY: &str = "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"api is managed by timeshare. Use: timeshare up api\"}}\n";
+/// The `PreToolUse` answer that denies `LAUNCH`, for a config with no variant.
+fn deny() -> String {
+    deny_with("This project has no variant in timeshare.toml.")
+}
+
+/// The answer with `variants` as the variants sentence. The reason is spec 7.3: one JSON string
+/// whose `\n` are line breaks.
+fn deny_with(variants: &str) -> String {
+    let reason = format!(
+        "api is a dev service of this project. timeshare runs it for all sessions, so do not \
+start it directly, through a wrapper script, with npx, or from the build output.\n\
+- To use it: MCP tool `up` with services [\"api\"], or `timeshare up api`. It returns the URL.\n\
+- For a separate instance with other settings (for example a test database):\n  \
+`timeshare up api --variant <name>`. {variants} Other env: add `--env KEY=VALUE`.\n\
+- If neither does what you need, stop and report that to the user or to the agent that gave \
+you this task. Do not start the service a different way."
+    );
+    format!(
+        "{}\n",
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }})
+    )
+}
 
 /// One simulated Claude Code session: its id and its anchor.
 struct Sess {
@@ -350,8 +375,31 @@ fn hook_outside_project_is_silent() -> TestResult {
 fn pretooluse_denies_service_launch_json_exact() -> TestResult {
     let world = World::new(Some(CONFIG))?;
     let sess = Sess::new("s-1")?;
-    assert_eq!(world.bash(&sess, LAUNCH)?, DENY);
-    assert_eq!(world.bash(&sess, "cd src/Api && dotnet watch")?, DENY);
+    assert_eq!(world.bash(&sess, LAUNCH)?, deny());
+    assert_eq!(world.bash(&sess, "cd src/Api && dotnet watch")?, deny());
+    Ok(())
+}
+
+#[test]
+fn pretooluse_denial_has_real_line_breaks_and_the_variants_of_the_config() -> TestResult {
+    let config = format!(
+        "{CONFIG}\n[variants.testdb]\n\n[variants.testdb.services.api.env]\nDB = \"test\"\n"
+    );
+    let world = World::new(Some(&config))?;
+    let sess = Sess::new("s-1")?;
+
+    let out = world.bash(&sess, LAUNCH)?;
+
+    assert_eq!(out, deny_with("Variants here: testdb."));
+    let answer: Value = serde_json::from_str(&out)?;
+    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .ok_or("the reason is not a string")?;
+    assert_eq!(reason.lines().count(), 5, "{reason}");
+    assert!(
+        !out.trim_end().contains('\n'),
+        "the answer is one line of JSON"
+    );
     Ok(())
 }
 
@@ -444,7 +492,7 @@ fn event_flag_overrides_hook_event_name() -> TestResult {
     let out = run_with(cmd, &input.to_string())?;
 
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(stdout(&out)?, DENY);
+    assert_eq!(stdout(&out)?, deny());
     Ok(())
 }
 
@@ -740,7 +788,7 @@ fn guard_deny_does_not_record_activity() -> TestResult {
     let idle = world.session(&sess)?;
     assert!(matches!(idle.activity, Activity::Idle { .. }));
 
-    assert_eq!(world.bash(&sess, LAUNCH)?, DENY);
+    assert_eq!(world.bash(&sess, LAUNCH)?, deny());
 
     assert_eq!(world.session(&sess)?, idle, "no activity recorded");
     let after = world
@@ -866,7 +914,7 @@ fn hook_in_project_under_20ms() -> TestResult {
     let launch = input.replace("ls -la", LAUNCH);
     assert_eq!(
         stdout(&run_with(world.command(&exe, &sess), &launch)?)?,
-        DENY
+        deny()
     );
 
     let mut times: Vec<Duration> = Vec::new();
@@ -914,7 +962,7 @@ fn hook_skips_a_state_file_with_another_schema() -> TestResult {
         context.contains("timeshare: api running at http://localhost:20500 "),
         "{context}"
     );
-    assert_eq!(world.bash(&sess, LAUNCH)?, DENY);
+    assert_eq!(world.bash(&sess, LAUNCH)?, deny());
     assert!(!world.error_log().exists());
     Ok(())
 }

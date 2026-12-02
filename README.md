@@ -98,7 +98,9 @@ timeshare leave docs   # stop holding it; it stops when the linger time ends
 
 In Claude Code, ask the agent to "start the docs server". The skill makes it use
 `timeshare up`. If it tries `python3 -m http.server` directly, the guard hook denies the
-command.
+command. The denial says what to do instead: use `up`, use `up --variant <name>` (with
+`--env KEY=VALUE` for other env) for an instance with other settings, or stop and report to the
+user.
 
 Every session that starts in a project with a `timeshare.toml` gets a short intro from the
 `SessionStart` hook, also when nothing runs: the services, how to use one (`up`) and how to

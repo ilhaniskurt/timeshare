@@ -3,7 +3,9 @@
 
 mod common;
 
-use common::{MAIN, WT, hold, identity, name, project, running, stored_opt, svc, world};
+use common::{
+    MAIN, WT, hold, identity, name, project, running, stored_opt, svc, with_variant, world,
+};
 use std::path::Path;
 use std::time::Duration;
 use timeshare_app::ports::config::ConfigError;
@@ -15,7 +17,7 @@ use timeshare_app::testing::{self, TestResult, World};
 use timeshare_app::usecases::activity::{
     ActivityKind, record_activity, record_work_dir, track_activity,
 };
-use timeshare_app::usecases::guard::{GuardDenial, guard_command};
+use timeshare_app::usecases::guard::guard_command;
 use timeshare_app::usecases::session_hooks::{
     EndReason, StartContext, session_end, session_start, subagent_start,
 };
@@ -338,15 +340,117 @@ fn guard_denies_service_launch_with_up_hint() -> TestResult {
 
     let verdict = guard_command(&deps, MAIN.as_ref(), "FOO=1 fake-server --port 3000");
 
-    assert_eq!(
-        verdict,
-        Ok(Some(GuardDenial {
-            service: name("web"),
-            shape: GuardShape::Direct,
-            reason: "web is managed by timeshare. Use: timeshare up web".into(),
-        }))
+    let denial = verdict?.ok_or("the launch was not denied")?;
+    assert_eq!(denial.service, name("web"));
+    assert_eq!(denial.shape, GuardShape::Direct);
+    assert!(
+        denial.reason.contains("`timeshare up web`"),
+        "{}",
+        denial.reason
     );
     assert_eq!(world.lock().project_count(&project()), 0);
+    Ok(())
+}
+
+#[test]
+fn denial_names_up_the_variant_path_and_stop() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+
+    let denial = guard_command(&world.deps(), MAIN.as_ref(), "fake-server --port 3000")?
+        .ok_or("the launch was not denied")?;
+
+    assert_eq!(
+        denial.reason,
+        "api is a dev service of this project. timeshare runs it for all sessions, so do not \
+start it directly, through a wrapper script, with npx, or from the build output.\n\
+- To use it: MCP tool `up` with services [\"api\"], or `timeshare up api`. It returns the URL.\n\
+- For a separate instance with other settings (for example a test database):\n  \
+`timeshare up api --variant <name>`. Variants here: testdb. Other env: add `--env KEY=VALUE`.\n\
+- If neither does what you need, stop and report that to the user or to the agent that \
+gave you this task. Do not start the service a different way."
+    );
+    Ok(())
+}
+
+#[test]
+fn denial_lists_the_variants_in_sorted_order() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+    with_variant(&world, "zeta", None, &[])?;
+    with_variant(&world, "alpha", None, &[])?;
+
+    let denial = guard_command(&world.deps(), MAIN.as_ref(), "fake-server --port 3000")?
+        .ok_or("the launch was not denied")?;
+
+    assert!(
+        denial
+            .reason
+            .contains(" Variants here: alpha, zeta. Other env"),
+        "{}",
+        denial.reason
+    );
+    Ok(())
+}
+
+#[test]
+fn denial_without_variants_says_so() -> TestResult {
+    let world = world(&[svc("api")], &[]);
+
+    let denial = guard_command(&world.deps(), MAIN.as_ref(), "fake-server --port 3000")?
+        .ok_or("the launch was not denied")?;
+
+    assert!(
+        denial.reason.contains(
+            "This project has no variant in timeshare.toml. Other env: add `--env KEY=VALUE`."
+        ),
+        "{}",
+        denial.reason
+    );
+    assert!(
+        !denial.reason.contains("Variants here"),
+        "{}",
+        denial.reason
+    );
+    Ok(())
+}
+
+#[test]
+fn denial_has_no_workaround_words() -> TestResult {
+    let mut web = svc("web");
+    web.guard = vec!["scripts/dev.sh".into()];
+    let world = world(&[svc("api"), web], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    let deps = world.deps();
+
+    for command in ["fake-server --port 3000", "./scripts/dev.sh"] {
+        let denial = guard_command(&deps, MAIN.as_ref(), command)?
+            .ok_or_else(|| format!("not denied: {command}"))?;
+        for word in ["dll directly", "TIMESHARE_", "bypass"] {
+            assert!(!denial.reason.contains(word), "{word}: {}", denial.reason);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn denial_names_the_service_in_every_command() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+
+    let denial = guard_command(
+        &world.deps(),
+        MAIN.as_ref(),
+        "FOO=1 fake-server --port 3000",
+    )?
+    .ok_or("the launch was not denied")?;
+
+    assert!(denial.reason.starts_with("web is a dev service"));
+    assert!(denial.reason.contains("services [\"web\"]"));
+    assert!(denial.reason.contains("`timeshare up web`"));
+    assert!(
+        denial
+            .reason
+            .contains("`timeshare up web --variant <name>`")
+    );
     Ok(())
 }
 
@@ -361,10 +465,7 @@ fn guard_denial_of_a_guard_pattern_has_the_script_shape() -> TestResult {
 
     assert_eq!(denial.shape, GuardShape::Script);
     assert_eq!(denial.service, name("web"));
-    assert_eq!(
-        denial.reason,
-        "web is managed by timeshare. Use: timeshare up web"
-    );
+    assert!(denial.reason.starts_with("web is a dev service"));
     Ok(())
 }
 
@@ -429,7 +530,7 @@ fn guard_gives_a_runtime_the_facts_of_its_service() -> TestResult {
 }
 
 #[test]
-fn guard_denies_a_guard_pattern() {
+fn guard_denies_a_guard_pattern() -> TestResult {
     let mut web = svc("web");
     web.guard = vec!["scripts/dev.sh".into()];
     let world = world(&[web], &[]);
@@ -441,12 +542,14 @@ fn guard_denies_a_guard_pattern() {
         "cd scripts && ./dev.sh",
         "/w/main/scripts/dev.sh",
     ] {
-        assert_eq!(
-            guard_command(&deps, MAIN.as_ref(), command).map(|denial| denial.map(|d| d.reason)),
-            Ok(Some(
-                "web is managed by timeshare. Use: timeshare up web".into()
-            )),
-            "{command}"
+        let denial = guard_command(&deps, MAIN.as_ref(), command)
+            .ok()
+            .flatten()
+            .ok_or_else(|| format!("not denied: {command}"))?;
+        assert!(
+            denial.reason.contains("`timeshare up web`"),
+            "{command}: {}",
+            denial.reason
         );
     }
     assert_eq!(
@@ -457,6 +560,7 @@ fn guard_denies_a_guard_pattern() {
         guard_command(&deps, MAIN.as_ref(), "cat scripts/dev.sh"),
         Ok(None)
     );
+    Ok(())
 }
 
 #[test]

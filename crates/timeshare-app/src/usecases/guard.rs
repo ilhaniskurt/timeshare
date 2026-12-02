@@ -7,7 +7,7 @@ use std::path::Path;
 use timeshare_domain::guard::{
     GuardShape, LaunchSignature, ServiceSignature, TokenPattern, guard_check,
 };
-use timeshare_domain::ids::ServiceName;
+use timeshare_domain::ids::{ServiceName, VariantName};
 
 /// Why a command was denied.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,9 +63,31 @@ pub fn guard_command(
     Ok(guard_check(command, cwd, &sigs).map(|hit| {
         let service = &hit.service.0;
         GuardDenial {
-            reason: format!("{service} is managed by timeshare. Use: timeshare up {service}"),
+            reason: denial_text(service, config.variants.keys()),
             shape: hit.shape,
             service: hit.service,
         }
     }))
+}
+
+/// The text of a denial: use `up`, use a variant for other settings, else stop and report.
+/// The lines are joined with `\n`; the hook puts them in a JSON string.
+fn denial_text<'a>(service: &str, variants: impl Iterator<Item = &'a VariantName>) -> String {
+    let names: Vec<&str> = variants.map(|v| v.0.as_str()).collect();
+    let variants_here = if names.is_empty() {
+        "This project has no variant in timeshare.toml.".to_owned()
+    } else {
+        format!("Variants here: {}.", names.join(", "))
+    };
+    format!(
+        "{service} is a dev service of this project. timeshare runs it for all sessions, so do \
+not start it directly, through a wrapper script, with npx, or from the build output.\n\
+- To use it: MCP tool `up` with services [\"{service}\"], or `timeshare up {service}`. It \
+returns the URL.\n\
+- For a separate instance with other settings (for example a test database):\n  \
+`timeshare up {service} --variant <name>`. {variants_here} Other env: add \
+`--env KEY=VALUE`.\n\
+- If neither does what you need, stop and report that to the user or to the agent that gave \
+you this task. Do not start the service a different way."
+    )
 }
