@@ -23,7 +23,7 @@ use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver};
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::claim::Note;
 use timeshare_domain::event::EventKind;
-use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName, VariantName};
 use timeshare_domain::instance::{
     Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
 };
@@ -47,6 +47,7 @@ fn request(cwd: &str, service: &str, take: &[&str]) -> RestartRequest {
         cwd: cwd.into(),
         hint: CallerHint::default(),
         service: name(service),
+        variant: None,
         take: common::take(take),
         instance: None,
     }
@@ -1003,5 +1004,60 @@ fn restart_take_of_a_variant_instance_is_a_usage_error() -> TestResult {
     assert!(matches!(err, AppError::Usage(_)), "{err:?}");
     assert_eq!(world.store().take_request(&inst.id)?, None);
     assert_eq!(world.stored(&inst.id)?, inst);
+    Ok(())
+}
+
+fn in_variant(cwd: &str, service: &str, variant: &str) -> RestartRequest {
+    RestartRequest {
+        variant: Some(VariantName(variant.into())),
+        ..request(cwd, service, &[])
+    }
+}
+
+#[test]
+fn restart_with_variant_restarts_that_instance() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut default = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut default, CALLER, HolderKind::Agent)?;
+    let mut in_testdb = running_variant(&world, "web", MAIN, 200, "testdb")?;
+    hold(&world, &mut in_testdb, CALLER, HolderKind::Agent)?;
+    let supervisor = restart_on_request(&world, &in_testdb);
+
+    let report = restart(&world.deps(), &in_variant(MAIN, "web", "testdb"))?;
+
+    taken(supervisor)?;
+    assert_eq!(report.instance, in_testdb.id);
+    assert_eq!(report.variant, Some(VariantName("testdb".into())));
+    assert_eq!(world.stored(&default.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+#[test]
+fn restart_with_a_variant_that_no_instance_has_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut default = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut default, CALLER, HolderKind::Agent)?;
+
+    let err = expect_err(restart(&world.deps(), &in_variant(MAIN, "web", "testdb")))?;
+
+    assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    assert_eq!(world.stored(&default.id)?, default);
+    Ok(())
+}
+
+#[test]
+fn restart_without_flag_takes_the_default_before_a_held_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut in_testdb = running_variant(&world, "web", MAIN, 200, "testdb")?;
+    hold(&world, &mut in_testdb, CALLER, HolderKind::Agent)?;
+    let mut default = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut default, CALLER, HolderKind::Agent)?;
+    let supervisor = restart_on_request(&world, &default);
+
+    let report = run(&world, MAIN, "web", &[], false)?;
+
+    taken(supervisor)?;
+    assert_eq!(report.instance, default.id);
+    assert_eq!(world.stored(&in_testdb.id)?.state, InstanceState::Ready);
     Ok(())
 }

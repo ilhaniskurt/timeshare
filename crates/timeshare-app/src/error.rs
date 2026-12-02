@@ -25,9 +25,13 @@ pub enum AppError {
     Usage(String),
     Config(ConfigError),
     /// `requested` are the services the caller named; other reports are dependencies.
+    /// `variant` is the variant the call named, and `with_env` whether it gave `--env`
+    /// pairs (the hint commands name them, never their values).
     Unresolved {
         reports: Vec<MismatchReport>,
         requested: Vec<ServiceName>,
+        variant: Option<VariantName>,
+        with_env: bool,
     },
     Capacity {
         service: ServiceName,
@@ -191,20 +195,44 @@ impl AppError {
                 format!("timeshare up {} --variant <other-name> --env …", service.0),
             ];
         }
-        let Self::Unresolved { reports, requested } = self else {
+        let Self::Unresolved {
+            reports,
+            requested,
+            variant,
+            with_env,
+        } = self
+        else {
             return Vec::new();
+        };
+        // The pairs belong to the services the call names: a dependency gets the variant only.
+        let call = |named: bool| {
+            let mut tail = variant
+                .as_ref()
+                .map_or_else(String::new, |v| format!(" --variant {}", v.0));
+            if *with_env && named {
+                tail.push_str(" --env …");
+            }
+            tail
         };
         let named: Vec<&str> = requested.iter().map(|s| s.0.as_str()).collect();
         let mut hints: Vec<String> = Vec::new();
         for r in reports {
             let svc = &r.service.0;
-            let first = if requested.contains(&r.service) {
-                format!("timeshare up {svc} --shared")
+            let asked = requested.contains(&r.service);
+            let first = if asked {
+                format!("timeshare up {svc} --shared{}", call(true))
             } else {
-                format!("timeshare up {} --shared-deps", named.join(" "))
+                format!(
+                    "timeshare up {} --shared-deps{}",
+                    named.join(" "),
+                    call(true)
+                )
             };
             push_unique(&mut hints, first);
-            push_unique(&mut hints, format!("timeshare up {svc} --here"));
+            push_unique(
+                &mut hints,
+                format!("timeshare up {svc} --here{}", call(asked)),
+            );
         }
         hints
     }
@@ -402,6 +430,8 @@ mod tests {
                 AppError::Unresolved {
                     reports: Vec::new(),
                     requested: Vec::new(),
+                    variant: None,
+                    with_env: false,
                 },
                 10,
                 "mismatch",
@@ -499,6 +529,8 @@ mod tests {
         let err = AppError::Unresolved {
             reports: vec![report("web")],
             requested: vec![svc()],
+            variant: None,
+            with_env: false,
         };
         assert_eq!(
             err.hint_commands(),
@@ -519,6 +551,8 @@ mod tests {
         let err = AppError::Unresolved {
             reports: vec![report("api"), report("db"), report("web")],
             requested: vec![svc(), ServiceName("admin".into())],
+            variant: None,
+            with_env: false,
         };
         assert_eq!(
             err.hint_commands(),
@@ -529,6 +563,43 @@ mod tests {
                 "timeshare up web --shared",
                 "timeshare up web --here",
             ]
+        );
+    }
+
+    #[test]
+    fn unresolved_hints_carry_the_variant_of_the_call() {
+        let err = AppError::Unresolved {
+            reports: vec![report("web")],
+            requested: vec![svc()],
+            variant: Some(VariantName("testdb".into())),
+            with_env: false,
+        };
+        assert_eq!(
+            err.hint_commands(),
+            vec![
+                "timeshare up web --shared --variant testdb",
+                "timeshare up web --here --variant testdb"
+            ]
+        );
+    }
+
+    #[test]
+    fn unresolved_hints_of_a_call_with_env_pairs_name_no_value() {
+        let err = AppError::Unresolved {
+            reports: vec![report("api"), report("web")],
+            requested: vec![svc()],
+            variant: Some(VariantName("testdb".into())),
+            with_env: true,
+        };
+        assert_eq!(
+            err.hint_commands(),
+            vec![
+                "timeshare up web --shared-deps --variant testdb --env …",
+                "timeshare up api --here --variant testdb",
+                "timeshare up web --shared --variant testdb --env …",
+                "timeshare up web --here --variant testdb --env …",
+            ],
+            "the pairs belong to the services the call names, not to a dependency"
         );
     }
 

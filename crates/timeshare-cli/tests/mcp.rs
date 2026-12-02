@@ -258,6 +258,132 @@ async fn up_with_a_variant_starts_an_instance_in_it_and_a_bad_one_is_a_usage_err
 }
 
 #[tokio::test]
+async fn restart_logs_leave_and_note_have_a_variant_parameter_and_hold_has_none() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    for tool in ["restart", "logs", "leave", "note"] {
+        let t = tools
+            .iter()
+            .find(|t| t.name == tool)
+            .ok_or_else(|| format!("no {tool} tool"))?;
+        let schema = Value::Object((*t.input_schema).clone());
+        let help = schema["properties"]["variant"]["description"]
+            .as_str()
+            .ok_or_else(|| format!("{tool} has no variant parameter"))?;
+        assert!(help.contains("variant"), "{tool}: {help}");
+    }
+    let hold = tools
+        .iter()
+        .find(|t| t.name == "hold")
+        .ok_or("no hold tool")?;
+    assert!(
+        hold.input_schema["properties"].get("variant").is_none(),
+        "hold names no service, so no variant"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_logs_note_and_leave_act_on_the_variant_they_name() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+    let default_id = env["data"]["services"][0]["instance"].clone();
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let variant_id = env["data"]["services"][0]["instance"].clone();
+    assert_ne!(default_id, variant_id);
+
+    let (is_error, env) = call(
+        &client,
+        "restart",
+        json!({"service": "web", "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(env["data"]["instance"], variant_id, "{env}");
+    assert_eq!(env["data"]["variant"], "testdb");
+
+    let (is_error, env) = call(
+        &client,
+        "logs",
+        json!({"service": "web", "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    assert!(env["data"]["lines"].is_array(), "{env}");
+
+    let (is_error, env) = call(
+        &client,
+        "note",
+        json!({"services": ["web"], "variant": "testdb", "text": "on testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let notes: Vec<_> = world
+        .store()
+        .instances()?
+        .into_iter()
+        .map(|i| {
+            (
+                i.key.variant.map(|v| v.0),
+                i.holders.first().and_then(|c| c.note.clone()).is_some(),
+            )
+        })
+        .collect();
+    assert!(notes.contains(&(Some("testdb".into()), true)), "{notes:?}");
+    assert!(notes.contains(&(None, false)), "{notes:?}");
+
+    let (is_error, env) = call(
+        &client,
+        "leave",
+        json!({"services": ["web"], "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(env["data"]["left"], json!([variant_id]));
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bad_variant_or_a_variant_without_a_service_is_a_usage_error() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let client = world.client().await?;
+    for (tool, args) in [
+        ("restart", json!({"service": "web", "variant": "a/b"})),
+        ("logs", json!({"service": "web", "variant": "a/b"})),
+        ("leave", json!({"services": ["web"], "variant": "a/b"})),
+        ("leave", json!({"all": true, "variant": "testdb"})),
+        ("note", json!({"variant": "testdb", "text": "x"})),
+    ] {
+        let (is_error, env) = call(&client, tool, args).await?;
+        assert!(is_error, "{tool}: {env}");
+        assert_eq!(env["code"], "usage", "{tool}: {env}");
+    }
+    let (is_error, env) = call(
+        &client,
+        "logs",
+        json!({"service": "web", "variant": "nope"}),
+    )
+    .await?;
+    assert!(is_error, "{env}");
+    assert_eq!(env["code"], "not_found");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn up_has_an_env_parameter_that_says_where_the_values_are_kept() -> TestResult {
     let world = World::new()?;
     let client = world.client().await?;

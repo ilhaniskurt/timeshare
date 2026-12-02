@@ -6,7 +6,7 @@ use crate::error::AppError;
 use crate::ports::config::LoadedConfig;
 use crate::ports::session::CallerHint;
 use crate::usecases::caller::{
-    check_services, emit, load_project, pick_instance, project_instance, touch_session,
+    check_services, emit, load_project, named, pick_instance, project_instance, touch_session,
 };
 use crate::usecases::claims_view::busy_unsettled;
 use crate::usecases::launch::launch_plan;
@@ -26,7 +26,7 @@ use timeshare_domain::capability::{
     Grant, TakePlan, TakeRequest, VictimAction, auto_grant, plan_take,
 };
 use timeshare_domain::event::EventKind;
-use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, ServiceName, VariantName};
 use timeshare_domain::instance::{Instance, InstanceEvent};
 use timeshare_domain::session::SessionKey;
 
@@ -49,6 +49,8 @@ pub struct RestartRequest {
     pub hint: CallerHint,
     /// Must be the service of `instance` when that is set.
     pub service: ServiceName,
+    /// Restart the instance in this variant. `instance` makes it unused.
+    pub variant: Option<VariantName>,
     pub take: Take,
     /// Restart exactly this instance instead of the one `service` picks. It must be in the
     /// project of `cwd` (else `NotFound`); its own checkout supplies the config, the
@@ -176,9 +178,15 @@ fn restart_target<'a>(
             &req.service,
             &scene.loaded.checkout.root,
             Some(key),
+            req.variant.as_ref(),
         ),
     };
-    found.ok_or_else(|| AppError::NotFound(format!("no instance of {} to restart", req.service.0)))
+    found.ok_or_else(|| {
+        AppError::NotFound(format!(
+            "no instance of {} to restart",
+            named(&req.service, req.variant.as_ref())
+        ))
+    })
 }
 
 /// The capabilities named by `take` (`all` = every capability the service lists).

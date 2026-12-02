@@ -3,7 +3,7 @@
 use super::rich::up::Took;
 use super::up::{ServiceView, note_work_dir, service_text, up_error_text};
 use super::{Ctx, rich};
-use crate::args::TakeArgs;
+use crate::args::{TakeArgs, VariantArg};
 use crate::output::Done;
 use crate::term::up_live::{Area, Board, took_of};
 use timeshare_app::deps::Deps;
@@ -11,13 +11,15 @@ use timeshare_app::error::AppError;
 use timeshare_app::usecases::restart::{RestartRequest, restart, restart_with};
 use timeshare_domain::ids::ServiceName;
 
-pub(crate) fn run(ctx: &Ctx, service: &str, take: &TakeArgs) -> Done {
+pub(crate) fn run(ctx: &Ctx, service: &str, take: &TakeArgs, variant: &VariantArg) -> Done {
     let mut took = Took::new();
-    let result = take.take().and_then(|take| {
+    let asked = take.take().and_then(|take| Ok((take, variant.name()?)));
+    let result = asked.and_then(|(take, variant)| {
         let req = RestartRequest {
             cwd: ctx.cwd.clone(),
             hint: ctx.hint.clone(),
             service: ServiceName(service.to_owned()),
+            variant,
             take,
             instance: None,
         };

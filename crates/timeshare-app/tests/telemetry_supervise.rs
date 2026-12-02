@@ -362,7 +362,10 @@ fn leave_web(world: &World) -> TestResult {
         &world.deps(),
         MAIN.as_ref(),
         &CallerHint::default(),
-        Target::Services(vec![timeshare_domain::ids::ServiceName("web".into())]),
+        Target::Services {
+            names: vec![timeshare_domain::ids::ServiceName("web".into())],
+            variant: None,
+        },
     )?;
     Ok(())
 }

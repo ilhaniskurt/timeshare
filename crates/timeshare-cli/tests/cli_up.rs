@@ -864,6 +864,184 @@ fn other_env_values_for_a_running_variant_are_a_mismatch_that_starts_nothing() -
     leave_and_wait(&world)
 }
 
+/// The stored instance of `api` in `variant` (`None` is the default instance).
+#[track_caller]
+fn api_in(world: &World, variant: Option<&str>) -> TestResult<Instance> {
+    world
+        .instances()?
+        .into_iter()
+        .find(|i| i.key.variant.as_ref().map(|v| v.0.as_str()) == variant)
+        .ok_or_else(|| format!("no instance in variant {variant:?}").into())
+}
+
+fn note_of(inst: &Instance) -> Option<&str> {
+    inst.holders
+        .first()
+        .and_then(|c| c.note.as_ref())
+        .map(timeshare_domain::claim::Note::as_str)
+}
+
+#[test]
+fn restart_logs_note_and_leave_take_a_variant_and_stop_takes_it_too() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let json = |args: &[&str]| -> TestResult<Value> {
+        Ok(serde_json::from_str(&world.ok("sess-ab12", args)?)?)
+    };
+    world.ok("sess-ab12", &["up", "api"])?;
+    world.ok("sess-ab12", &["up", "api", "--variant", "testdb"])?;
+    let default_before = api_in(&world, None)?;
+    let variant_before = api_in(&world, Some("testdb"))?;
+
+    let restarted = json(&["--json", "restart", "api", "--variant", "testdb"])?;
+
+    let service = &restarted["data"];
+    assert_eq!(service["action"], "restarted", "{restarted}");
+    assert_eq!(service["variant"], "testdb", "{restarted}");
+    assert!(
+        service["instance"]
+            .as_str()
+            .is_some_and(|id| id.ends_with(".0.testdb")),
+        "{restarted}"
+    );
+    assert_ne!(
+        api_in(&world, Some("testdb"))?.child,
+        variant_before.child,
+        "the variant instance got a new child"
+    );
+    assert_eq!(
+        api_in(&world, None)?.child,
+        default_before.child,
+        "the default instance was not restarted"
+    );
+
+    let log = json(&["--json", "logs", "api", "--variant", "testdb"])?;
+    assert!(log["data"]["lines"].is_array(), "{log}");
+
+    world.ok(
+        "sess-ab12",
+        &["note", "api", "--variant", "testdb", "on testdb"],
+    )?;
+    assert_eq!(note_of(&api_in(&world, Some("testdb"))?), Some("on testdb"));
+    assert_eq!(note_of(&api_in(&world, None)?), None);
+
+    let left = json(&["--json", "leave", "api", "--variant", "testdb"])?;
+    let left = left["data"]["left"].as_array().ok_or("no left list")?;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(
+        left[0].as_str().is_some_and(|id| id.ends_with(".0.testdb")),
+        "{left:?}"
+    );
+    assert_eq!(api_in(&world, Some("testdb"))?.holders, []);
+    assert_eq!(api_in(&world, None)?.holders.len(), 1);
+
+    // The variant instance has no holder left: the stop asks its supervisor to stop it.
+    let stopped = json(&["--json", "stop", "api", "--variant", "testdb"])?;
+    assert!(
+        stopped["data"]["stopped"][0]
+            .as_str()
+            .is_some_and(|id| id.ends_with(".0.testdb")),
+        "{stopped}"
+    );
+    assert!(
+        try_wait_until(|| Ok(api_in(&world, Some("testdb")).is_err()))?,
+        "the variant instance is gone"
+    );
+    assert_eq!(api_in(&world, None)?.holders.len(), 1);
+    leave_and_wait(&world)
+}
+
+#[test]
+fn a_variant_that_no_instance_has_is_not_found_and_a_bad_one_is_a_usage_error() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    world.ok("sess-ab12", &["up", "api"])?;
+    let before = world.instances()?;
+
+    for args in [
+        &["restart", "api", "--variant", "testdb"][..],
+        &["logs", "api", "--variant", "testdb"],
+        &["stop", "api", "--variant", "testdb"],
+    ] {
+        let out = world.run("sess-ab12", args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(17),
+            "{args:?}: {}",
+            support::show(&out)
+        );
+    }
+    // Nothing of the service is held in that variant: leave has nothing to do.
+    let left = world.ok(
+        "sess-ab12",
+        &["--json", "leave", "api", "--variant", "testdb"],
+    )?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&left)?["data"]["left"],
+        serde_json::json!([])
+    );
+
+    for args in [
+        &["stop", "api", "--variant", "a/b"][..],
+        &["restart", "api", "--variant", "a/b"],
+        &["logs", "api", "--variant", "a/b"],
+        &["leave", "api", "--variant", "a/b"],
+        &["note", "api", "--variant", "a/b", "text"],
+        &["stop", "--linger", "--variant", "testdb"],
+        &["stop", "--every", "--variant", "testdb"],
+        &["leave", "--all", "--variant", "testdb"],
+    ] {
+        let out = world.run("sess-ab12", args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            support::show(&out)
+        );
+    }
+    assert_eq!(
+        world.instances()?,
+        before,
+        "no command touched the instance"
+    );
+    leave_and_wait(&world)
+}
+
+#[test]
+fn the_stop_command_of_the_env_mismatch_hint_stops_the_variant_instance() -> TestResult {
+    let world = world_with_short_linger()?;
+    world.ok(
+        "sess-ab12",
+        &["up", "api", "--variant", "load", "--env", "A=1"],
+    )?;
+    let default = world.ok("sess-ab12", &["up", "api"])?;
+    drop(default);
+    let out = world.run(
+        "sess-cd34",
+        &["--json", "up", "api", "--variant", "load", "--env", "A=2"],
+    )?;
+    assert_eq!(out.status.code(), Some(10), "{}", support::show(&out));
+    let env: Value = serde_json::from_slice(&out.stdout)?;
+    let hint = env["error"]["hint_commands"][0]
+        .as_str()
+        .ok_or("no hint command")?;
+    let words: Vec<&str> = hint.split_whitespace().collect();
+    assert_eq!(&words[..1], ["timeshare"], "{hint}");
+
+    let stopped = world.run("sess-ab12", &words[1..])?;
+
+    assert_eq!(
+        stopped.status.code(),
+        Some(0),
+        "{}",
+        support::show(&stopped)
+    );
+    assert!(
+        try_wait_until(|| Ok(api_in(&world, Some("load")).is_err()))?,
+        "the hint command stopped the variant instance"
+    );
+    assert_eq!(world.instances()?.len(), 1, "the default instance runs on");
+    leave_and_wait(&world)
+}
+
 #[test]
 fn a_bad_env_is_a_usage_error_that_does_not_repeat_the_value() -> TestResult {
     let world = World::new()?;

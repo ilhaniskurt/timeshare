@@ -196,6 +196,8 @@ pub(super) fn unresolved_end(service: &str, notes: usize) -> DevRunEnd {
             }],
         }],
         requested: vec![svc(service)],
+        variant: None,
+        with_env: false,
     })
 }
 

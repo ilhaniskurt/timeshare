@@ -80,6 +80,14 @@ Other sessions, and the user, depend on the instances you see.
     them. Do not ask for the content of the variant's env file or put a secret on the
     command line. A variant instance never holds a capability, so `--take` with `--variant`
     is a usage error. `leave` it like any other service.
+    - **Reach a variant instance with the same flag.** `restart`, `logs`, `leave`, `note`
+      and `stop` take `--variant <name>` (MCP: `variant` on `restart`, `logs`, `leave` and
+      `note`). Without it they pick the instance you hold, a default instance before a
+      variant instance, and `leave <service>` drops your claims on the default and on every
+      variant instance of the service. Name the variant when you mean one of them, for
+      example `timeshare logs web --variant testdb` or
+      `timeshare stop web --variant testdb`. A name that no instance has is the usual "not
+      found" error; a bad name is a usage error (exit 2).
     - **Env that no variant has:** `--env KEY=VALUE` (repeatable; MCP: `env`, an object) with
       `--variant <name>` gives the services you name those env values, also in a `<name>`
       that `timeshare.toml` does not have (an ad hoc variant, for example
@@ -128,6 +136,7 @@ A test against a separate database, when `ls` or the context lists the variant `
 ```sh
 timeshare up web --variant testdb                # web and api in testdb, next to the default ones
 # ... run the tests against the URL it prints ...
+timeshare logs web --variant testdb              # the log of that instance, not of the default one
 timeshare leave web api
 ```
 
@@ -145,13 +154,13 @@ timeshare hold --for 30m
 | `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--note T]` | Join or start |
 | `timeshare up svc --variant NAME [--env KEY=VALUE]...` | Start or join the service (and its dependencies) in a variant of `timeshare.toml`: a separate instance with other env. `--env` adds env for the named service only (also in a new ad hoc variant name); never a secret |
 | `timeshare up svc --take CAP [--from INSTANCE]` | Take a capability (never from an instance others hold; ask the user) |
-| `timeshare note [svc...] "text"` / `note --clear [svc...]` | Set or clear your note |
+| `timeshare note [svc...] [--variant NAME] "text"` / `note --clear [svc...]` | Set or clear your note (`--variant` needs a service) |
 | `timeshare hold --for 30m` | Stay live while idle (max 60m) |
 | `timeshare events [--unseen]` | Restarts, crashes, holders, notes on what you hold |
-| `timeshare logs svc [-n 100] [-f]` | Service log (ANSI stripped unless `--raw`) |
-| `timeshare restart svc` | Restart in place, same port (only an instance you hold) |
-| `timeshare leave [svc...] [--all]` | Stop holding |
-| `timeshare stop svc` | Leave, and stop it if no live holder is left (`stop --linger` and `stop --every` are for the user only; they are refused in your session) |
+| `timeshare logs svc [-n 100] [-f] [--variant NAME]` | Service log (ANSI stripped unless `--raw`) |
+| `timeshare restart svc [--variant NAME]` | Restart in place, same port (only an instance you hold) |
+| `timeshare leave [svc...] [--variant NAME] [--all]` | Stop holding (every instance of the service, or with `--variant` only that variant) |
+| `timeshare stop svc [--variant NAME]` | Leave, and stop it if no live holder is left (`stop --linger` and `stop --every` are for the user only; they are refused in your session) |
 | `timeshare doctor` | Identity, state dir, config, ports |
 
 Add `--json` for the envelope:
@@ -164,7 +173,8 @@ The same operations as tools: `mcp__plugin_timeshare_timeshare__up` (mode `auto`
 `shared`, `here`; `shared_deps: true` for `--shared-deps`; `variant: "<name>"` for
 `--variant`; `env: {"KEY": "value"}` for `--env`), `..._leave`, `..._note`,
 `..._hold` (`{"minutes": 30}`, max 60), `..._events`, `..._ls`,
-`..._logs`, `..._restart`, `..._doctor`. Each returns the JSON envelope. Use them or the
+`..._logs`, `..._restart`, `..._doctor`. `..._leave`, `..._note`, `..._logs` and
+`..._restart` take `variant: "<name>"` for `--variant`. Each returns the JSON envelope. Use them or the
 CLI, whichever is at hand; the rules are the same.
 
 The tools act on the session's project dir. Pass `cwd` (an absolute path) when you work

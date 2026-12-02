@@ -5,15 +5,16 @@ use crate::error::AppError;
 use crate::ports::session::CallerHint;
 use crate::ports::store::SupervisorRequest;
 use crate::usecases::caller::{
-    check_services, drop_claim, load_project, pick_instance, project_instances, touch_session,
+    check_services, drop_claim, load_project, named, pick_instance, project_instances,
+    touch_session,
 };
 use crate::usecases::claims_view::{
     HolderLine, busy_unsettled, has_human_holder, has_live_holder, holder_lines,
     reap_dead_supervisors,
 };
 use crate::usecases::requests::Requests;
-use std::path::Path;
-use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName};
+use std::path::{Path, PathBuf};
+use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName, VariantName};
 use timeshare_domain::instance::{Instance, InstanceEvent, StopReason};
 use timeshare_domain::session::{HolderKind, SessionKey};
 
@@ -28,29 +29,37 @@ pub struct StopReport {
     pub warnings: Vec<String>,
 }
 
-/// Stops `service` for the caller. The whole command runs under the project lock.
+/// What the caller asked `stop` for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopRequest {
+    pub cwd: PathBuf,
+    pub hint: CallerHint,
+    pub service: ServiceName,
+    /// Stop the instance in this variant.
+    pub variant: Option<VariantName>,
+    /// Stop it now, even with other holders.
+    pub force: bool,
+}
+
+/// Stops the service of `req` for the caller, in its variant when it names one. The whole
+/// command runs under the project lock.
 ///
 /// Without `force` the caller leaves, and the instance stops only when no live holder is
 /// left. With `force` the instance stops now; an agent may not force-stop an instance
 /// that a live human holds. A running instance of a service that is no longer in the
 /// config can still be stopped. Other claims stay in the file: the supervisor deletes the
 /// instance when it has stopped.
-pub fn stop(
-    deps: &Deps,
-    cwd: &Path,
-    hint: &CallerHint,
-    service: &ServiceName,
-    force: bool,
-) -> Result<StopReport, AppError> {
-    let caller = deps.sessions.resolve(hint)?;
+pub fn stop(deps: &Deps, req: &StopRequest) -> Result<StopReport, AppError> {
+    let (service, force) = (&req.service, req.force);
+    let caller = deps.sessions.resolve(&req.hint)?;
     let key = caller.key();
-    let (loaded, project) = load_project(deps, cwd)?;
+    let (loaded, project) = load_project(deps, &req.cwd)?;
     let _lock = deps.lock.project(&project)?;
     let now = deps.clock.now();
     touch_session(deps, &caller, now)?;
     // A service removed from the config stays stoppable while an instance of it runs.
     let found =
-        resolve_instance(deps, &project, service, &loaded.checkout.root, &key).map_err(|e| {
+        resolve_instance(deps, &project, req, &loaded.checkout.root, &key).map_err(|e| {
             check_services(&loaded, std::slice::from_ref(service))
                 .err()
                 .unwrap_or(e)
@@ -95,18 +104,24 @@ pub fn stop(
     Ok(report)
 }
 
-/// The instance of `service` in `project` that [`pick_instance`] picks.
+/// The instance of the service of `req` in `project` that [`pick_instance`] picks.
 fn resolve_instance(
     deps: &Deps,
     project: &ProjectId,
-    service: &ServiceName,
+    req: &StopRequest,
     checkout: &Path,
     key: &SessionKey,
 ) -> Result<Instance, AppError> {
+    let (service, variant) = (&req.service, req.variant.as_ref());
     let instances = project_instances(deps, project)?;
-    pick_instance(&instances, service, checkout, Some(key))
+    pick_instance(&instances, service, checkout, Some(key), variant)
         .cloned()
-        .ok_or_else(|| AppError::NotFound(format!("no instance of {} to stop", service.0)))
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "no instance of {} to stop",
+                named(service, variant)
+            ))
+        })
 }
 
 /// Writes the Stop request, stores `inst` as Stopping, and notifies the supervisor.

@@ -396,6 +396,7 @@ fn restart_take_refusal_records_refused() -> TestResult {
         cwd: WT.into(),
         hint: CallerHint::default(),
         service: ServiceName("web".into()),
+        variant: None,
         take,
         instance: None,
     };

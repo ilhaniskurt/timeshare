@@ -462,3 +462,30 @@ fn a_variant_instance_stores_the_hash_of_the_launch_it_runs() -> TestResult {
     assert_ne!(in_testdb.config_hash, default.config_hash);
     played.check()
 }
+
+#[test]
+fn a_mismatch_in_a_variant_gives_hints_that_name_the_variant() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![name("api")];
+    let world = with_testdb(&[svc("api"), web], &[]);
+    running_variant(&world, "api", MAIN, 100, "testdb")?;
+
+    let err = expect_err(up(
+        &world.deps(),
+        &UpRequest {
+            mode: Mode::Here,
+            ..in_variant(WT, &["web"], "testdb")
+        },
+    ))?;
+
+    let hints = err.hint_commands();
+    assert!(
+        hints.contains(&"timeshare up web --shared-deps --variant testdb".to_owned()),
+        "{hints:?}"
+    );
+    assert!(
+        hints.contains(&"timeshare up api --here --variant testdb".to_owned()),
+        "{hints:?}"
+    );
+    Ok(())
+}

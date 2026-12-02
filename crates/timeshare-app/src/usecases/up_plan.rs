@@ -417,6 +417,8 @@ fn plan_layers(
         return Err(AppError::Unresolved {
             reports,
             requested: requested.to_vec(),
+            variant: req.variant.clone(),
+            with_env: !req.env.is_empty(),
         });
     }
     for p in layers.iter_mut().flatten() {

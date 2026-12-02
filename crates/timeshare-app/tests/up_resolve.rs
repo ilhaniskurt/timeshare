@@ -208,7 +208,10 @@ fn up_dependency_mismatch_aborts_whole_up() -> TestResult {
 
     let err = expect_err(up(&world.deps(), &req(WT, &["web"], Mode::Here)))?;
 
-    let AppError::Unresolved { reports, requested } = &err else {
+    let AppError::Unresolved {
+        reports, requested, ..
+    } = &err
+    else {
         return Err(format!("{err:?}").into());
     };
     let unresolved: Vec<&str> = reports.iter().map(|r| r.service.0.as_str()).collect();

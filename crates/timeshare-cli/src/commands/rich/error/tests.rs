@@ -31,6 +31,8 @@ fn mismatch() -> AppError {
             }],
         }],
         requested: vec![ServiceName("api".into())],
+        variant: None,
+        with_env: false,
     }
 }
 

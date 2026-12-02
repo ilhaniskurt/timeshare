@@ -437,6 +437,8 @@ mod tests {
                 }],
             }],
             requested: vec![ServiceName("api".into())],
+            variant: None,
+            with_env: false,
         };
         assert_eq!(
             up_error_text(&e),

@@ -97,6 +97,8 @@ pub(crate) enum UserCommand {
         service: String,
         #[command(flatten)]
         take: TakeArgs,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Start or stop your profile's services as a human holder (your terminal only;
     /// agents use `up` and `leave`).
@@ -124,8 +126,10 @@ pub(crate) enum UserCommand {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         services: Vec<String>,
         /// Leave every instance this session holds, in every project.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "variant")]
         all: bool,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Keep this session live while it is idle, for a while.
     Hold {
@@ -143,6 +147,8 @@ pub(crate) enum UserCommand {
         /// Clear the note instead of setting one.
         #[arg(long)]
         clear: bool,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Print the log of a service.
     Logs {
@@ -156,6 +162,8 @@ pub(crate) enum UserCommand {
         /// Keep ANSI escape sequences.
         #[arg(long)]
         raw: bool,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Leave a service and stop it when no live holder is left; or stop the lingering
     /// (`--linger`) or all (`--every`) instances of this project.
@@ -166,10 +174,10 @@ pub(crate) enum UserCommand {
         #[arg(long)]
         force: bool,
         /// Stop every instance in this project that no live holder uses (humans only).
-        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force"])]
+        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force", "variant"])]
         linger: bool,
         /// Stop every instance in this project, held or not; asks first (humans only).
-        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force"])]
+        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force", "variant"])]
         every: bool,
         /// Only instances a human started.
         #[arg(long, requires = "bulk")]
@@ -177,6 +185,8 @@ pub(crate) enum UserCommand {
         /// Do not ask.
         #[arg(short = 'y', long, requires = "every", conflicts_with_all = ["linger", "service"])]
         yes: bool,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Release dead sessions, reap dead supervisors and delete old files.
     Sweep {
@@ -446,6 +456,26 @@ pub(crate) enum DevAction {
     },
 }
 
+/// The `--variant` flag of the commands that pick an instance by its service.
+#[derive(Debug, Args)]
+pub(crate) struct VariantArg {
+    /// Act on the instance of the service in this variant (see `up --variant`). Without it,
+    /// the instance you hold, else this checkout's default instance.
+    #[arg(long, value_name = "NAME")]
+    pub variant: Option<String>,
+}
+
+impl VariantArg {
+    /// The variant the flag names. A name that cannot be a variant name is a usage error.
+    pub(crate) fn name(&self) -> Result<Option<VariantName>, AppError> {
+        Ok(self
+            .variant
+            .as_deref()
+            .map(VariantName::parse)
+            .transpose()?)
+    }
+}
+
 /// Capability takes, shared by `up` and `restart`.
 #[derive(Debug, Args)]
 pub(crate) struct TakeArgs {
@@ -547,7 +577,7 @@ mod tests {
     #[test]
     fn note_splits_into_services_and_text() -> TestResult {
         let cli = Cli::parse_from(["timeshare", "note", "web", "api", "on it"]);
-        let Command::User(UserCommand::Note { words, clear }) = cli.command else {
+        let Command::User(UserCommand::Note { words, clear, .. }) = cli.command else {
             return Err("not note".into());
         };
         assert_eq!(words, ["web", "api", "on it"]);
@@ -638,6 +668,50 @@ mod tests {
         assert_eq!(up.note.as_deref(), Some("hi"));
         assert!(Cli::try_parse_from(["timeshare", "up", "--new"]).is_err());
         assert!(Cli::try_parse_from(["timeshare", "restart"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_commands_that_pick_an_instance_take_a_variant() -> TestResult {
+        let variant_of = |argv: &[&str]| -> TestResult<Option<VariantName>> {
+            let full: Vec<&str> = ["timeshare"].iter().chain(argv).copied().collect();
+            match Cli::try_parse_from(full)?.command {
+                Command::User(
+                    UserCommand::Restart { variant, .. }
+                    | UserCommand::Leave { variant, .. }
+                    | UserCommand::Note { variant, .. }
+                    | UserCommand::Logs { variant, .. }
+                    | UserCommand::Stop { variant, .. },
+                ) => Ok(variant.name()?),
+                Command::User(_) | Command::Edge(_) => Err("not a command with a variant".into()),
+            }
+        };
+        let testdb = Some(VariantName("testdb".into()));
+        for argv in [
+            &["restart", "web", "--variant", "testdb"][..],
+            &["leave", "web", "--variant", "testdb"],
+            &["note", "web", "--variant", "testdb", "text"],
+            &["note", "web", "--clear", "--variant", "testdb"],
+            &["logs", "web", "--variant", "testdb"],
+            &["stop", "web", "--variant", "testdb"],
+        ] {
+            assert_eq!(variant_of(argv)?, testdb, "{argv:?}");
+        }
+        assert_eq!(variant_of(&["stop", "web"])?, None);
+        let bad = expect_err(variant_of(&["logs", "web", "--variant", "a/b"]))?;
+        assert!(format!("{bad:?}").contains("variant name"), "{bad:?}");
+        // The bulk commands and `leave --all` never take a variant.
+        for argv in [
+            &["stop", "--linger", "--variant", "testdb"][..],
+            &["stop", "--every", "--variant", "testdb"],
+            &["leave", "--all", "--variant", "testdb"],
+            &["leave", "--variant", "testdb"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["timeshare"].iter().chain(argv)).is_err(),
+                "{argv:?}"
+            );
+        }
         Ok(())
     }
 

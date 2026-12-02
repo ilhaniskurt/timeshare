@@ -466,6 +466,7 @@ fn restart_instance(s: &Shared, id: &InstanceId) -> Result<String, AppError> {
         cwd: s.cwd.clone(),
         hint: CallerHint::default(),
         service: service.clone(),
+        variant: instance.key.variant,
         take: Take::default(),
         instance: Some(id.clone()),
     };

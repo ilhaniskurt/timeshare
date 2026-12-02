@@ -196,6 +196,21 @@ Key notes:
   results have `"variant"` (`null` for a default instance). `ls` warns when the config no
   longer has the variant of a running instance: a relaunch of it fails.
 
+  `restart`, `logs`, `leave`, `note` and `stop` take `--variant <name>` too (MCP: the
+  `variant` parameter of `restart`, `logs`, `leave` and `note`; `hold` names no service and
+  has none). With it, the command acts on the instance of the service in that variant, also
+  an ad hoc one that `timeshare.toml` does not name; a name that no instance of the service
+  has gives the usual "not found" error of the command (`leave` has nothing to leave), and a
+  name that cannot be a variant name is a usage error. Without it, `restart`, `logs` and
+  `stop` pick as before: the instance you hold in this checkout, else one you hold, else the
+  default instance of this checkout; among the instances you hold, a default instance comes
+  before an instance in a variant, so a variant instance you hold is reached without the
+  flag only when you hold no default instance. Without it, `leave <service>` drops your
+  claims on the default instance and on every variant instance of the service, and
+  `note <service> "text"` sets the note on all of them. `--variant` needs a service
+  (`leave --all`, `note` with no service, `stop --linger` and `stop --every` refuse it with
+  exit 2).
+
   `--env KEY=VALUE` (repeatable; MCP: the `env` object of `up`) gives the services that the
   call names more env, with `--variant` (without it the call is a usage error). A `KEY` is a
   shell name (letters, digits and `_`, not starting with a digit; `LoadTest__Enabled`
@@ -288,13 +303,13 @@ agent command while `up.by.human` counts its resolution.
 | Command | What it does |
 | --- | --- |
 | `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--variant NAME [--env KEY=VALUE]...]` | Join or start services. With no names, every enabled service. `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database. `--env` (needs `--variant`) adds env for the services you name; a `--variant` that the config lacks, with `--env`, is an ad hoc variant. The values are kept in the state directory: no secrets |
-| `timeshare restart <svc> [--take CAP [--from INSTANCE]] [--force]` | Restart a service you hold, in place, on the same port (`--force` restarts one you do not hold) |
+| `timeshare restart <svc> [--variant NAME] [--take CAP [--from INSTANCE]] [--force]` | Restart a service you hold, in place, on the same port (`--force` restarts one you do not hold). `--variant` restarts the instance in that variant |
 | `timeshare ls [--mine] [--all-projects]` | List instances, URLs, holders, notes |
-| `timeshare leave [svc...] [--all]` | Stop holding services |
+| `timeshare leave [svc...] [--variant NAME] [--all]` | Stop holding services (every instance of them, or with `--variant` only those in that variant) |
 | `timeshare hold --for <duration>` | Keep this session live while it is idle (at most 60 minutes) |
-| `timeshare note [svc...] "text"` / `note --clear [svc...]` | Set or clear your note (at most 120 characters) |
-| `timeshare logs <svc> [-n N] [-f] [--raw]` | Print a service's log (ANSI is stripped unless `--raw`) |
-| `timeshare stop <svc> [--force]` | Leave, and stop it when no live holder is left |
+| `timeshare note [svc...] [--variant NAME] "text"` / `note --clear [svc...] [--variant NAME]` | Set or clear your note (at most 120 characters); `--variant` (needs a service) limits it to the instance in that variant |
+| `timeshare logs <svc> [-n N] [-f] [--raw] [--variant NAME]` | Print a service's log (ANSI is stripped unless `--raw`); `--variant` reads the instance in that variant |
+| `timeshare stop <svc> [--variant NAME] [--force]` | Leave, and stop it when no live holder is left; `--variant` stops the instance in that variant |
 | `timeshare stop --linger\|--every [--owned] [-y]` | Stop many instances of this project at once (humans only). `--linger`: each one that no live holder uses. `--every`: each one, held or not; it lists them with their holders and asks first (`-y` skips the question; without a terminal it needs `-y`, exit 22); it stops what it listed, even if more holders joined while the question was open, and not an instance that started after it. `--owned`: only the instances a human started. Prints one `<svc>  stopped` line each, as `dev down` does, and its `--json` has the same shape |
 | `timeshare events [--unseen]` | Events on the instances this session holds |
 | `timeshare sweep [--quiet]` | Release dead sessions, reap dead supervisors, delete old files |

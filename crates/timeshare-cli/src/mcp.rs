@@ -25,7 +25,7 @@ use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::logs::LogsRequest;
-use timeshare_app::usecases::note::note;
+use timeshare_app::usecases::note::{NoteRequest, note};
 use timeshare_app::usecases::restart::RestartRequest;
 use timeshare_app::usecases::take::Take;
 use timeshare_domain::ids::{InstanceId, ServiceName, VariantName};
@@ -229,6 +229,9 @@ pub(crate) struct LeaveParams {
     /// Leave every claim of this session instead.
     #[serde(default)]
     all: bool,
+    /// Leave only the instances in this variant of the services. Without it, the default
+    /// instance and every variant instance of them. Not with `all`.
+    variant: Option<String>,
     #[serde(flatten)]
     at: Cwd,
 }
@@ -239,6 +242,9 @@ pub(crate) struct NoteParams {
     /// Services the note is for; every claim of this session in this project when empty.
     #[serde(default)]
     services: Vec<String>,
+    /// Set the note only on the instances in this variant of the services (needs
+    /// services). Without it, on every instance of them.
+    variant: Option<String>,
     /// The note (at most 120 characters). Required unless `clear` is true.
     text: Option<String>,
     /// Remove the note instead.
@@ -285,6 +291,9 @@ pub(crate) struct LsParams {
 pub(crate) struct LogsParams {
     /// The service whose log to read.
     service: String,
+    /// The variant of the instance whose log to read (as in `up`). Without it, the instance
+    /// you hold, else this checkout's default instance.
+    variant: Option<String>,
     /// Number of last lines (default 100, at most 1000).
     lines: Option<usize>,
     /// Keep ANSI escape codes.
@@ -306,6 +315,9 @@ pub(crate) struct DoctorParams {
 pub(crate) struct RestartParams {
     /// The service to restart.
     service: String,
+    /// The variant of the instance to restart (as in `up`). Without it, the instance you
+    /// hold, else this checkout's default instance.
+    variant: Option<String>,
     /// Capabilities to take on the restart ("all" takes every one the service lists).
     #[serde(default)]
     take: Vec<String>,
@@ -325,10 +337,16 @@ impl RestartParams {
             cwd: cwd.to_path_buf(),
             hint: hint.clone(),
             service: ServiceName(self.service),
+            variant: parse_variant(self.variant.as_deref())?,
             take: Take::parse(&self.take, from_id(self.from.as_deref())?, self.force),
             instance: None,
         })
     }
+}
+
+/// The variant of a `variant` parameter; a text that cannot be a variant name is a usage error.
+fn parse_variant(variant: Option<&str>) -> Result<Option<VariantName>, AppError> {
+    Ok(variant.map(VariantName::parse).transpose()?)
 }
 
 /// The instance id of a `from` parameter; a text that cannot be an id is a usage error.
@@ -440,7 +458,7 @@ worktree)."
                 shared_deps: p.shared_deps,
                 take: Take::parse(&p.take, from_id(p.from.as_deref())?, p.force),
                 note: p.note,
-                variant: p.variant.as_deref().map(VariantName::parse).transpose()?,
+                variant: parse_variant(p.variant.as_deref())?,
                 env: p.env.unwrap_or_default(),
             };
             let result = up::view(call.deps, &up::request(call, &p.services, options));
@@ -453,7 +471,8 @@ worktree)."
         name = "leave",
         description = "Release services this session no longer needs (or all of them); an \
 instance with no holders left stops after its linger time. data.left lists the instance \
-ids. code \"usage\": give services or all, not both. Pass cwd when you work outside the session's project dir (e.g. a \
+ids. variant limits it to the instances in that variant of the services (without it the \
+default instance and every variant instance). code \"usage\": give services or all, not both. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
     )]
     async fn leave(
@@ -468,7 +487,11 @@ worktree)."
                 }
                 _ => {}
             }
-            leave::view(call, &p.services, p.all)
+            let variant = parse_variant(p.variant.as_deref())?;
+            if variant.is_some() && p.all {
+                return Err(AppError::Usage("variant needs services, not all".into()));
+            }
+            leave::view(call, &p.services, p.all, variant)
         })
         .await
     }
@@ -476,7 +499,7 @@ worktree)."
     #[tool(
         name = "note",
         description = "Tell other sessions what you are doing with a shared service (text), \
-or remove your note (clear). code \"usage\": text is missing or over 120 characters. Pass cwd when you work outside the session's project dir (e.g. a \
+or remove your note (clear). code \"usage\": text is missing or over 120 characters, or variant without services. variant sets it only on the instances in that variant. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
     )]
     async fn note(
@@ -492,8 +515,16 @@ worktree)."
                     return Err(AppError::Usage("give text or clear, not both".into()));
                 }
             };
-            let services = names(&p.services);
-            note(call.deps, call.cwd, call.hint, &services, text.as_deref())
+            note(
+                call.deps,
+                &NoteRequest {
+                    cwd: call.cwd.to_path_buf(),
+                    hint: call.hint.clone(),
+                    services: names(&p.services),
+                    variant: parse_variant(p.variant.as_deref())?,
+                    text,
+                },
+            )
         })
         .await
     }
@@ -551,7 +582,7 @@ worktree)."
         name = "logs",
         description = "Read the last lines of a service's log (default 100, at most 1000), \
 with ANSI codes removed unless raw. Use it when a service fails or misbehaves. \
-data.lines is the list. code \"not_found\": no such service or instance. Pass cwd when you work outside the session's project dir (e.g. a \
+data.lines is the list. variant reads the log of the instance in that variant. code \"not_found\": no such service or instance. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
     )]
     async fn logs(
@@ -564,6 +595,7 @@ worktree)."
                 cwd: call.cwd.to_path_buf(),
                 hint: call.hint.clone(),
                 service: ServiceName(p.service),
+                variant: parse_variant(p.variant.as_deref())?,
                 lines,
                 raw: p.raw,
             };
@@ -576,7 +608,7 @@ worktree)."
         name = "restart",
         description = "Restart a service this session holds, in place on the same port (for \
 example after a change it does not reload). code \"forbidden\": others hold it and force \
-is false; \"readiness_failed\": it did not come up (see logs). Pass cwd when you work outside the session's project dir (e.g. a \
+is false; \"readiness_failed\": it did not come up (see logs). variant restarts the instance in that variant. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
     )]
     async fn restart(
