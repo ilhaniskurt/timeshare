@@ -68,10 +68,11 @@ branch and commit, and the installed commit when it is another.
 State files have a schema number, now 2 (variants added fields to an instance record). A
 timeshare of schema 2 reads files of schema 1 and writes schema 2, but it never rewrites the
 record of an instance that an older timeshare started, because that instance's supervisor
-may still run. After an update, such an instance keeps running under the old binary: stop it
-with that binary, or end it and let `timeshare sweep` remove it; a command that would have to
-rewrite its record answers with exit 19. An older binary refuses files of schema 2 (exit 19), so restart a session that
-still runs it. `update --check` shows the schema of the installed and of the new binary.
+may still run. After an update, such an instance keeps running under the old binary; the
+exit 19 row of the exit codes table says how to end it. Before you install a binary of a new
+schema by another way than `timeshare update`, run `timeshare stop --every`. An older binary
+refuses files of schema 2 (exit 19), so restart a session that still runs it. `update --check`
+shows the schema of the installed and of the new binary.
 
 `update` asks first (`--yes` skips the question). `--binary-only` and `--plugin-only` limit
 it to one part. It updates through the source the binary was installed from: a release
@@ -413,7 +414,7 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 | 16 | `agent_session` | `dev`, `view`, `stop --linger` or `stop --every` refused in an agent session |
 | 17 | `not_found` | Instance or service not found |
 | 18 | `busy` | The instance slot is still stopping; run the command again in a few seconds |
-| 19 | `state_schema` | Either a state file was written by a newer timeshare than this binary (run `timeshare update`, or restart the session that runs this older binary), or an instance that an older timeshare started is still recorded, and this binary does not rewrite its record (stop it with the binary that started it, or end it and let `timeshare sweep` remove it). A state file of an older schema is read, not refused |
+| 19 | `state_schema` | Either a state file was written by a newer timeshare than this binary (run `timeshare update`, or restart the session that runs this older binary), or an instance that an older timeshare started is still recorded, and this binary does not rewrite its record (end it with `timeshare stop <service>`; `timeshare sweep` removes the record once the instance has ended). A state file of an older schema is read, not refused |
 | 20 | `external_failed` | cargo, claude or the release download failed |
 | 21 | `unknown_install` | `update` cannot tell how this binary was installed |
 | 22 | `needs_yes` | No terminal to confirm on, and no `--yes` |

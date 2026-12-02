@@ -264,7 +264,7 @@ impl fmt::Display for AppError {
             ),
             Self::StateSchema { found, ours } => write!(
                 f,
-                "an instance started by an older timeshare (state schema {found}; this one uses schema {ours}) is still recorded; stop it with the binary that started it, or end it and let timeshare sweep remove it"
+                "an instance started by an older timeshare (state schema {found}; this one uses schema {ours}) is still recorded; end it with `timeshare stop <service>`, and `timeshare sweep` removes the record once the instance has ended"
             ),
             Self::External { tool, message } => write!(f, "{tool}: {message}"),
             Self::Config(e) => write!(f, "config error: {e}"),
@@ -706,7 +706,12 @@ mod tests {
             "{t}"
         );
         assert!(
-            t.contains("binary that started it") && t.contains("sweep"),
+            t.contains("`timeshare stop <service>`")
+                && t.contains("`timeshare sweep` removes the record once the instance has ended"),
+            "{t}"
+        );
+        assert!(
+            !t.contains("kill") && !t.contains("binary that started it"),
             "{t}"
         );
         assert!(!t.contains("restart the session"), "{t}");

@@ -71,6 +71,10 @@ pub trait ProcessSignaller: Send + Sync {
     /// `std::process::Command` (git, fingerprinting) runs: it can kill that child too.
     fn kill_adopted(&self) -> Result<(), SignalError>;
     fn notify_supervisor(&self, s: &ProcessIdentity) -> Result<(), SignalError>;
+    /// Sends SIGTERM to the supervisor `s`, which treats it as a full stop and deletes its own
+    /// record. For an instance that an older build runs: its record cannot get a request.
+    /// `Unproven` and no signal when `s` is not proven, as for `notify_supervisor`.
+    fn terminate_supervisor(&self, s: &ProcessIdentity) -> Result<(), SignalError>;
 }
 
 /// Checks whether a recorded process is still the same process.

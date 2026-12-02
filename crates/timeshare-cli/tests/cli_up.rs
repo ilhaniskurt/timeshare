@@ -254,7 +254,8 @@ fn up_works_on_a_state_dir_that_timeshare_of_schema_1_left_without_instances() -
 }
 
 #[test]
-fn a_running_instance_of_schema_1_is_not_stopped_by_this_binary() -> TestResult {
+fn stop_of_a_running_instance_of_schema_1_writes_nothing_and_signals_its_supervisor() -> TestResult
+{
     let world = World::new()?;
     world.ok("sess-ab12", &["up", "api"])?;
     let api = world.api()?;
@@ -266,25 +267,18 @@ fn a_running_instance_of_schema_1_is_not_stopped_by_this_binary() -> TestResult 
     make_schema_1(std::slice::from_ref(&path))?;
     let older = fs::read_to_string(&path)?;
 
-    // Its supervisor may be of schema 1 and could not read a request or a record of ours.
+    // Its supervisor may be of schema 1 and could not read a request or a record of ours, so
+    // `stop` writes none and sends SIGTERM to the proven supervisor. A supervisor of schema 1
+    // then stops and deletes its record; this test has no such binary, and the supervisor of
+    // this binary cannot rewrite the record, so the instance runs on.
     let out = world.run("sess-ab12", &["stop", "api"])?;
-    assert_eq!(out.status.code(), Some(19));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains(
-            "an instance started by an older timeshare (state schema 1; this one uses schema 2) \
-             is still recorded; stop it with the binary that started it, or end it and let \
-             timeshare sweep remove it"
-        ),
-        "{err}"
-    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
         fs::read_to_string(&path)?,
         older,
         "the record stays as it was"
     );
     assert!(!world.state.path().join("requests").exists());
-    assert!(answers(api.port), "the instance runs on");
     // The cleanup of `World` stops the instance with this binary.
     fs::write(&path, current)?;
     Ok(())

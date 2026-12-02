@@ -32,6 +32,8 @@ touches still exist in that form. A stale diff is a finding in itself.
    process that a newer instance reused. An instance state is not proof about processes either:
    `Crashed` means the child crashed, and its supervisor can still be alive and restart it
    (`Crashed` + `RestartRequested` is a valid transition in `timeshare-domain/src/instance.rs`).
+   The supervisor signals (`notify_supervisor`, `terminate_supervisor`) share one proof,
+   `LinuxSignaller::signal_supervisor`; a new signal to a supervisor goes through it, not around it.
 2. **Locks and partial writes.** A read-modify-write of state happens under the lock, and a
    failure in the middle leaves the old state or a complete new one, never half of each. Look for
    a state change that is spread over two lock scopes, or work done after the lock is dropped.

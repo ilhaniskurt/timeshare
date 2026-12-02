@@ -461,3 +461,37 @@ fn a_crashed_event_of_a_default_instance_has_no_variant_in_events_text() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn unseen_events_of_an_older_schema_instance_are_returned_without_a_cursor_write() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let web = held(&world, "web", 1000)?;
+    by_other(&world, &web, EventKind::Started)?;
+    world.store().mark_older_schema_record(&web.id);
+    let before = world.stored(&web.id)?;
+
+    let out = events(&world.deps(), &hint(), true)?;
+
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        world.stored(&web.id)?,
+        before,
+        "the old record is not written"
+    );
+    Ok(())
+}
+
+#[test]
+fn another_store_error_on_the_cursor_write_still_fails() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let web = held(&world, "web", 1000)?;
+    by_other(&world, &web, EventKind::Started)?;
+    world
+        .store()
+        .fail_next_put_instance(StoreError::Io("disk".into()));
+
+    let result = events(&world.deps(), &hint(), true);
+
+    assert!(result.is_err(), "{result:?}");
+    Ok(())
+}

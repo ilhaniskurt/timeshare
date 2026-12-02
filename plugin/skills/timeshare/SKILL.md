@@ -224,7 +224,7 @@ primary checkout, not your change.
 | 16 | `agent_session` | `dev`, `view`, `stop --linger` or `stop --every` refused in an agent session | Use `up` for `dev up`, `leave` for `dev down`, `stop svc` for one service you hold, and `ls` or `logs` to look; `view` is for the user's own terminal |
 | 17 | `not_found` | Instance or service not found | Check `timeshare ls` and the config |
 | 18 | `busy` | This checkout's slot is still stopping | Run the same command again in a few seconds |
-| 19 | `state_schema` | A state file was written by a newer timeshare than this binary, or an instance that an older timeshare started is still recorded | Tell the user. Newer file: the user runs `timeshare update` or restarts the session that runs the older binary. Older instance: stop it with the binary that started it, or the user ends it and `timeshare sweep` removes it |
+| 19 | `state_schema` | A state file was written by a newer timeshare than this binary, or an instance that an older timeshare started is still recorded | Tell the user. Newer file: the user runs `timeshare update` or restarts the session that runs the older binary. Older instance: `timeshare stop <service>` ends it (its record is not rewritten); once the instance has ended, `timeshare sweep` removes the record |
 | 20 | `external_failed` | cargo, claude or the release download failed | Show the user the message; do not retry in a loop |
 | 21 | `unknown_install` | `update` cannot tell how this binary was installed | Tell the user; do not guess an install source |
 | 22 | `needs_yes` | No terminal to confirm on, and no `--yes` | Ask the user; run again with `--yes` only if the user agrees |

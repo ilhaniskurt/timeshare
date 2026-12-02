@@ -3,6 +3,7 @@
 use crate::deps::Deps;
 use crate::error::AppError;
 use crate::ports::session::CallerHint;
+use crate::ports::store::StoreError;
 use crate::usecases::TAG;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use timeshare_domain::event::{Event, EventKind};
@@ -161,8 +162,13 @@ fn read_project(
                 changed = true;
             }
         }
-        if changed {
-            deps.store.put_instance(inst)?;
+        if !changed {
+            continue;
+        }
+        // The record of an older timeshare takes no write: its cursor stays where it was.
+        match deps.store.put_instance(inst) {
+            Err(StoreError::Schema { found, ours }) if found < ours => {}
+            written => written?,
         }
     }
     Ok(read.into_iter().filter(|e| !is_own(e, key)).collect())

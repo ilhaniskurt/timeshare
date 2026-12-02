@@ -927,6 +927,46 @@ mod tests {
     }
 
     #[test]
+    fn stop_all_ends_an_instance_of_an_older_schema_by_sigterm_and_writes_nothing() -> TestResult {
+        let core = World::new();
+        let old = running(&core, "web", InstanceState::Ready)?;
+        core.store().mark_older_schema_record(&old.id);
+        let left = stop_all(
+            &core.deps(),
+            std::slice::from_ref(&old.id),
+            Duration::ZERO,
+            &Unobserved,
+        )?;
+        // The old supervisor deletes its record; none does here.
+        assert_eq!(left, vec![old.id.clone()]);
+        assert_eq!(
+            core.processes().supervisors_terminated(),
+            vec![old.supervisor.clone().ok_or("no supervisor")?]
+        );
+        assert_eq!(core.processes().notified(), vec![]);
+        assert_eq!(core.store().pending_request(&old.id), None);
+        assert_eq!(core.store().instance(&old.id)?, Some(old));
+        Ok(())
+    }
+
+    #[test]
+    fn stop_all_with_an_unproven_supervisor_of_an_older_schema_sends_nothing() -> TestResult {
+        let core = World::new();
+        let old = running(&core, "web", InstanceState::Ready)?;
+        core.store().mark_older_schema_record(&old.id);
+        core.processes().kill(100);
+        let err = expect_err(stop_all(
+            &core.deps(),
+            std::slice::from_ref(&old.id),
+            Duration::ZERO,
+            &Unobserved,
+        ))?;
+        assert_eq!(err, AppError::StateSchema { found: 1, ours: 2 });
+        assert_eq!(core.processes().supervisors_terminated(), vec![]);
+        Ok(())
+    }
+
+    #[test]
     fn stop_all_with_nothing_to_stop_reports_nothing() -> TestResult {
         let core = World::new();
         let seen = RecordingObserver::new();

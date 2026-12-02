@@ -2,6 +2,7 @@
 
 use crate::deps::Deps;
 use crate::error::AppError;
+use crate::ports::process::SignalError;
 use crate::ports::session::CallerHint;
 use crate::ports::store::SupervisorRequest;
 use crate::usecases::caller::{
@@ -88,8 +89,17 @@ pub fn stop(deps: &Deps, req: &StopRequest) -> Result<StopReport, AppError> {
             service.0
         )));
     }
-    drop_claim(deps, &caller, &mut inst, now)?;
+    // The record of an older timeshare takes no write, so the claim stays in it; the holder
+    // rules below count it as dropped, and a stop ends the instance with the record.
+    let refused = match drop_claim(deps, &caller, &mut inst, now) {
+        Err(e) if is_older_schema(&e) => Some(e),
+        Err(e) => return Err(e),
+        Ok(_) => None,
+    };
     if !force && has_live_holder(deps, &inst, now) {
+        if let Some(e) = refused {
+            return Err(e);
+        }
         let lines = holder_lines(deps, &inst, Some(&key), now);
         report.kept.push((id, lines));
         return Ok(report);
@@ -124,9 +134,18 @@ fn resolve_instance(
         })
 }
 
+/// Whether `e` says that an instance record of an older schema was not written.
+pub(crate) fn is_older_schema(e: &AppError) -> bool {
+    matches!(e, AppError::StateSchema { found, ours } if found < ours)
+}
+
 /// Writes the Stop request, stores `inst` as Stopping, and notifies the supervisor.
 /// Returns one warning for each notify that failed (other than for a supervisor that is
 /// gone).
+///
+/// The store writes nothing for the record of an older timeshare, whose supervisor could not
+/// read it. Then the supervisor gets SIGTERM, a full stop for it, and nothing is written:
+/// [`terminate_older`].
 pub(crate) fn request_stop(
     deps: &Deps,
     inst: &mut Instance,
@@ -140,11 +159,32 @@ pub(crate) fn request_stop(
             reason,
         },
     );
-    let notify_errors = requests.send(deps)?;
+    let notify_errors = match requests.send(deps) {
+        Err(e) if is_older_schema(&e) => return terminate_older(deps, inst, e),
+        sent => sent?,
+    };
     inst.apply(InstanceEvent::StopRequested(reason), deps.clock.now())?;
     deps.store.put_instance(inst)?;
     Ok(notify_errors
         .into_iter()
         .map(|e| format!("could not notify the supervisor of {}: {e}", inst.id.0))
         .collect())
+}
+
+/// Ends the instance of an older timeshare, whose record `refused`: SIGTERM to its supervisor,
+/// which stops the child and deletes its own record. A supervisor that is not proven gets no
+/// signal, and the caller gets `refused`.
+fn terminate_older(
+    deps: &Deps,
+    inst: &Instance,
+    refused: AppError,
+) -> Result<Vec<String>, AppError> {
+    let Some(supervisor) = &inst.supervisor else {
+        return Err(refused);
+    };
+    match deps.signaller.terminate_supervisor(supervisor) {
+        Ok(()) => Ok(Vec::new()),
+        Err(SignalError::Unproven) => Err(refused),
+        Err(e) => Err(e.into()),
+    }
 }

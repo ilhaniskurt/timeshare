@@ -90,7 +90,7 @@ impl fmt::Display for StoreError {
             }
             Self::Schema { found, ours } => write!(
                 f,
-                "state file has schema version {found}, older than {ours}, and an older build may still use it"
+                "an instance record has schema version {found}, older than {ours}: an older timeshare started the instance and may still run it; end it with `timeshare stop <service>`, and `timeshare sweep` removes the record once the instance has ended"
             ),
         }
     }
