@@ -237,6 +237,8 @@ fn binary_signatures(command: &ScriptCommand<'_>, dir: &Path) -> Vec<LaunchSigna
                 "--version",
                 "-h",
                 "-v",
+                "run",
+                "--run",
             ]),
             no_arguments: false,
             shape: GuardShape::Binary,
@@ -590,6 +592,23 @@ mod tests {
     }
 
     #[test]
+    fn a_one_shot_run_of_the_binary_of_the_script_is_allowed() {
+        let facts = body("vitest");
+        for cmd in [
+            "npx vitest run",
+            "npx vitest run src/a.test.ts",
+            "npx vitest --run",
+            "vitest run",
+            "node_modules/.bin/vitest --run",
+        ] {
+            assert!(!denied_in(&facts, "/repo/web", cmd), "{cmd}");
+        }
+        for cmd in ["npx vitest", "npx vitest --ui", "vitest --watch"] {
+            assert!(denied_in(&facts, "/repo/web", cmd), "{cmd}");
+        }
+    }
+
+    #[test]
     fn the_binary_of_the_script_in_another_directory_is_allowed() {
         let facts = body("vite");
         for cwd in ["/repo", "/repo/api", "/repo/web/src", "/tmp"] {
@@ -629,7 +648,9 @@ mod tests {
                     "--help",
                     "--version",
                     "-h",
-                    "-v"
+                    "-v",
+                    "run",
+                    "--run"
                 ]
                 .map(String::from)
             );
