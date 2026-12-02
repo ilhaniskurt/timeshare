@@ -305,6 +305,55 @@ fn capability_off_env_reaches_dotnet() -> TestResult {
     Ok(())
 }
 
+/// One service of one checkout runs twice: the default instance and the instance in the
+/// variant `testdb`. Both answer on their own ports, and only the variant has its env.
+#[test]
+fn a_variant_instance_runs_beside_the_default_one_with_other_env() -> TestResult {
+    if !enabled() {
+        return Ok(());
+    }
+    let p = project()?;
+    let a = Session::new("sess-a1")?;
+    let default = p.json_in(&a, &p.root(), &["up", "api"])?;
+    let default = service(&default, "api")?;
+    assert_eq!(default["action"], "started");
+    assert!(default["variant"].is_null(), "{default}");
+
+    let in_testdb = p.json_in(&a, &p.root(), &["up", "api", "--variant", "testdb"])?;
+    let in_testdb = service(&in_testdb, "api")?;
+    assert_eq!(
+        in_testdb["action"], "started",
+        "it does not join the default one"
+    );
+    assert_eq!(in_testdb["readiness"], "ready");
+    assert_eq!(in_testdb["variant"], "testdb");
+    assert_ne!(in_testdb["instance"], default["instance"]);
+    assert_ne!(in_testdb["port"], default["port"]);
+
+    let (plain_url, variant_url) = (url(default)?, url(in_testdb)?);
+    assert_ne!(plain_url, variant_url);
+    assert_eq!(get(&format!("{plain_url}/env/Demo__Database"))?.0, 404);
+    assert_eq!(
+        get(&format!("{variant_url}/env/Demo__Database"))?,
+        (200, "testdb".into())
+    );
+    // The default instance still answers and keeps its own env.
+    assert_eq!(get(&plain_url)?, (200, "hello from aspnet-min".into()));
+
+    let rows = p.ls(&a)?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().any(|r| r["variant"].is_null()), "{rows:?}");
+    assert!(rows.iter().any(|r| r["variant"] == "testdb"), "{rows:?}");
+
+    // The variant lingers out; `Project` stops the default one.
+    p.ok_in(&a, &p.root(), &["leave", "api"])?;
+    assert!(
+        try_wait_for(RELOAD_WAIT, || Ok(p.ls(&a)?.len() <= 1))?,
+        "the variant instance stops after its linger"
+    );
+    Ok(())
+}
+
 /// The starter of `dev up` owns the run: the caller can go away.
 #[test]
 fn dev_up_starts_a_dependent_after_its_parent_exits() -> TestResult {

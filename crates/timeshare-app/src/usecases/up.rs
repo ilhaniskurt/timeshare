@@ -51,6 +51,8 @@ pub struct ServiceReport {
     pub url: String,
     pub port: u16,
     pub action: UpAction,
+    /// The variant the instance runs in; `None` for a default instance.
+    pub variant: Option<VariantName>,
     pub readiness: Option<ReadinessOutcome>,
     pub holders: Vec<HolderLine>,
     pub capabilities: BTreeMap<CapabilityName, bool>,

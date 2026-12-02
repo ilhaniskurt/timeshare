@@ -77,4 +77,6 @@ pub const SESSIONS_AGENT: &str = "sessions.agent";
 pub const SESSIONS_AGENT_UP: &str = "sessions.agent.up";
 /// `up` calls (MCP tool or `timeshare up` in Bash) made inside a subagent.
 pub const UP_CALLS_SUBAGENT: &str = "up.calls.subagent";
+/// `up` calls that name a variant, one for each call.
+pub const UP_VARIANT: &str = "up.variant";
 pub const SESSIONS_HUMAN: &str = "sessions.human";

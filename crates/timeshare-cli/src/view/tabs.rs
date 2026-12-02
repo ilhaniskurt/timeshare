@@ -72,10 +72,16 @@ impl Live<'_> {
         }
     }
 
+    /// The name of a tab of another place or of an instance in a variant: `web@main`, with
+    /// the ordinal from 1 on and ` (variant)` last.
     fn name(&self) -> String {
-        match self.row.instance.key.ordinal {
+        let name = match self.row.instance.key.ordinal {
             0 => format!("{}@{}", self.service().0, self.label),
             n => format!("{}@{}#{n}", self.service().0, self.label),
+        };
+        match &self.row.instance.key.variant {
+            Some(variant) => format!("{name} ({})", variant.0),
+            None => name,
         }
     }
 }

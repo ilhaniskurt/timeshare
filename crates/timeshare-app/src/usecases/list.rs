@@ -172,6 +172,7 @@ fn build_report(
         warnings.extend(orphan_warning(inst));
         let (view, warning) = rows.view(inst);
         warnings.extend(warning);
+        warnings.extend(rows.lost_variant(inst));
         instances.push(view);
     }
 
@@ -228,6 +229,22 @@ struct Rows<'a> {
 impl Rows<'_> {
     fn held_by_caller(&self, inst: &Instance) -> bool {
         self.key.is_some_and(|k| inst.held_by(k))
+    }
+
+    /// A warning for an instance of the caller's checkout whose variant the config no longer
+    /// has: the supervisor cannot relaunch it.
+    fn lost_variant(&self, inst: &Instance) -> Option<String> {
+        let variant = inst.key.variant.as_ref()?;
+        let loaded = self.loaded?;
+        let here =
+            Some(&inst.key.project) == self.project && inst.key.checkout == loaded.checkout.root;
+        if !here || loaded.config.variants.contains_key(variant) {
+            return None;
+        }
+        Some(format!(
+            "{} runs in variant '{}', which timeshare.toml no longer has: a relaunch of it fails",
+            inst.key.service.0, variant.0
+        ))
     }
 
     /// The row of `inst`, and a warning when its checkout cannot be fingerprinted.
@@ -428,7 +445,12 @@ pub fn intro_block(config: &ProjectConfig, audience: Audience) -> Option<String>
     if services.is_empty() {
         return None;
     }
-    let mut lines = vec![services_line(&services), use_line(), finish_line()];
+    let mut lines = vec![services_line(&services), use_line()];
+    if !config.variants.is_empty() {
+        let names: Vec<&str> = config.variants.keys().map(|v| v.0.as_str()).collect();
+        lines.push(variants_line(&names));
+    }
+    lines.push(finish_line());
     if audience == Audience::Main {
         lines.push(subagent_line());
     }
@@ -445,6 +467,13 @@ fn services_line(services: &[&str]) -> String {
 fn use_line() -> String {
     format!(
         "{TAG} To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly."
+    )
+}
+
+fn variants_line(names: &[&str]) -> String {
+    format!(
+        "{TAG} For a separate instance with other settings (for example a test database): `up <service>` with variant. Variants: {}.",
+        names.join(", ")
     )
 }
 
@@ -496,11 +525,16 @@ fn instance_line(v: &InstanceView) -> String {
     match inst.state {
         InstanceState::Crashed => {
             return format!(
-                "timeshare: {svc} crashed (was at {url}). Restart with: timeshare up {svc}"
+                "timeshare: {svc} crashed (was at {url}{}). Restart with: {}",
+                variant_note(v),
+                up_command(v)
             );
         }
         InstanceState::Stopping { .. } | InstanceState::Stopped { .. } => {
-            return format!("timeshare: {svc} is stopping (was at {url})");
+            return format!(
+                "timeshare: {svc} is stopping (was at {url}{})",
+                variant_note(v)
+            );
         }
         InstanceState::Starting | InstanceState::Ready | InstanceState::Restarting => {}
     }
@@ -508,14 +542,37 @@ fn instance_line(v: &InstanceView) -> String {
     if let (true, Some(branch)) = (inst.worktree, &inst.branch) {
         parts.push(format!("worktree {branch}"));
     }
+    if let Some(variant) = &inst.key.variant {
+        parts.push(format!("variant {}", variant.0));
+    }
     parts.push(holders_text(v));
     if let Some(groups) = &v.stale {
         parts.push(format!("stale: {}", groups.join(", ")));
     }
     format!(
-        "timeshare: {svc} running at {url} ({}). Join with: timeshare up {svc}",
-        parts.join(", ")
+        "timeshare: {svc} running at {url} ({}). Join with: {}",
+        parts.join(", "),
+        up_command(v)
     )
+}
+
+/// `, variant testdb` for an instance in a variant, else nothing.
+fn variant_note(v: &InstanceView) -> String {
+    v.instance
+        .key
+        .variant
+        .as_ref()
+        .map_or_default(|variant| format!(", variant {}", variant.0))
+}
+
+/// `timeshare up web`, with `--variant NAME` for an instance in a variant: without it `up`
+/// would start a default instance.
+fn up_command(v: &InstanceView) -> String {
+    let key = &v.instance.key;
+    match &key.variant {
+        Some(variant) => format!("timeshare up {} --variant {}", key.service.0, variant.0),
+        None => format!("timeshare up {}", key.service.0),
+    }
 }
 
 fn holders_text(v: &InstanceView) -> String {

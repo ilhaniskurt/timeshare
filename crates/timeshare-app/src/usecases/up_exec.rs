@@ -730,6 +730,7 @@ pub(super) fn report(
         url: inst.url,
         port: inst.port,
         action: c.action,
+        variant: inst.key.variant,
         readiness,
         capabilities,
         stale: c.stale,

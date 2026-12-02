@@ -12,7 +12,7 @@ use crate::runtime::RuntimeError;
 use std::fmt;
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::capacity::{CapacityRefusal, CapacityScope};
-use timeshare_domain::ids::{CapabilityName, IdError, InstanceId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, IdError, InstanceId, ServiceName, VariantNameError};
 use timeshare_domain::instance::{ReadinessOutcome, TransitionError};
 use timeshare_domain::resolution::MismatchReport;
 
@@ -295,6 +295,12 @@ impl From<ConfigError> for AppError {
 
 impl From<IdError> for AppError {
     fn from(e: IdError) -> Self {
+        Self::Usage(e.to_string())
+    }
+}
+
+impl From<VariantNameError> for AppError {
+    fn from(e: VariantNameError) -> Self {
         Self::Usage(e.to_string())
     }
 }

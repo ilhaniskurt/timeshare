@@ -609,3 +609,95 @@ fn ls_compares_a_variant_instance_with_the_launch_config_of_its_variant() -> Tes
     assert_eq!(report.instances[0].stale, Some(vec!["config".to_owned()]));
     Ok(())
 }
+
+#[test]
+fn the_context_line_of_a_variant_instance_names_the_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    let mut inst = running_variant(&world, "web", MAIN, 1000, "testdb")?;
+    inst.url = "http://localhost:3000".into();
+    hold(&world, &mut inst, "s-ab12", HolderKind::Agent)?;
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(
+        block_lines(&report)?[1],
+        "timeshare: web running at http://localhost:3000 (ready, variant testdb, held by 1 session: s-ab12). Join with: timeshare up web --variant testdb"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_context_line_of_a_variant_instance_after_the_worktree_part() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    let mut inst = running_variant(&world, "web", WT, 1000, "testdb")?;
+    inst.worktree = true;
+    inst.branch = Some("feat".into());
+    inst.url = "http://localhost:3000".into();
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(WT))?;
+
+    let line = &block_lines(&report)?[1];
+    assert!(
+        line.contains("(ready, worktree feat, variant testdb, no holders)"),
+        "{line}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ls_warns_when_the_variant_of_an_instance_left_the_config() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    running_variant(&world, "web", MAIN, 1000, "gone")?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    let warning = &report.warnings[0];
+    assert!(
+        warning.contains("web") && warning.contains("variant 'gone'"),
+        "{warning}"
+    );
+    assert!(warning.contains("timeshare.toml"), "{warning}");
+    Ok(())
+}
+
+#[test]
+fn ls_does_not_warn_for_a_variant_that_the_config_has() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    running_variant(&world, "web", MAIN, 1000, "testdb")?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(report.warnings, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn the_intro_names_the_variants_of_the_config() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    with_variant(&world, "load", None, &[])?;
+    let deps = world.deps();
+    let loaded = deps
+        .config
+        .load(MAIN.as_ref(), &deps.runtimes)?
+        .ok_or("no config")?;
+
+    let intro = intro_block(&loaded.config, Audience::Subagent).ok_or("no intro")?;
+
+    assert_eq!(
+        intro.lines().collect::<Vec<_>>(),
+        [
+            "[timeshare] This project's dev servers run through timeshare. Services: web.",
+            "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
+            "[timeshare] For a separate instance with other settings (for example a test database): `up <service>` with variant. Variants: load, testdb.",
+            "[timeshare] When you have finished: `leave`.",
+        ]
+    );
+    Ok(())
+}

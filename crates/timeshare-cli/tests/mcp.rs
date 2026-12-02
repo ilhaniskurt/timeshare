@@ -51,11 +51,16 @@ struct World {
 impl World {
     #[track_caller]
     fn new() -> TestResult<Self> {
+        Self::with_config(CONFIG)
+    }
+
+    #[track_caller]
+    fn with_config(config: &str) -> TestResult<Self> {
         let test = std::thread::current().name().unwrap_or("main").to_owned();
         Ok(Self {
             ports: support::port_range(&test)?,
             state: TempDir::new()?,
-            repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), CONFIG)?))?,
+            repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), config)?))?,
             home: TempDir::new()?,
         })
     }
@@ -183,6 +188,71 @@ async fn lists_exactly_nine_tools() -> TestResult {
             .all(|t| t.description.as_deref().is_some_and(|d| !d.is_empty())),
         "every tool has a description"
     );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_has_a_variant_parameter_that_says_when_to_use_it() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    let up = tools.iter().find(|t| t.name == "up").ok_or("no up tool")?;
+    let schema = Value::Object((*up.input_schema).clone());
+    let help = schema["properties"]["variant"]["description"]
+        .as_str()
+        .ok_or("variant has no description")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("test database"), "{help}");
+    assert!(help.contains("never joins the default instance"), "{help}");
+    client.cancel().await?;
+    Ok(())
+}
+
+const VARIANT_CONFIG: &str = r#"
+[variants.testdb]
+
+[variants.testdb.services.web.env]
+DB_NAME = "testdb"
+"#;
+
+#[tokio::test]
+async fn up_with_a_variant_starts_an_instance_in_it_and_a_bad_one_is_a_usage_error() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let web = &env["data"]["services"][0];
+    assert_eq!(web["variant"], "testdb");
+    assert_eq!(web["action"], "started");
+    assert!(
+        web["instance"]
+            .as_str()
+            .is_some_and(|id| id.ends_with(".0.testdb")),
+        "{web}"
+    );
+
+    for (variant, wants) in [("nope", "testdb"), ("a/b", "variant name")] {
+        let (is_error, env) = call(
+            &client,
+            "up",
+            json!({"services": ["web"], "variant": variant}),
+        )
+        .await?;
+        assert!(is_error, "{env}");
+        assert_eq!(env["code"], "usage", "{variant}");
+        let message = env["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(wants), "{variant}: {message}");
+    }
     client.cancel().await?;
     Ok(())
 }

@@ -590,6 +590,12 @@ fn a_variant_instance_does_not_take_the_slot_of_its_service() -> TestResult {
         .find(|t| t.id == TabId::Instance(id_of(&in_testdb)))
         .ok_or("the variant instance has no tab of its own")?;
     assert_eq!(own.instance, Some(id_of(&in_testdb)));
+    assert!(
+        own.name.starts_with("web@") && own.name.ends_with(" (testdb)"),
+        "the tab says its variant: {:?}",
+        own.name
+    );
+    assert!(!slot.name.contains("testdb"), "{:?}", slot.name);
     Ok(())
 }
 

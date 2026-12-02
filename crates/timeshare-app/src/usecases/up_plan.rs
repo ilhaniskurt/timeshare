@@ -226,6 +226,9 @@ pub(super) fn plan_up(
     let cfg = &cx.loaded.config;
     let requested = requested_services(cfg, &cx.req.services)?;
     check_variant(cfg, cx.req)?;
+    if cx.req.variant.is_some() {
+        cx.deps.record(&project_of(cx.loaded), &[Fact::VariantUp]);
+    }
     let note = parse_note(cx.req.note.as_deref())?;
     upsert_session(cx.deps, cx.caller, now)?;
 

@@ -27,7 +27,7 @@ use timeshare_app::usecases::logs::LogsRequest;
 use timeshare_app::usecases::note::note;
 use timeshare_app::usecases::restart::RestartRequest;
 use timeshare_app::usecases::take::Take;
-use timeshare_domain::ids::{InstanceId, ServiceName};
+use timeshare_domain::ids::{InstanceId, ServiceName, VariantName};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
 use timeshare_domain::telemetry::Channel;
@@ -202,6 +202,11 @@ pub(crate) struct UpParams {
     /// Go ahead although others hold the instance.
     #[serde(default)]
     force: bool,
+    /// A variant of timeshare.toml, for an instance with other env (for example a test
+    /// database). Every service of the call, and the services it depends on, run in that
+    /// variant. It never joins the default instance, and the default instance never joins
+    /// it. An unknown name is a usage error that lists the variants. Not with `take`.
+    variant: Option<String>,
     /// A note for the other holders (at most 120 characters).
     note: Option<String>,
     #[serde(flatten)]
@@ -402,7 +407,9 @@ impl TimeshareMcp {
 instance or starts one. data.services[] has url, port, action, readiness and holders. \
 code \"mismatch\": nothing was started, because the running instances differ from this \
 checkout; error.hint_commands are the choices (mode \"shared\" joins anyway, mode \"here\" \
-starts one for this checkout). A mismatch hint that offers `--shared-deps` maps to \
+starts one for this checkout). variant starts or joins an instance with other env, for example \
+a test database, next to the default one (the project's timeshare.toml names the variants; \
+data.services[].variant says which one an instance runs in). A mismatch hint that offers `--shared-deps` maps to \
 shared_deps: true. \
 ls is read-only; up is idempotent and is how you get a URL. Other codes: \
 capacity_refused, take_refused, forbidden, readiness_failed (see logs), busy (try again \
@@ -426,6 +433,7 @@ worktree)."
                 shared_deps: p.shared_deps,
                 take: Take::parse(&p.take, from_id(p.from.as_deref())?, p.force),
                 note: p.note,
+                variant: p.variant.as_deref().map(VariantName::parse).transpose()?,
             };
             let result = up::view(call.deps, &up::request(call, &p.services, options));
             noting_work_dir(explicit_cwd, call, result)

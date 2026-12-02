@@ -106,6 +106,7 @@ fn caller_tally() -> Tally {
     t.add("sessions.agent", 44);
     t.add("sessions.agent.up", 14);
     t.add("up.calls.subagent", 9);
+    t.add("up.variant", 6);
     t.add("guard.denied", 9);
     t.add("guard.denied.direct", 3);
     t.add("guard.denied.script", 4);
@@ -296,6 +297,7 @@ fn report_divides_the_commands_of_agents_a_human_and_old_days() -> TestResult {
             "  commands   up 12  ls 6  leave 2   (mcp 80%, cli 20%)",
             "  sessions   in timeshare projects 44   called up 14   up calls in subagents 9",
             "  guard denials  9  (direct 3  script 4  wrapper 1  dll 1; in subagents 8)",
+            "  variants   up with variant 6",
             "  a start outside timeshare that the guard does not recognise is not counted",
         ]
     );
@@ -339,6 +341,7 @@ fn report_divides_the_commands_of_agents_a_human_and_old_days() -> TestResult {
     assert_eq!(total["sessions_human"], 0);
     assert_eq!(total["sessions_called_up"], 14);
     assert_eq!(total["subagent_ups"], 9);
+    assert_eq!(total["variant_ups"], 6);
     assert_eq!(total["guard_denied_subagent"], 8);
     assert_eq!(
         total["guard_denied_by_shape"][1],
@@ -360,6 +363,7 @@ fn report_without_commands_says_none_and_leaves_out_the_old_block() -> TestResul
             "  commands   none",
             "  sessions   in timeshare projects 0   called up 0   up calls in subagents 0",
             "  guard denials  0",
+            "  variants   up with variant 0",
             "  a start outside timeshare that the guard does not recognise is not counted",
         ]
     );
@@ -394,6 +398,7 @@ fn report_project_filter_keeps_only_that_project() -> TestResult {
     world.seed("shop-web-1234abcd", &sharing_tally())?;
     let mut blog = Tally::default();
     blog.add("up.started_cold", 4);
+    blog.add("up.variant", 2);
     world.seed("blog-9999ffff", &blog)?;
 
     let out = world.run(&["report", "--project", "blog"], None)?;
@@ -412,6 +417,7 @@ fn report_project_filter_keeps_only_that_project() -> TestResult {
             "  commands   not tracked per project",
             "  sessions   not tracked per project",
             "  guard denials  not tracked per project",
+            "  variants   up with variant 2",
         ]
     );
     assert_eq!(
@@ -528,5 +534,18 @@ fn doctor_shows_telemetry_state() -> TestResult {
     fs::write(cfg.join("config.toml"), "[limits]\nmax_instances = 4\n")?;
     let limited = stdout(&world.run(&["doctor"], None)?);
     assert!(limited.contains("max_instances: 4"), "{limited}");
+    Ok(())
+}
+
+#[test]
+fn report_of_old_guard_data_does_not_print_subagents_zero() -> TestResult {
+    let world = World::new()?;
+    let mut t = Tally::default();
+    t.add("guard.denied", 3);
+    world.seed("shop-web-1234abcd", &t)?;
+    let text = stdout(&world.run(&["report"], None)?);
+    let rows = section(&text, "Agents")?;
+    assert!(rows.contains(&"  guard denials  3"), "{rows:?}");
+    assert!(!text.contains("(in subagents 0)"), "{text}");
     Ok(())
 }

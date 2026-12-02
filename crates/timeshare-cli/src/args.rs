@@ -8,7 +8,7 @@ use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::take::Take;
 use timeshare_app::usecases::update::UpdateOptions;
-use timeshare_domain::ids::InstanceId;
+use timeshare_domain::ids::{InstanceId, VariantName};
 use timeshare_domain::install::UpdateScope;
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::telemetry::Since;
@@ -293,9 +293,22 @@ pub(crate) struct UpArgs {
     /// Your note on the services, shown to other holders.
     #[arg(long, value_name = "TEXT")]
     pub note: Option<String>,
+    /// Start or join the services in this variant of timeshare.toml: a separate instance
+    /// with other env (for example a test database). It never joins the default instance.
+    #[arg(long, value_name = "NAME")]
+    pub variant: Option<String>,
 }
 
 impl UpArgs {
+    /// The variant the flag names. A name that cannot be a variant name is a usage error.
+    pub(crate) fn variant(&self) -> Result<Option<VariantName>, AppError> {
+        Ok(self
+            .variant
+            .as_deref()
+            .map(VariantName::parse)
+            .transpose()?)
+    }
+
     /// The resolution mode the flags ask for.
     pub(crate) const fn mode(&self) -> Mode {
         match (self.auto, self.shared, self.here) {
@@ -449,7 +462,7 @@ fn parse_since(text: &str) -> Result<Since, String> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-    use timeshare_app::testing::TestResult;
+    use timeshare_app::testing::{TestResult, expect_err};
 
     #[test]
     fn cli_definition_is_valid() {
@@ -608,6 +621,27 @@ mod tests {
         assert_eq!(up.note.as_deref(), Some("hi"));
         assert!(Cli::try_parse_from(["timeshare", "up", "--new"]).is_err());
         assert!(Cli::try_parse_from(["timeshare", "restart"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn up_takes_a_variant_name_that_is_checked_as_a_name() -> TestResult {
+        let up = |argv: &[&str]| -> TestResult<UpArgs> {
+            let full: Vec<&str> = ["timeshare", "up"].iter().chain(argv).copied().collect();
+            match Cli::try_parse_from(full)?.command {
+                Command::User(UserCommand::Up(up)) => Ok(up),
+                Command::User(_) | Command::Edge(_) => Err("not up".into()),
+            }
+        };
+        assert_eq!(up(&["web"])?.variant()?, None);
+        assert_eq!(
+            up(&["web", "--variant", "testdb"])?.variant()?,
+            Some(VariantName("testdb".into()))
+        );
+        let bad = expect_err(up(&["web", "--variant", "a/b"])?.variant())?;
+        assert!(matches!(bad, AppError::Usage(_)), "{bad:?}");
+        assert_eq!(bad.exit_code(), 2);
+        assert!(Cli::try_parse_from(["timeshare", "up", "web", "--variant"]).is_err());
         Ok(())
     }
 }

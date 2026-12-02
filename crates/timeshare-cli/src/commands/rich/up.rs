@@ -92,7 +92,7 @@ fn columns(services: &[ServiceView], took: &Took, with_url: bool) -> Vec<Column>
         Column::new(
             "SERVICE",
             ALWAYS,
-            each(&|s| marked(status_mark(s), bold(&s.service))),
+            each(&|s| marked(status_mark(s), service_name(s))),
         ),
         Column::new(
             "STATE",
@@ -116,6 +116,15 @@ fn columns(services: &[ServiceView], took: &Took, with_url: bool) -> Vec<Column>
         ));
     }
     columns
+}
+
+/// The service in bold, and the variant it runs in after it, dim.
+fn service_name(s: &ServiceView) -> Line {
+    let name = bold(&s.service);
+    match &s.variant {
+        Some(variant) => name.text(Tone::Dim, format!(" ({variant})")),
+        None => name,
+    }
 }
 
 /// What the instance said when `up` returned: `ready`, `listening`, or `starting` when `up`

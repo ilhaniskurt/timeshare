@@ -104,6 +104,8 @@ pub enum Fact {
     SessionCalledUp,
     /// A subagent called `up` (MCP tool or `timeshare up` in Bash).
     SubagentUp,
+    /// An `up` call that names a variant. Never the name, env keys or env values.
+    VariantUp,
 }
 
 fn stop_reason(reason: StopReason) -> &'static str {
@@ -279,6 +281,7 @@ pub fn fold(t: &mut Tally, f: &Fact) {
         ),
         Fact::SessionCalledUp => t.add(metric::SESSIONS_AGENT_UP, 1),
         Fact::SubagentUp => t.add(metric::UP_CALLS_SUBAGENT, 1),
+        Fact::VariantUp => t.add(metric::UP_VARIANT, 1),
     }
 }
 
@@ -555,6 +558,7 @@ mod tests {
             counters(&folded(&Fact::SubagentUp)),
             [("up.calls.subagent", 1)]
         );
+        assert_eq!(counters(&folded(&Fact::VariantUp)), [("up.variant", 1)]);
         assert_eq!(
             counters(&folded(&Fact::Reaped {
                 kind: ReapKind::Dead

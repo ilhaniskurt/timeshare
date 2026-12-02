@@ -362,6 +362,20 @@ fn sessions_and_guard_denials_are_split_for_the_report() -> TestResult {
 }
 
 #[test]
+fn variant_ups_are_counted_for_the_report() -> TestResult {
+    let (_w, deps) = setup();
+    seed(
+        &deps,
+        today(),
+        &web("aaaa1111"),
+        &tally(&[("up.variant", 6)]),
+    )?;
+    let s = full(report(&deps, &req(Since::Lifetime, None))?)?.total;
+    assert_eq!(s.variant_ups, 6);
+    Ok(())
+}
+
+#[test]
 fn stop_usage_and_started_instances() -> TestResult {
     let (_w, deps) = setup();
     let mut t = tally(&[

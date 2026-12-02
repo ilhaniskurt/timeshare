@@ -115,6 +115,8 @@ pub struct Summary {
     pub sessions_called_up: u64,
     /// `up` calls made inside subagents.
     pub subagent_ups: u64,
+    /// `up` calls that named a variant.
+    pub variant_ups: u64,
     /// Guard denials by shape, in the order of `GuardShape`; shapes with no denial are left out.
     pub guard_denied_by_shape: Vec<(String, u64)>,
     pub guard_denied_subagent: u64,
@@ -333,6 +335,7 @@ fn summarize(t: &Tally) -> Summary {
         sessions_human: 0,
         sessions_called_up: t.get(metric::SESSIONS_AGENT_UP),
         subagent_ups: t.get(metric::UP_CALLS_SUBAGENT),
+        variant_ups: t.get(metric::UP_VARIANT),
         guard_denied_by_shape: guard_denied_by_shape(t),
         guard_denied_subagent: t.get(metric::GUARD_DENIED_SUBAGENT),
         commands: c.all,

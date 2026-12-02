@@ -18,7 +18,7 @@ use timeshare_app::ports::store::{StateStore, StoreError};
 use timeshare_app::testing::{self, TestResult, World, dev_run, expect_err};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::dev_run::{DevRunId, DevRunRecord};
-use timeshare_domain::ids::{InstanceKey, ServiceName, SessionId};
+use timeshare_domain::ids::{InstanceKey, ServiceName, SessionId, VariantName};
 use timeshare_domain::instance::{Instance, InstanceState};
 use timeshare_domain::process::ProcessIdentity;
 use timeshare_domain::session::{HolderKind, Session, SessionKey};
@@ -1078,6 +1078,18 @@ fn a_second_pass_that_fails_keeps_what_the_first_one_left_for_the_next_answer() 
     leave_waiting(&s, || Ok(vec![InstanceId("demo.api.1.0".into())]))?;
     assert_eq!(left_lines(&s), ["left api", "left web"]);
     Ok(())
+}
+
+#[test]
+fn the_lines_of_the_viewer_name_the_variant_of_an_instance() {
+    let key = InstanceKey::new(project(), ServiceName("web".into()), MAIN.into(), 0);
+    let default = testing::instance(key.clone(), Timestamp(1));
+    let in_testdb = testing::instance(
+        key.in_variant(Some(VariantName("testdb".into()))),
+        Timestamp(1),
+    );
+    assert_eq!(display_name(&default), "web");
+    assert_eq!(display_name(&in_testdb), "web (testdb)");
 }
 
 #[test]

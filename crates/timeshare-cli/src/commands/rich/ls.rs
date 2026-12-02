@@ -226,11 +226,16 @@ fn columns(instances: &[&InstanceLine], with_url: bool) -> Vec<Column> {
     columns
 }
 
-/// The worktree branch, or the path of the checkout with the home directory as `~`.
+/// The worktree branch, or the path of the checkout with the home directory as `~`, and
+/// `variant NAME` after it for an instance in a variant.
 fn place(i: &InstanceLine) -> String {
-    match (&i.branch, i.worktree) {
+    let place = match (&i.branch, i.worktree) {
         (Some(branch), true) => format!("worktree {branch}"),
         _ => home_path(Path::new(&i.checkout)),
+    };
+    match &i.variant {
+        Some(variant) => format!("{place}  variant {variant}"),
+        None => place,
     }
 }
 

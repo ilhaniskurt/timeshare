@@ -20,3 +20,10 @@ port_arg = "--port"
 args = ["--strictPort"]
 depends_on = ["api"]
 env = { API_URL = "{services.api.url}" }
+
+# A second instance of a service with other env: `timeshare up api --variant testdb`.
+[variants.testdb]
+linger = "1s"
+
+[variants.testdb.services.api]
+env = { Demo__Database = "testdb" }

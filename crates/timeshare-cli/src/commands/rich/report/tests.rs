@@ -1,7 +1,7 @@
 use super::*;
 use crate::commands::report::{
     agent_commands, approx, command_list, duration, guard_detail, megabytes, pairs, percent,
-    sessions, why_not_joined,
+    sessions, variants, why_not_joined,
 };
 use crate::commands::rich::support::{WIDTHS, assert_fits, column_of, look};
 use std::path::PathBuf;
@@ -49,6 +49,7 @@ fn summary() -> Summary {
         sessions_human: 0,
         sessions_called_up: 14,
         subagent_ups: 9,
+        variant_ups: 6,
         guard_denied_by_shape: vec![("direct".into(), 3), ("script".into(), 6)],
         guard_denied_subagent: 8,
         commands: vec![("up".into(), 120), ("ls".into(), 30), ("view".into(), 31)],
@@ -164,6 +165,7 @@ fn every_fact_of_the_plain_text_is_there() {
         sessions(&s),
         s.guard_denials.to_string(),
         guard_detail(&s),
+        variants(&s),
         pairs(&s.errors, "  ", usize::MAX),
         "/var/state/timeshare/telemetry".to_owned(),
     ];
@@ -195,7 +197,7 @@ fn one_project_says_the_agent_numbers_are_not_per_project() {
     };
     let out = text(&ReportView::Report(report()), &req, 100);
     assert!(out.contains(", project rota"), "{out}");
-    // Agents: commands, sessions, guard denials; You: commands; Errors: errors.
+    // Agents: commands, sessions, guard denials, variants (per project); You: commands; Errors: errors.
     assert_eq!(out.matches("not tracked per project").count(), 5, "{out}");
     assert!(!out.contains("Before 0.1.3"), "{out}");
 }
@@ -324,4 +326,17 @@ fn a_narrow_terminal_keeps_a_label_with_its_value_and_wide_values_under_their_la
         "{out}"
     );
     assert_fits(&out, 40);
+}
+
+#[test]
+fn guard_detail_is_empty_without_shapes_and_subagent_denials() {
+    let mut s = summary();
+    s.guard_denied_by_shape.clear();
+    s.guard_denied_subagent = 0;
+    assert_eq!(guard_detail(&s), "");
+}
+
+#[test]
+fn variants_count_is_one_phrase() {
+    assert_eq!(variants(&summary()), "up with variant 6");
 }

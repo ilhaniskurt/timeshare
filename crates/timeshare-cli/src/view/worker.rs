@@ -43,6 +43,7 @@ use timeshare_app::usecases::restart::{RestartRequest, restart};
 use timeshare_app::usecases::stop_many::{Pick, StopMany, stop_many};
 use timeshare_app::usecases::take::Take;
 use timeshare_domain::ids::{InstanceId, ProjectId};
+use timeshare_domain::instance::Instance;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// How long a leave waits for the launches and joins in flight.
@@ -83,6 +84,15 @@ impl Mailbox {
     }
 }
 
+/// The service of `inst`, and `(variant)` after it for an instance in a variant: the name
+/// in the lines of the viewer.
+fn display_name(inst: &Instance) -> String {
+    match &inst.key.variant {
+        Some(variant) => format!("{} ({})", inst.key.service.0, variant.0),
+        None => inst.key.service.0.clone(),
+    }
+}
+
 /// What the last good view knew: the project and the service of each instance, and why the
 /// last read of the state failed, if it did.
 #[derive(Default)]
@@ -98,7 +108,7 @@ impl Known {
         self.failure = None;
         for row in view.worktrees.iter().flat_map(|w| &w.instances) {
             self.services
-                .insert(row.instance.id.clone(), row.instance.key.service.0.clone());
+                .insert(row.instance.id.clone(), display_name(&row.instance));
         }
     }
 

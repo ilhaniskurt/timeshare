@@ -162,6 +162,7 @@ fn caller_lines(t: &Summary, one_project: bool) -> Vec<String> {
             format!("  commands   {none}"),
             format!("  sessions   {none}"),
             format!("  guard denials  {none}"),
+            format!("  variants   {}", variants(t)),
             String::new(),
             "You".to_owned(),
             format!("  commands   {none}"),
@@ -175,6 +176,7 @@ fn caller_lines(t: &Summary, one_project: bool) -> Vec<String> {
         format!("  commands   {}", agent_commands(t)),
         format!("  sessions   {}", sessions(t)),
         format!("  guard denials  {}{}", t.guard_denials, guard_detail(t)),
+        format!("  variants   {}", variants(t)),
         format!("  {GUARD_BLIND_SPOT}"),
         String::new(),
         "You".to_owned(),
@@ -264,9 +266,16 @@ pub(super) fn sessions(t: &Summary) -> String {
     )
 }
 
-/// What follows the number of guard denials: the shapes and the denials in subagents.
+/// The `up` calls that named a variant.
+pub(super) fn variants(t: &Summary) -> String {
+    format!("up with variant {}", t.variant_ups)
+}
+
+/// What follows the number of guard denials: the shapes and the denials in subagents. Data
+/// from before the shapes were counted has neither, and then nothing follows.
 pub(super) fn guard_detail(t: &Summary) -> String {
-    if t.guard_denials == 0 {
+    if t.guard_denials == 0 || (t.guard_denied_by_shape.is_empty() && t.guard_denied_subagent == 0)
+    {
         return String::new();
     }
     let shapes = pairs(&t.guard_denied_by_shape, "  ", usize::MAX);

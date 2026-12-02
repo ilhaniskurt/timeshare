@@ -15,9 +15,11 @@ use timeshare_app::ports::store::StateStore;
 use timeshare_app::ports::telemetry::Usage;
 use timeshare_app::testing::{CallbackLog, FakeSessions, TestResult, World, expect_err};
 use timeshare_app::usecases::restart::{RestartRequest, restart};
-use timeshare_app::usecases::up::up;
+use timeshare_app::usecases::up::{UpRequest, up};
 use timeshare_domain::fingerprint::Fingerprint;
-use timeshare_domain::ids::{CapabilityName, InstanceId, InstanceKey, ServiceName, SessionId};
+use timeshare_domain::ids::{
+    CapabilityName, InstanceId, InstanceKey, ServiceName, SessionId, VariantName,
+};
 use timeshare_domain::instance::{InstanceEvent, ReadinessOutcome};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
@@ -401,5 +403,45 @@ fn restart_take_refusal_records_refused() -> TestResult {
 
     assert_eq!(demo(&world).get("take.refused"), 1);
     assert_eq!(demo(&world).get("take.granted"), 0);
+    Ok(())
+}
+
+#[test]
+fn up_with_variant_counts_once_per_call() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![ServiceName("api".into())];
+    let world = world(&[svc("api"), web], &[]).with_telemetry();
+    let declared = common::with_variant(&world, "testdb", None, &[]);
+    assert!(declared.is_ok(), "{declared:?}");
+    let played = answer(&world);
+    let request = |variant: Option<&str>| UpRequest {
+        variant: variant.map(|v| VariantName(v.into())),
+        ..req(MAIN, &["web"], Mode::Auto)
+    };
+
+    // One call that starts two services in the variant counts 1.
+    up(&world.deps(), &request(Some("testdb")))?;
+    assert_eq!(global(&world).get("up.variant"), 1);
+    assert_eq!(demo(&world).get("up.variant"), 1);
+
+    // A call that only joins counts too; a call without a variant counts nothing.
+    up(&world.deps(), &request(Some("testdb")))?;
+    up(&world.deps(), &request(None))?;
+    assert_eq!(global(&world).get("up.variant"), 2);
+    played.check()
+}
+
+#[test]
+fn an_up_with_an_unknown_variant_does_not_count() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let request = UpRequest {
+        variant: Some(VariantName("nope".into())),
+        ..req(MAIN, &["web"], Mode::Auto)
+    };
+
+    let err = expect_err(up(&world.deps(), &request))?;
+
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+    assert_eq!(global(&world).get("up.variant"), 0);
     Ok(())
 }

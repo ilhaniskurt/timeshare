@@ -152,6 +152,28 @@ fn the_header_has_the_project_in_bold_and_the_path_dim() -> TestResult {
 }
 
 #[test]
+fn a_variant_instance_is_a_row_of_its_own_that_names_the_variant() -> TestResult {
+    let mut v = spec_view();
+    let default = v.worktrees[0].instances[1].instance.key.service.clone();
+    let mut in_testdb = row_in_variant(
+        &default.0,
+        &v.worktrees[0].root.to_string_lossy(),
+        "testdb",
+        Relation::ViewOnly,
+        InstanceState::Ready,
+    );
+    in_testdb.instance.url = "http://localhost:5999".into();
+    v.worktrees[0].instances.push(in_testdb);
+    let model = model_of(v, (124, 32));
+    let shot = render(&model, 124, 32)?;
+    let row = shot.row(body_row(&shot, "http://localhost:5999")?);
+    assert!(row.contains(&format!("{} (testdb)", default.0)), "{row}");
+    // The tab and the row; the default instance of the service shows no variant.
+    assert_eq!(shot.find_all("(testdb)").len(), 2, "{}", shot.text());
+    Ok(())
+}
+
+#[test]
 fn the_mark_of_a_row_has_the_color_of_the_state() -> TestResult {
     let mut v = spec_view();
     v.worktrees[0].instances[1].instance.state = InstanceState::Starting;

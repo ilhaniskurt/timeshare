@@ -208,9 +208,13 @@ fn failed_rows(view: &ProjectView, run: &RunRow, failure: &DevRunFailure) -> Vec
 
 fn name_of(row: &InstanceRow) -> String {
     let service = text::clean(&row.instance.key.service.0);
-    match row.instance.key.ordinal {
+    let name = match row.instance.key.ordinal {
         0 => service,
         n => format!("{service}#{n}"),
+    };
+    match &row.instance.key.variant {
+        Some(variant) => format!("{name} ({})", text::clean(&variant.0)),
+        None => name,
     }
 }
 

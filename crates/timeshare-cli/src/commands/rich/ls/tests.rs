@@ -5,7 +5,7 @@ use std::time::Duration;
 use timeshare_app::testing::instance;
 use timeshare_app::usecases::claims_view::HolderLine;
 use timeshare_app::usecases::list::{InstanceView, ListReport};
-use timeshare_domain::ids::{InstanceKey, ServiceName};
+use timeshare_domain::ids::{InstanceKey, ServiceName, VariantName};
 use timeshare_domain::instance::InstanceState;
 use timeshare_domain::session::{HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
@@ -267,6 +267,23 @@ fn an_instance_of_a_worktree_shows_its_branch() {
     let out = text(&list(vec![a]), false, 100);
     assert!(out.contains("worktree feat/x"), "{out}");
     assert!(!out.contains("/w/rota"), "{out}");
+}
+
+#[test]
+fn a_variant_instance_shows_its_variant_next_to_its_place_at_every_width() {
+    let mut a = shown("rota-1a2b3c4d", "api", InstanceState::Ready, Vec::new());
+    a.instance.key = a
+        .instance
+        .key
+        .clone()
+        .in_variant(Some(VariantName("testdb".into())));
+    let plain = shown("rota-1a2b3c4d", "web", InstanceState::Ready, Vec::new());
+    let v = list(vec![a, plain]);
+    for width in WIDTHS {
+        let out = text(&v, false, width);
+        assert_eq!(out.matches("variant testdb").count(), 1, "{width}: {out}");
+        assert_fits(&out, width);
+    }
 }
 
 #[test]

@@ -132,6 +132,37 @@ pub fn is_file_name(s: &str) -> bool {
     !s.is_empty() && s != "." && !s.contains('/') && !s.contains("..") && !s.contains('\0')
 }
 
+impl VariantName {
+    /// The variant name in `s`, for a text that comes from the user: letters, digits, `-`
+    /// and `_`, as the config allows.
+    pub fn parse(s: &str) -> Result<Self, VariantNameError> {
+        let ok = !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if ok {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(VariantNameError(s.to_owned()))
+        }
+    }
+}
+
+/// A text that is not a variant name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariantNameError(pub String);
+
+impl fmt::Display for VariantNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} is not a valid variant name: use letters, digits, '-' and '_'",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for VariantNameError {}
+
 /// A text that is not an instance id, because it is not usable as a file name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdError(pub String);
@@ -268,6 +299,24 @@ mod tests {
         assert_ne!(testdb.id(), plain.id());
         assert_ne!(testdb.id(), plain.clone().in_variant(name("load")).id());
         assert_ne!(testdb, plain);
+    }
+
+    #[test]
+    fn a_variant_name_has_letters_digits_dash_and_underscore() {
+        for good in ["testdb", "load-2", "a_b", "X"] {
+            assert_eq!(
+                VariantName::parse(good),
+                Ok(VariantName(good.into())),
+                "{good:?}"
+            );
+        }
+        for bad in ["", "a.b", "a/b", "..", "a b", "tést", "a=b"] {
+            assert_eq!(
+                VariantName::parse(bad),
+                Err(VariantNameError(bad.into())),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

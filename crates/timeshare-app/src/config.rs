@@ -173,7 +173,7 @@ fn canonical_json(v: &serde_json::Value, out: &mut String) {
 /// A named set of overrides for the services of a project.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Variant {
-    /// `None` takes the linger of agents.
+    /// `None` takes `Settings::default_linger`; the `linger` of the service does not apply.
     pub linger: Option<Duration>,
     pub services: BTreeMap<ServiceName, VariantService>,
 }

@@ -26,6 +26,7 @@ fn service(name: &str, action: UpAction, readiness: Option<ReadinessOutcome>) ->
         url: format!("http://localhost:50{}", name.len()),
         port: 7078,
         action,
+        variant: None,
         readiness,
         holders: vec![
             holder("me", None, true),
@@ -256,4 +257,24 @@ fn the_note_of_a_dev_run_service_is_a_dim_fact_before_the_rest() {
     let out = text(&[api], 100);
     let row = out.lines().nth(1).unwrap_or_default();
     assert_eq!(row.trim(), "started by s-ab12", "{out}");
+}
+
+#[test]
+fn a_variant_instance_shows_its_variant_beside_the_service() {
+    let mut view = service("api", UpAction::Started, Some(ReadinessOutcome::Answered));
+    view.variant = Some("testdb".into());
+    for width in WIDTHS {
+        let out = text(std::slice::from_ref(&view), width);
+        assert!(out.contains("testdb"), "{width}: {out}");
+        assert_fits(&out, width);
+    }
+    let plain = text(
+        &[service(
+            "api",
+            UpAction::Started,
+            Some(ReadinessOutcome::Answered),
+        )],
+        100,
+    );
+    assert!(!plain.contains("testdb"), "{plain}");
 }

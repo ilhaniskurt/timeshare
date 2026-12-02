@@ -14,6 +14,7 @@ use timeshare_app::usecases::activity::record_work_dir;
 use timeshare_app::usecases::take::Take;
 use timeshare_app::usecases::up::{ServiceReport, UpAction, UpReport, UpRequest, up, up_with};
 use timeshare_app::usecases::up_observer::{LISTENING_WARNING, UpOptions as Watch};
+use timeshare_domain::ids::VariantName;
 use timeshare_domain::instance::ReadinessOutcome;
 use timeshare_domain::resolution::{MismatchReport, Mode};
 
@@ -31,6 +32,8 @@ pub(crate) struct ServiceView {
     pub(super) url: String,
     port: u16,
     pub(super) action: &'static str,
+    /// The variant the instance runs in; `null` for a default instance.
+    pub(super) variant: Option<String>,
     /// The groups that differ, for `joined_despite_mismatch`.
     pub(super) mismatch: Option<Vec<String>>,
     pub(super) readiness: Option<&'static str>,
@@ -59,6 +62,7 @@ impl From<&ServiceReport> for ServiceView {
             url: r.url.clone(),
             port: r.port,
             action,
+            variant: r.variant.as_ref().map(|v| v.0.clone()),
             mismatch,
             readiness: r.readiness.map(ReadinessOutcome::word),
             holders: r.holders.iter().map(HolderView::from).collect(),
@@ -93,6 +97,7 @@ impl ServiceView {
             url: url.to_owned(),
             port: 0,
             action,
+            variant: None,
             mismatch: None,
             readiness: Some(outcome.word()),
             holders: Vec::new(),
@@ -150,11 +155,13 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
     let mode = args.mode();
     let mut took = Took::new();
     let result = args.take.take().and_then(|take| {
+        let variant = args.variant()?;
         let options = UpOptions {
             mode,
             shared_deps: args.shared_deps,
             take,
             note: args.note,
+            variant,
         };
         let req = request(&ctx.call(), &args.services, options);
         let (result, waited) = view_live(ctx, &req);
@@ -216,6 +223,7 @@ pub(crate) struct UpOptions {
     pub shared_deps: bool,
     pub take: Take,
     pub note: Option<String>,
+    pub variant: Option<VariantName>,
 }
 
 /// The `up` request of `call` for `services` (every enabled service when empty).
@@ -227,7 +235,7 @@ pub(crate) fn request(call: &Call<'_>, services: &[String], options: UpOptions) 
         shared_deps: options.shared_deps,
         take: options.take,
         note: options.note,
-        variant: None,
+        variant: options.variant,
         hint: call.hint.clone(),
     }
 }
@@ -253,6 +261,9 @@ pub(crate) fn service_text(s: &ServiceView) -> String {
     };
     let readiness = s.readiness.unwrap_or("starting");
     let mut parts = vec![format!("{}  {}  {readiness}  {action}", s.service, s.url)];
+    if let Some(variant) = &s.variant {
+        parts.push(format!("variant {variant}"));
+    }
     if !s.holders.is_empty() {
         parts.push(format!("holders: {}", holders_text(&s.holders)));
     }
@@ -330,8 +341,9 @@ fn readiness_lines(outcome: ReadinessOutcome, log_tail: &[String]) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use timeshare_app::testing::TestResult;
     use timeshare_app::usecases::claims_view::HolderLine;
-    use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+    use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName, VariantName};
     use timeshare_domain::resolution::MismatchEntry;
     use timeshare_domain::session::{HolderKind, Liveness};
 
@@ -354,6 +366,7 @@ mod tests {
             url: "https://localhost:7078".into(),
             port: 7078,
             action,
+            variant: None,
             readiness: Some(ReadinessOutcome::Answered),
             holders: vec![
                 holder("me", None, true),
@@ -372,6 +385,24 @@ mod tests {
             line,
             "api  https://localhost:7078  ready  joined · holders: you, s-ab12 \"editing map SSE\" · upstream: on"
         );
+    }
+
+    #[test]
+    fn a_variant_instance_says_its_variant_after_the_action() -> TestResult {
+        let mut r = report(UpAction::Started);
+        r.variant = Some(VariantName("testdb".into()));
+        r.holders.truncate(1);
+        r.capabilities.clear();
+        let view = ServiceView::from(&r);
+        assert_eq!(
+            service_text(&view),
+            "api  https://localhost:7078  ready  started · variant testdb · holders: you"
+        );
+        let json = serde_json::to_value(&view)?;
+        assert_eq!(json["variant"], "testdb");
+        let plain = serde_json::to_value(ServiceView::from(&report(UpAction::Started)))?;
+        assert!(plain["variant"].is_null(), "{plain}");
+        Ok(())
     }
 
     #[test]

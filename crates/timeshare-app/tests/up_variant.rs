@@ -90,6 +90,19 @@ fn up_with_variant_starts_a_second_instance_of_the_service_in_the_same_checkout(
 }
 
 #[test]
+fn the_report_names_the_variant_of_each_service() -> TestResult {
+    let world = with_testdb(&[svc("web")], &[]);
+    let played = answer(&world);
+
+    let in_testdb = up(&world.deps(), &in_variant(MAIN, &["web"], "testdb"))?;
+    let default = up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+
+    assert_eq!(in_testdb.services[0].variant, Some(variant("testdb")));
+    assert_eq!(default.services[0].variant, None);
+    played.check()
+}
+
+#[test]
 fn up_without_variant_does_not_join_a_variant_instance() -> TestResult {
     let world = with_testdb(&[svc("web")], &[]);
     let in_testdb = running_variant(&world, "web", MAIN, 100, "testdb")?;

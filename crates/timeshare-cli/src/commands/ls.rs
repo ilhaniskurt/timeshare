@@ -36,6 +36,8 @@ pub(super) struct InstanceLine {
     pub(super) branch: Option<String>,
     pub(super) worktree: bool,
     is_primary: bool,
+    /// The variant the instance runs in; `null` for a default instance.
+    pub(super) variant: Option<String>,
     pub(super) holders: Vec<HolderView>,
     pub(super) stale: Option<Vec<String>>,
     pub(super) lingering_left_ms: Option<u64>,
@@ -66,6 +68,7 @@ impl From<&InstanceView> for InstanceLine {
             branch: i.branch.clone(),
             worktree: i.worktree,
             is_primary: i.is_primary,
+            variant: i.key.variant.as_ref().map(|v| v.0.clone()),
             holders: v.holders.iter().map(HolderView::from).collect(),
             stale: v.stale.clone(),
             lingering_left_ms: v.lingering_left.map(millis),
@@ -175,6 +178,9 @@ fn instance_text(i: &InstanceLine) -> String {
         _ => i.checkout.clone(),
     };
     parts.push(place);
+    if let Some(variant) = &i.variant {
+        parts.push(format!("variant {variant}"));
+    }
     parts.join("  ")
 }
 
@@ -185,6 +191,7 @@ pub(super) fn time_left(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use timeshare_app::testing::TestResult;
 
     fn line(lingering_left_ms: Option<u64>, human_time_left_ms: Option<u64>) -> InstanceLine {
         InstanceLine {
@@ -199,6 +206,7 @@ mod tests {
             branch: None,
             worktree: false,
             is_primary: true,
+            variant: None,
             holders: Vec::new(),
             stale: None,
             lingering_left_ms,
@@ -219,6 +227,25 @@ mod tests {
             instance_text(&line(Some(20_000), None)),
             "web  ready  http://localhost:3000  no holders  lingering, <1m left  /w/p"
         );
+    }
+
+    #[test]
+    fn a_variant_comes_after_the_place_of_a_row() -> TestResult {
+        let mut variant = line(None, None);
+        variant.variant = Some("testdb".into());
+        assert_eq!(
+            instance_text(&variant),
+            "web  ready  http://localhost:3000  no holders  /w/p  variant testdb"
+        );
+        variant.worktree = true;
+        variant.branch = Some("feat".into());
+        assert_eq!(
+            instance_text(&variant),
+            "web  ready  http://localhost:3000  no holders  worktree feat  variant testdb"
+        );
+        assert_eq!(serde_json::to_value(&variant)?["variant"], "testdb");
+        assert!(serde_json::to_value(line(None, None))?["variant"].is_null());
+        Ok(())
     }
 
     #[test]

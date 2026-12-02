@@ -231,7 +231,10 @@ fn hook_session_start_then_up_then_session_end() -> TestResult {
     let a = Session::new("sess-a1")?;
     let root = p.root();
     let start = p.hook(&a, "SessionStart", &root, &json!({"source": "startup"}))?;
-    assert_eq!(start, "", "nothing runs yet");
+    assert!(
+        start.contains("Services: api") && !start.contains("Shared dev servers"),
+        "the intro and no instance line, as nothing runs yet: {start}"
+    );
     let registered = p.sessions()?;
     assert_eq!(registered.len(), 1);
     assert_eq!(registered[0].session_id.0, "sess-a1");

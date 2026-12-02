@@ -53,8 +53,13 @@ impl std::ops::Deref for World {
 impl World {
     #[track_caller]
     fn new() -> TestResult<Self> {
+        Self::with_config(CONFIG)
+    }
+
+    #[track_caller]
+    fn with_config(config: &str) -> TestResult<Self> {
         Ok(Self {
-            inner: Detached::new(CONFIG, &["http.server"])?,
+            inner: Detached::new(config, &["http.server"])?,
         })
     }
 
@@ -652,5 +657,100 @@ fn dev_run_starter_without_a_config_fails_the_run_with_exit_3() -> TestResult {
         ("config_error", 3)
     );
     assert!(failure.message.contains("timeshare.toml"), "{failure:?}");
+    Ok(())
+}
+
+const VARIANT_CONFIG: &str = r#"
+[variants.testdb]
+linger = "1s"
+
+[variants.testdb.services.api.env]
+DB_NAME = "testdb"
+"#;
+
+/// The environment of process `pid`, as `KEY=value` entries.
+#[track_caller]
+fn environment(pid: u32) -> TestResult<Vec<String>> {
+    let raw = fs::read(format!("/proc/{pid}/environ"))?;
+    Ok(raw
+        .split(|b| *b == 0)
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .collect())
+}
+
+#[test]
+fn up_with_a_variant_runs_beside_the_default_instance_and_ls_shows_it() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let json = |args: &[&str]| -> TestResult<Value> {
+        Ok(serde_json::from_str(&world.ok("sess-ab12", args)?)?)
+    };
+
+    let default = json(&["--json", "up", "api"])?;
+    let variant = json(&["--json", "up", "api", "--variant", "testdb"])?;
+
+    let (default, variant) = (
+        &default["data"]["services"][0],
+        &variant["data"]["services"][0],
+    );
+    assert_eq!(default["action"], "started");
+    assert_eq!(
+        variant["action"], "started",
+        "it never joins the default one"
+    );
+    assert!(default["variant"].is_null(), "{default}");
+    assert_eq!(variant["variant"], "testdb");
+    assert_ne!(default["instance"], variant["instance"]);
+    assert_ne!(default["port"], variant["port"]);
+    assert!(
+        variant["instance"]
+            .as_str()
+            .is_some_and(|id| id.ends_with(".0.testdb")),
+        "{variant}"
+    );
+
+    let mut all = world.instances()?;
+    all.sort_by_key(|i| i.key.variant.clone());
+    let [plain, in_testdb] = all.as_slice() else {
+        return Err(format!("two instances expected: {all:?}").into());
+    };
+    assert!(!environment(child_pid(plain)?)?.contains(&"DB_NAME=testdb".to_owned()));
+    assert!(environment(child_pid(in_testdb)?)?.contains(&"DB_NAME=testdb".to_owned()));
+
+    let listed = json(&["--json", "ls"])?;
+    let rows = listed["data"]["instances"].as_array().ok_or("no rows")?;
+    assert_eq!(rows.len(), 2, "{listed}");
+    assert!(rows.iter().any(|r| r["variant"].is_null()), "{listed}");
+    assert!(rows.iter().any(|r| r["variant"] == "testdb"), "{listed}");
+    let text = world.ok("sess-ab12", &["ls"])?;
+    assert_eq!(text.matches("variant testdb").count(), 1, "{text}");
+
+    let again = json(&["--json", "up", "api", "--variant", "testdb"])?;
+    assert_eq!(again["data"]["services"][0]["action"], "joined");
+    assert_eq!(
+        again["data"]["services"][0]["instance"],
+        variant["instance"]
+    );
+
+    world.ok("sess-ab12", &["leave", "--all"])?;
+    assert!(
+        try_wait_until(|| Ok(world.instances()?.is_empty()))?,
+        "both instances linger out"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_bad_or_unknown_variant_is_a_usage_error_and_starts_nothing() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+
+    let bad = world.run("sess-ab12", &["up", "api", "--variant", "a/b"])?;
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("variant name"));
+
+    let unknown = world.run("sess-ab12", &["up", "api", "--variant", "nope"])?;
+    assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("testdb"));
+
+    assert_eq!(world.instances()?, Vec::new());
     Ok(())
 }

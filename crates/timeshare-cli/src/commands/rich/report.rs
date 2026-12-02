@@ -6,7 +6,7 @@ use super::{bold, dim, indented, plain, tone, warn_rows};
 use crate::commands::report::{
     BEFORE_TITLE, GUARD_BLIND_SPOT, LOCAL_ONLY, NOT_PER_PROJECT, agent_commands, approx,
     command_list, count, duration, guard_detail, megabytes, or_dash, pairs, percent, sessions,
-    why_not_joined,
+    variants, why_not_joined,
 };
 use crate::term::block::{Block, INDENT};
 use crate::term::look::Look;
@@ -228,6 +228,7 @@ fn agents(t: &Summary, one_project: bool) -> Vec<Fact> {
             ("commands", none()),
             ("sessions", none()),
             ("guard denials", none()),
+            ("variants", plain(variants(t))),
         ];
     }
     vec![
@@ -237,6 +238,7 @@ fn agents(t: &Summary, one_project: bool) -> Vec<Fact> {
             "guard denials",
             value(t.guard_denials.to_string()).text(Tone::Dim, guard_detail(t)),
         ),
+        ("variants", plain(variants(t))),
     ]
 }
 
