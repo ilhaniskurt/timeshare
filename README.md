@@ -432,11 +432,15 @@ On success, `ok` is true, `error` is null and `data` holds the command's result.
   worktree passes `cwd`.
 - The guard matches command text only. It denies a service's own launch commands, the
   scripts in `guard`, one wrapper script in front of a launch (`./with-db.sh dotnet run`:
-  a first word with a `/`, then the launch), `dotnet <project>.dll` with no subcommand, and
-  the binary that the first word of the service's npm script names (`npx vite` for
-  `"dev": "vite"`, in the service's directory; `vite build` and `vite preview` pass). It
-  never looks inside a script, so a launch that a script or alias wraps deeper is not seen.
-  When a rule is in doubt the command is allowed.
+  a first word with a `/` that is not a system tool such as `/usr/bin/grep`, then the
+  launch), `dotnet <project>.dll` with only flags after it, and the command that the
+  service's npm script starts with, in the service's directory: `npx vite` for
+  `"dev": "vite"`, `npx next dev` for `"dev": "next dev"` (not `npx next lint`), also as
+  `node_modules/.bin/vite`. `vite build`, `vite preview`, `command -v vite` and
+  `./scripts/vite` pass. A script that runs `cross-env`, `dotenv`, a file, a variable or a
+  watch flag (`tsc -w`) gets no such rule. It never looks inside a script, so a launch
+  that a script or alias wraps deeper is not seen. When a rule is in doubt the command is
+  allowed.
 - Instances share external state, e.g. the database. Two instances of an API on different
   ports still use the same DB.
 

@@ -389,6 +389,9 @@ fn guard_denial_of_a_wrapper_script_has_the_wrapper_shape() -> TestResult {
         "./a.sh ./b.sh fake-server",
         "./run-tests.sh cargo test",
         "./with-db.sh",
+        "/bin/echo fake-server",
+        "/usr/bin/grep -rn fake-server src",
+        "/usr/local/bin/tool fake-server",
     ] {
         assert_eq!(
             guard_command(&deps, MAIN.as_ref(), command),

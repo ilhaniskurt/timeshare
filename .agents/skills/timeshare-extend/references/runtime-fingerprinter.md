@@ -17,7 +17,11 @@ A runtime knows how to launch one kind of service (`command`, `dotnet`, `npm` ex
    (`GuardShape`): `Direct` for the runtime's own command, `Dll` and `Binary` for a built
    assembly and a script binary; `Wrapper` and `Script` come from the matcher and from the
    `guard` key. `TokenPattern::Basename` matches a token by its last path component;
-   `no_arguments` lets only flags (and the value of a `--flag value` pair) follow.
+   `TokenPattern::NodeBin` a bare name or one in `node_modules/.bin`; `no_arguments` lets only
+   flags (and the value of a `--flag value` pair) follow, and nothing after `--`. The npm
+   `Binary` signatures end in the subcommand of the script (`next dev`) and are left out for
+   a script with a watch flag, a variable or a runner such as `cross-env`
+   (`npm.rs` `script_command`).
 4. Regenerate `schema/timeshare.schema.json`:
    `UPDATE_SCHEMA=1 cargo test -p timeshare-infra --test config schema_file_matches_generated`.
 5. Tests in the runtime module (`timeshare_domain::testing`), plus an e2e fixture in `fixtures/`

@@ -451,6 +451,8 @@ mod tests {
         let api = svc(json!({"project": "src/backend/Rota.Api"}));
         let hit = |cmd: &str| guarded(&DotnetRuntime, &api, root(), cmd);
         assert!(!hit("dotnet Rota.Api.dll migrate-database"));
+        assert!(!hit("dotnet Rota.Api.dll -- migrate"));
+        assert!(!hit("command -v dotnet Rota.Api.dll"));
         assert!(!hit("dotnet /abs/Rota.Api.dll seed --urls http://x:1"));
         assert!(hit("dotnet Rota.Api.dll --urls http://127.0.0.1:5391"));
     }

@@ -48,11 +48,15 @@ touches still exist in that form. A stale diff is a finding in itself.
    `dotnet -p`, a prefix such as `env X=1`). New launch signatures need tests for both. A
    rule that is in doubt allows the command: a false deny costs more than a miss. Shapes that
    earlier reviews must check: a wrapper rule that applies twice or to a first word with no
-   `/` (`echo ./w.sh dotnet run`, `./run-tests.sh dotnet test`); a `dotnet <name>.dll` of
-   another project, with a subcommand (`migrate-database`), or a name that only ends alike
-   (`Rota.Api.Tests.dll`); the binary of an npm script outside the service directory, as
-   `build`, `preview` or `--help`, or from a script body with a shell operator, an
-   assignment, a path or a runner as its first word. `load_for_guard` stays one bounded
+   `/` or that is a system tool (`echo ./w.sh dotnet run`, `/usr/bin/grep -rn dotnet run`,
+   `./run-tests.sh dotnet test`); a lookup that the scanner reads as a run (`command -v vite`,
+   `which vite`); a `dotnet <name>.dll` of another project, with a subcommand
+   (`migrate-database`, `-- migrate`), or a name that only ends alike (`Rota.Api.Tests.dll`);
+   the binary of an npm script outside the service directory, as `build`, `preview` or
+   `--help`, as a one-shot use of the same binary (`npx next lint` for `next dev`,
+   `npx tsc --noEmit` for `tsc -w`), as a local script of that name (`./scripts/vite`), or
+   from a script body with a shell operator, an assignment, a path, a watch flag, or a
+   runner (`cross-env`, `dotenv`) as its first word. `load_for_guard` stays one bounded
    file read with no git call and no process, and a missing or broken `package.json` gives no
    fact and no error: the hook has 5 s.
 6. **Fakes against real adapters.** If the diff changes a fake in `timeshare-app/src/testing/`
