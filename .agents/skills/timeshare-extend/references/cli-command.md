@@ -51,6 +51,10 @@ Tests first (AGENTS.md TDD order): a use-case test against fakes, then a cli tes
 6. In `crates/timeshare-cli/src/mcp.rs`: a `<Name>Params` struct (schemars) and a method in
    `impl TimeshareMcp` that calls the same use case. Not every command is a tool (for example
    `setup`, `update`, `dev` and `view` are not). Update `INSTRUCTIONS` if the tool changes how agents work.
+   Each `#[tool(...)]` has `annotations(read_only_hint, destructive_hint, idempotent_hint, open_world_hint)`:
+   `ls`, `logs` and `doctor` are read-only; every other tool is not and has `destructive_hint = false`
+   and `open_world_hint = false`; only `up` and `hold` are idempotent. The test `every_tool_has_annotations`
+   pins the table, so a new tool must be added there.
 7. Test it in `crates/timeshare-cli/tests/mcp.rs`.
 
 ## Docs and plugin (these were missed before)

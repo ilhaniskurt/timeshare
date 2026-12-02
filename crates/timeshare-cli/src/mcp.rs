@@ -431,6 +431,12 @@ impl TimeshareMcp {
 
     #[tool(
         name = "up",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Get a dev service running and its URL: joins a matching running \
 instance or starts one. data.services[] has url, port, action, readiness and holders. \
 code \"mismatch\": nothing was started, because the running instances differ from this \
@@ -472,6 +478,12 @@ worktree)."
 
     #[tool(
         name = "leave",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Release services this session no longer needs (or all of them); an \
 instance with no holders left stops after its linger time. data.left lists the instance \
 ids, and data.lingering lists, for each left instance that now lingers, its id, port and \
@@ -507,6 +519,12 @@ Pass cwd when you work outside the session's project dir (e.g. a worktree)."
 
     #[tool(
         name = "note",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Tell other sessions what you are doing with a shared service (text), \
 or remove your note (clear). code \"usage\": text is missing or over 120 characters, or variant without services. variant sets it only on the instances in that variant. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
@@ -540,6 +558,12 @@ worktree)."
 
     #[tool(
         name = "hold",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Keep this session counted as live for some minutes without activity, \
 so its services are not released (for example during a long build). data.until is the \
 end, in milliseconds since the epoch. code \"usage\": more than 60 minutes. Pass cwd when you work outside the session's project dir (e.g. a \
@@ -556,6 +580,11 @@ worktree)."
 
     #[tool(
         name = "events",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "What happened to the instances this session holds (restarts, crashes, \
 takes, stops). unseen returns only new events. data.events is the list. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
@@ -572,6 +601,7 @@ worktree)."
 
     #[tool(
         name = "ls",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "List the running instances of this project (or of all projects) with \
 state, url, holders and notes. Use it before up to see what runs, or to find who holds a \
 service. data.instances is the list; data.foreign lists ports used by other programs. Pass cwd when you work outside the session's project dir (e.g. a \
@@ -589,6 +619,7 @@ worktree)."
 
     #[tool(
         name = "logs",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Read the last lines of a service's log (default 100, at most 1000), \
 with ANSI codes removed unless raw. Use it when a service fails or misbehaves. \
 data.lines is the list. variant reads the log of the instance in that variant. code \"not_found\": no such service or instance. Pass cwd when you work outside the session's project dir (e.g. a \
@@ -615,9 +646,15 @@ worktree)."
 
     #[tool(
         name = "restart",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Restart a service this session holds, in place on the same port (for \
 example after a change it does not reload). code \"forbidden\": others hold it and force \
-is false; \"readiness_failed\": it did not come up (see logs). variant restarts the instance in that variant. Pass cwd when you work outside the session's project dir (e.g. a \
+is false; \"readiness_failed\": it did not come up (see logs). variant restarts the instance in that variant. The call returns when the service is ready, which can take as long as its readiness timeout. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
     )]
     async fn restart(
@@ -634,6 +671,7 @@ worktree)."
 
     #[tool(
         name = "doctor",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Show what timeshare sees: the session identity and its source, the \
 state dir, the config and the ports. Use it when other tools fail unexpectedly \
 (code \"config_error\" or \"no_identity\"). Pass cwd when you work outside the session's project dir (e.g. a \

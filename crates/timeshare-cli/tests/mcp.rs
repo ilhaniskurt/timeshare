@@ -193,6 +193,53 @@ async fn lists_exactly_nine_tools() -> TestResult {
 }
 
 #[tokio::test]
+async fn every_tool_has_annotations() -> TestResult {
+    // (tool, readOnlyHint, destructiveHint, idempotentHint); openWorldHint is false for all.
+    let expected = [
+        ("ls", Some(true), None, None),
+        ("logs", Some(true), None, None),
+        ("doctor", Some(true), None, None),
+        ("events", Some(false), Some(false), None),
+        ("up", Some(false), Some(false), Some(true)),
+        ("hold", Some(false), Some(false), Some(true)),
+        ("leave", Some(false), Some(false), Some(false)),
+        ("note", Some(false), Some(false), Some(false)),
+        ("restart", Some(false), Some(false), Some(false)),
+    ];
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    assert_eq!(tools.len(), expected.len());
+    for (name, read_only, destructive, idempotent) in expected {
+        let tool = tools
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| format!("no {name} tool"))?;
+        let a = tool
+            .annotations
+            .as_ref()
+            .ok_or_else(|| format!("{name} has no annotations"))?;
+        assert_eq!(a.read_only_hint, read_only, "{name} read_only_hint");
+        assert_eq!(a.destructive_hint, destructive, "{name} destructive_hint");
+        assert_eq!(a.idempotent_hint, idempotent, "{name} idempotent_hint");
+        assert_eq!(a.open_world_hint, Some(false), "{name} open_world_hint");
+    }
+    let restart = tools
+        .iter()
+        .find(|t| t.name == "restart")
+        .ok_or("no restart tool")?;
+    let description = restart.description.as_deref().ok_or("no description")?;
+    assert!(
+        description.contains(
+            "The call returns when the service is ready, which can take as long as its readiness timeout."
+        ),
+        "{description}"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn up_has_a_variant_parameter_that_says_when_to_use_it() -> TestResult {
     let world = World::new()?;
     let client = world.client().await?;
