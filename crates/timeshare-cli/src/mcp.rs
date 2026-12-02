@@ -441,7 +441,9 @@ impl TimeshareMcp {
 instance or starts one. data.services[] has url, port, action, readiness and holders. \
 code \"mismatch\": nothing was started, because the running instances differ from this \
 checkout; error.hint_commands are the choices (mode \"shared\" joins anyway, mode \"here\" \
-starts one for this checkout). variant starts or joins an instance with other env, for example \
+starts one for this checkout; when the mismatch is about env pairs that differ from the running \
+instance of that variant, mode \"shared\" does not help: use the same pairs, or another variant \
+name). variant starts or joins an instance with other env, for example \
 a test database, next to the default one (the project's timeshare.toml names the variants; \
 data.services[].variant says which one an instance runs in). A mismatch hint that offers `--shared-deps` maps to \
 shared_deps: true. \
