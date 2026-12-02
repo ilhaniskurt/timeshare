@@ -204,7 +204,7 @@ async fn doctor_tool_has_install_field() -> TestResult {
             .ends_with("timeshare"),
         "{env}"
     );
-    assert_eq!(data["state_schema"], 1);
+    assert_eq!(data["state_schema"], 2);
     client.cancel().await?;
     Ok(())
 }
@@ -234,7 +234,7 @@ async fn doctor_tool_reports_another_schema_once_and_ls_refuses() -> TestResult 
     let world = World::new()?;
     let dir = world.state.path().join("instances");
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("future.json"), r#"{"schema":2,"value":{}}"#)?;
+    fs::write(dir.join("future.json"), r#"{"schema":3,"value":{}}"#)?;
     let client = world.client().await?;
 
     let (is_error, env) = call(&client, "doctor", json!({})).await?;
@@ -244,7 +244,7 @@ async fn doctor_tool_reports_another_schema_once_and_ls_refuses() -> TestResult 
         .ok_or("warnings is not an array")?
         .iter()
         .filter_map(Value::as_str)
-        .filter(|w| w.contains("schema version 2"))
+        .filter(|w| w.contains("schema version 3"))
         .collect();
     assert_eq!(warnings.len(), 1, "{env}");
     assert!(warnings[0].contains("future.json"), "{env}");

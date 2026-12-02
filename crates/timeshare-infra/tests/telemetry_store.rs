@@ -42,7 +42,7 @@ fn store_on(root: &Path, today: &str) -> TestResult<JsonTelemetryStore> {
 #[track_caller]
 fn write_envelope(path: &Path, value: &serde_json::Value) -> TestResult {
     fs::create_dir_all(path.parent().ok_or("the path has no parent")?)?;
-    fs::write(path, json!({"schema": 1, "value": value}).to_string())?;
+    fs::write(path, json!({"schema": 2, "value": value}).to_string())?;
     Ok(())
 }
 
@@ -145,7 +145,7 @@ fn unknown_schema_file_is_skipped() -> TestResult {
     fs::create_dir_all(path.parent().ok_or("the path has no parent")?)?;
     fs::write(
         &path,
-        json!({"schema": 2, "value": {"global": {"counters": {"x": 9}}}}).to_string(),
+        json!({"schema": 3, "value": {"global": {"counters": {"x": 9}}}}).to_string(),
     )?;
     let store = store_on(dir.path(), "2026-11-25")?;
     store.add(day("2026-11-25")?, None, &x(1))?;
@@ -230,7 +230,7 @@ fn newer_schema_today_file_is_kept() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("days/2026-11-25.json");
     fs::create_dir_all(path.parent().ok_or("the path has no parent")?)?;
-    let newer = json!({"schema": 2, "value": {"global": {"counters": {"x": 9}}}}).to_string();
+    let newer = json!({"schema": 3, "value": {"global": {"counters": {"x": 9}}}}).to_string();
     fs::write(&path, &newer)?;
     let store = store_on(dir.path(), "2026-11-25")?;
     assert!(store.add(day("2026-11-25")?, None, &x(1)).is_err());

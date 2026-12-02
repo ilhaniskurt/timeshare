@@ -1,6 +1,6 @@
 //! The event log as JSON lines: `events.jsonl`, and `events.1.jsonl` as the one rotated copy.
 //!
-//! Each line is the envelope `{"schema": 1, "value": <event>}`. The `seq` file holds the
+//! Each line is the envelope `{"schema": <SCHEMA>, "value": <event>}`. The `seq` file holds the
 //! last seq, so `last_seq` normally never reads the log. Appends take the write flock on
 //! `events.lock`; `after` and `last_seq` take the shared one.
 //!

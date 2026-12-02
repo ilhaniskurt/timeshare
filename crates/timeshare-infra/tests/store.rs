@@ -90,7 +90,7 @@ fn instance_round_trip_with_schema_version() -> TestResult {
     assert_eq!(store.instance(&inst.id)?, Some(inst.clone()));
     assert_eq!(store.instances()?, vec![inst.clone()]);
     let raw = read_json(&dir.path().join(format!("instances/{}.json", inst.id.0)))?;
-    assert_eq!(raw["schema"], 1);
+    assert_eq!(raw["schema"], 2);
     assert_eq!(raw["value"]["port"], 20000);
 
     store.delete_instance(&inst.id)?;
@@ -115,15 +115,15 @@ fn rejects_future_schema() -> TestResult {
     let id = instance(0).id;
     fs::create_dir_all(dir.path().join("instances"))?;
     let path = dir.path().join(format!("instances/{}.json", id.0));
-    fs::write(&path, r#"{"schema":2,"value":{}}"#)?;
+    fs::write(&path, r#"{"schema":3,"value":{}}"#)?;
 
     assert_eq!(
         store.instance(&id),
-        Err(StoreError::Schema { found: 2, ours: 1 })
+        Err(StoreError::Schema { found: 3, ours: 2 })
     );
     assert_eq!(
         store.instances(),
-        Err(StoreError::Schema { found: 2, ours: 1 })
+        Err(StoreError::Schema { found: 3, ours: 2 })
     );
 
     fs::write(
@@ -134,7 +134,7 @@ fn rejects_future_schema() -> TestResult {
     assert_eq!(store.bad_ports(Timestamp(0))?, BTreeSet::new());
     assert_eq!(
         store.add_bad_port(20001, Timestamp(5)),
-        Err(StoreError::Schema { found: 9, ours: 1 })
+        Err(StoreError::Schema { found: 9, ours: 2 })
     );
     Ok(())
 }
@@ -145,12 +145,12 @@ fn put_instance_refuses_to_overwrite_a_newer_schema() -> TestResult {
     let inst = instance(0);
     let path = dir.path().join(format!("instances/{}.json", inst.id.0));
     fs::create_dir_all(path.parent().ok_or("the path has no parent")?)?;
-    let newer = r#"{"schema":2,"value":{"future":true}}"#;
+    let newer = r#"{"schema":3,"value":{"future":true}}"#;
     fs::write(&path, newer)?;
 
     assert_eq!(
         store.put_instance(&inst),
-        Err(StoreError::Schema { found: 2, ours: 1 })
+        Err(StoreError::Schema { found: 3, ours: 2 })
     );
     assert_eq!(fs::read_to_string(&path)?, newer);
     assert_eq!(
@@ -173,12 +173,12 @@ fn put_session_refuses_to_overwrite_a_newer_schema() -> TestResult {
     store.put_session(&s)?;
     let sessions = dir.path().join("sessions");
     let path = sessions.join(&names(&sessions)?[0]);
-    let newer = r#"{"schema":2,"value":{"future":true}}"#;
+    let newer = r#"{"schema":3,"value":{"future":true}}"#;
     fs::write(&path, newer)?;
 
     assert_eq!(
         store.put_session(&s),
-        Err(StoreError::Schema { found: 2, ours: 1 })
+        Err(StoreError::Schema { found: 3, ours: 2 })
     );
     assert_eq!(fs::read_to_string(&path)?, newer);
     assert_eq!(names(&sessions)?.len(), 1, "no temp file");
@@ -196,13 +196,13 @@ fn a_stop_request_refuses_to_overwrite_a_newer_schema() -> TestResult {
     let id = instance(0).id;
     let path = dir.path().join(format!("requests/{}.json", id.0));
     fs::create_dir_all(path.parent().ok_or("the path has no parent")?)?;
-    let newer = r#"{"schema":2,"value":{"future":true}}"#;
+    let newer = r#"{"schema":3,"value":{"future":true}}"#;
     fs::write(&path, newer)?;
 
     for request in [stop(), restart("r")] {
         assert_eq!(
             store.put_request(&id, &request),
-            Err(StoreError::Schema { found: 2, ours: 1 })
+            Err(StoreError::Schema { found: 3, ours: 2 })
         );
         assert_eq!(fs::read_to_string(&path)?, newer);
     }
@@ -230,10 +230,10 @@ fn store_with_bad_files() -> TestResult<(TempDir, JsonStateStore, Instance, Sess
     store.put_instance(&good)?;
     let inst_dir = dir.path().join("instances");
     fs::write(inst_dir.join("corrupt.json"), "{not json")?;
-    fs::write(inst_dir.join("future.json"), r#"{"schema":2,"value":{}}"#)?;
+    fs::write(inst_dir.join("future.json"), r#"{"schema":3,"value":{}}"#)?;
     fs::write(
         inst_dir.join("wrong-shape.json"),
-        r#"{"schema":1,"value":[]}"#,
+        r#"{"schema":2,"value":[]}"#,
     )?;
     let ok = session(1);
     store.put_session(&ok)?;
@@ -246,7 +246,7 @@ fn scans_refuse_a_file_with_another_schema() -> TestResult {
     let (_dir, store, _good, _ok) = store_with_bad_files()?;
     assert_eq!(
         store.instances(),
-        Err(StoreError::Schema { found: 2, ours: 1 })
+        Err(StoreError::Schema { found: 3, ours: 2 })
     );
     Ok(())
 }
@@ -261,7 +261,7 @@ fn scans_refuse_an_older_schema_too() -> TestResult {
     )?;
     assert_eq!(
         store.sessions(),
-        Err(StoreError::Schema { found: 0, ours: 1 })
+        Err(StoreError::Schema { found: 0, ours: 2 })
     );
     Ok(())
 }
@@ -279,7 +279,7 @@ fn a_lenient_store_skips_another_schema() -> TestResult {
 #[test]
 fn other_schema_instances_lists_each_file_with_its_schema() -> TestResult {
     let (dir, store, _good, _ok) = store_with_bad_files()?;
-    let expected = vec![(dir.path().join("instances/future.json"), 2)];
+    let expected = vec![(dir.path().join("instances/future.json"), 3)];
     assert_eq!(store.other_schema_instances()?, expected);
     let lenient = JsonStateStore::with_policy(dir.path().to_path_buf(), SchemaPolicy::Skip);
     assert_eq!(lenient.other_schema_instances()?, expected);
@@ -325,7 +325,7 @@ fn unreadable_lists_skipped_files() -> TestResult {
     }
     assert_eq!(
         skipped["future.json"],
-        "state file has unknown schema version 2"
+        "state file has unknown schema version 3"
     );
     assert!(
         skipped["corrupt.json"].contains("key must be a string"),
@@ -348,11 +348,11 @@ fn a_single_getter_still_reports_its_own_bad_file() -> TestResult {
     fs::write(
         dir.path()
             .join(format!("instances/{}.json", instance(5).id.0)),
-        r#"{"schema":2,"value":{}}"#,
+        r#"{"schema":3,"value":{}}"#,
     )?;
     assert_eq!(
         store.instance(&instance(5).id),
-        Err(StoreError::Schema { found: 2, ours: 1 })
+        Err(StoreError::Schema { found: 3, ours: 2 })
     );
     Ok(())
 }
@@ -414,7 +414,7 @@ fn session_round_trip_under_hashed_name() -> TestResult {
     assert!(stem.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(
         read_json(&dir.path().join("sessions").join(&files[0]))?["schema"],
-        1
+        2
     );
 
     store.delete_session(&s.key)?;
@@ -447,7 +447,7 @@ fn request_take_removes_file() -> TestResult {
 
     store.put_request(&id, &restart("a"))?;
     let path = dir.path().join(format!("requests/{}.json", id.0));
-    assert_eq!(read_json(&path)?["schema"], 1);
+    assert_eq!(read_json(&path)?["schema"], 2);
 
     assert_eq!(store.take_request(&id)?, Some(restart("a")));
     assert!(!path.exists());
@@ -472,7 +472,7 @@ fn purge_bad_ports_removes_expired_entries_from_the_file() -> TestResult {
     store.purge_bad_ports(Timestamp(100))?;
 
     let raw = read_json(&dir.path().join("ports.bad.json"))?;
-    assert_eq!(raw, json!({"schema": 1, "value": {"20002": 200}}));
+    assert_eq!(raw, json!({"schema": 2, "value": {"20002": 200}}));
     Ok(())
 }
 

@@ -73,7 +73,7 @@ fn events_seq_monotonic_across_rotation() -> TestResult {
     assert!(dir.path().join("events.1.jsonl").exists());
     assert_eq!(
         read_json(&dir.path().join("seq"))?,
-        json!({"schema": 1, "value": 12})
+        json!({"schema": 2, "value": 12})
     );
     // Two rotations leave only the newest rotated file: 1..=5 are gone, 6..=10 are kept.
     let all = after(&log, 0)?;
@@ -135,12 +135,12 @@ fn event_lines_carry_the_schema_and_a_future_one_is_skipped() -> TestResult {
     log.append(event("a"))?;
     let text = fs::read_to_string(dir.path().join("events.jsonl"))?;
     let line: Value = serde_json::from_str(text.trim_end())?;
-    assert_eq!(line["schema"], 1);
+    assert_eq!(line["schema"], 2);
     assert_eq!(line["value"]["seq"], 1);
 
     fs::write(
         dir.path().join("events.jsonl"),
-        text.replace("\"schema\":1", "\"schema\":3"),
+        text.replace("\"schema\":2", "\"schema\":3"),
     )?;
     assert_eq!(after(&log, 0)?, vec![]);
     Ok(())
@@ -153,7 +153,7 @@ fn a_torn_last_line_is_skipped_and_the_next_append_starts_a_new_line() -> TestRe
     log.append(event("a"))?;
     let path = dir.path().join("events.jsonl");
     let mut torn = fs::read(&path)?;
-    torn.extend_from_slice(br#"{"schema":1,"value":{"seq":"#);
+    torn.extend_from_slice(br#"{"schema":2,"value":{"seq":"#);
     fs::write(&path, torn)?;
 
     assert_eq!(seqs(&after(&log, 0)?), vec![1]);
@@ -175,7 +175,7 @@ fn seq_recovers_after_seq_file_deleted() -> TestResult {
     assert_eq!(log.append(event("d"))?, 4);
     assert_eq!(
         read_json(&dir.path().join("seq"))?,
-        json!({"schema": 1, "value": 4})
+        json!({"schema": 2, "value": 4})
     );
     Ok(())
 }
@@ -203,7 +203,7 @@ fn seq_recovery_reads_past_a_torn_last_line_and_long_lines() -> TestResult {
     log.append(event(&"x".repeat(MIB)))?;
     let path = dir.path().join("events.jsonl");
     let mut text = fs::read(&path)?;
-    text.extend_from_slice(br#"{"schema":1,"value":{"seq":"#);
+    text.extend_from_slice(br#"{"schema":2,"value":{"seq":"#);
     fs::write(&path, text)?;
     fs::remove_file(dir.path().join("seq"))?;
 
@@ -224,7 +224,7 @@ fn seq_recovers_from_garbage_seq_file() -> TestResult {
     assert_eq!(log.append(event("d"))?, 4);
     assert_eq!(
         read_json(&dir.path().join("seq"))?,
-        json!({"schema": 1, "value": 4})
+        json!({"schema": 2, "value": 4})
     );
     Ok(())
 }
@@ -238,11 +238,11 @@ fn a_seq_file_of_a_future_schema_is_an_error() -> TestResult {
 
     assert_eq!(
         log.last_seq(),
-        Err(StoreError::Schema { found: 4, ours: 1 })
+        Err(StoreError::Schema { found: 4, ours: 2 })
     );
     assert_eq!(
         log.append(event("b")),
-        Err(StoreError::Schema { found: 4, ours: 1 })
+        Err(StoreError::Schema { found: 4, ours: 2 })
     );
     Ok(())
 }
@@ -263,7 +263,7 @@ fn torn_line_inside_multibyte_char_is_skipped() -> TestResult {
         + 1;
     let mut torn = bytes[..cut].to_vec();
     // A whole line of invalid UTF-8 and a line of the wrong shape sit in the file too.
-    torn.extend_from_slice(b"\n\xff\xfe\n{\"schema\":1,\"value\":{\"seq\":\"x\"}}\n");
+    torn.extend_from_slice(b"\n\xff\xfe\n{\"schema\":2,\"value\":{\"seq\":\"x\"}}\n");
     fs::write(&path, torn)?;
 
     assert_eq!(seqs(&after(&log, 0)?), vec![1]);

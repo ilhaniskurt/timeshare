@@ -250,13 +250,13 @@ fn running_instance(world: &InstallWorld) -> TestResult {
 fn the_area_is_gone_before_the_question_about_the_running_instances() -> TestResult {
     let world = InstallWorld::new(FAKES)?;
     world.installed_from(&world.checkout())?;
-    world.new_schema(2)?;
+    world.new_schema(3)?;
     running_instance(&world)?;
     let pty = world.pty(&["update"], SIZE)?;
     pty.wait_text("Continue? [y/N]")?;
     pty.send(b"y\r")?;
     pty.wait_until("the question", support::pty::SHOW, |s| {
-        s.contains("state schema 2")
+        s.contains("state schema 3")
     })?;
     let screen = pty.screen();
     assert!(!has_spinner(&screen), "{screen}");

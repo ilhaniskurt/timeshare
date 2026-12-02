@@ -1,7 +1,7 @@
 //! File idioms shared by the file-backed adapters: the envelope, atomic writes, the schema
 //! guard, lock files, and "missing means empty" reads.
 //!
-//! Every JSON file is the envelope `{"schema": 1, "value": <domain value>}`. A write goes to
+//! Every JSON file is the envelope `{"schema": <SCHEMA>, "value": <domain value>}`. A write goes to
 //! a temp file in the same directory and is renamed over the target, so a crash leaves no
 //! partial file.
 
@@ -18,7 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use timeshare_app::ports::store::StoreError;
 use timeshare_domain::ids::is_file_name;
 
-pub(crate) const SCHEMA: u32 = 1;
+/// 2: an instance key can have a variant (`InstanceKey.variant`). A binary of schema 1 reads a
+/// variant instance as the default instance of its checkout, so it must refuse the file.
+pub(crate) const SCHEMA: u32 = 2;
 
 /// The directory under the state root that holds one directory per project.
 pub(crate) const PROJECTS_DIR: &str = "projects";

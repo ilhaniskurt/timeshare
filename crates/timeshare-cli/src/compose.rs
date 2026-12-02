@@ -385,7 +385,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("instances"))?;
         std::fs::write(
             dir.path().join("instances/future.json"),
-            r#"{"schema":2,"value":{}}"#,
+            r#"{"schema":3,"value":{}}"#,
         )?;
         let state_dir = dir.path().to_str().ok_or("the temp path is not UTF-8")?;
         let e = env(&[("TIMESHARE_STATE_DIR", state_dir)]);
@@ -396,7 +396,7 @@ mod tests {
                 .instances(),
             Ok(vec![])
         );
-        let refused = Err(timeshare_app::ports::store::StoreError::Schema { found: 2, ours: 1 });
+        let refused = Err(timeshare_app::ports::store::StoreError::Schema { found: 3, ours: 2 });
         assert_eq!(deps(&e, CallerMode::Cli).store.instances(), refused);
         assert_eq!(deps(&e, CallerMode::Mcp).store.instances(), refused);
         Ok(())

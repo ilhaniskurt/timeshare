@@ -1,6 +1,6 @@
 //! The state store as JSON files under one root directory.
 //!
-//! Every file is the envelope `{"schema": 1, "value": <domain value>}`. The store takes no
+//! Every file is the envelope `{"schema": <SCHEMA>, "value": <domain value>}`. The store takes no
 //! locks: callers hold the project or sessions lock. A write goes to a temp file in the same
 //! directory, is synced, and is renamed over the target, so a crash leaves no partial file.
 

@@ -897,7 +897,7 @@ fn hook_skips_a_state_file_with_another_schema() -> TestResult {
     world.put_api(&sup, &[])?;
     fs::write(
         world.state.path().join("instances/future.json"),
-        r#"{"schema":2,"value":{}}"#,
+        r#"{"schema":3,"value":{}}"#,
     )?;
     let sess = Sess::new("s-1")?;
 

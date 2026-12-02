@@ -698,7 +698,7 @@ fn doctor_json_has_install_and_binary() -> TestResult {
             .ends_with("timeshare"),
         "{v}"
     );
-    assert_eq!(data["state_schema"], 1);
+    assert_eq!(data["state_schema"], 2);
 
     let text = stdout_of(world.cmd().arg("doctor"))?;
     assert!(text.contains("install: "), "{text}");
@@ -711,13 +711,13 @@ fn another_state_schema_refuses_commands_but_not_doctor() -> TestResult {
     let world = World::new()?;
     let dir = world.state.path().join("instances");
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("future.json"), r#"{"schema":2,"value":{}}"#)?;
+    fs::write(dir.join("future.json"), r#"{"schema":3,"value":{}}"#)?;
 
     let out = world.cmd().arg("ls").assert().code(19);
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(
         err.contains(
-            "state files have schema 2, this timeshare uses schema 1; stop the running \
+            "state files have schema 3, this timeshare uses schema 2; stop the running \
              instances with the binary that started them, or run timeshare update"
         ),
         "{err}"
@@ -730,7 +730,7 @@ fn another_state_schema_refuses_commands_but_not_doctor() -> TestResult {
     // One warning per mismatched file, and no second one about the instance list.
     let mentions: Vec<&str> = text
         .lines()
-        .filter(|l| l.contains("schema version 2"))
+        .filter(|l| l.contains("schema version 3"))
         .collect();
     assert_eq!(mentions.len(), 1, "{text}");
     assert!(
@@ -740,6 +740,6 @@ fn another_state_schema_refuses_commands_but_not_doctor() -> TestResult {
     let out = world.cmd().args(["doctor", "--json"]).assert().success();
     let v = json_of(&out.get_output().stdout)?;
     let warnings = v["data"]["warnings"].to_string();
-    assert!(warnings.contains("unknown schema version 2"), "{v}");
+    assert!(warnings.contains("unknown schema version 3"), "{v}");
     Ok(())
 }

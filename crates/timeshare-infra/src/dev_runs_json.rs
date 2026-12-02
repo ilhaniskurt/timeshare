@@ -165,7 +165,7 @@ mod tests {
 
         let text = fs::read_to_string(runs_dir(&dir).join("r1.json"))?;
         let value: serde_json::Value = serde_json::from_str(&text)?;
-        assert_eq!(value["schema"], 1);
+        assert_eq!(value["schema"], 2);
         assert_eq!(value["value"]["id"], "r1");
         assert_eq!(value["value"]["created_at"], 5);
         Ok(())
@@ -226,7 +226,7 @@ mod tests {
         let bad = runs_dir(&dir);
         fs::write(bad.join("corrupt.json"), "{not json")?;
         fs::write(bad.join("empty.json"), "")?;
-        fs::write(bad.join("wrong-shape.json"), r#"{"schema":1,"value":[]}"#)?;
+        fs::write(bad.join("wrong-shape.json"), r#"{"schema":2,"value":[]}"#)?;
         fs::copy(bad.join("good.json"), bad.join(".hidden.json"))?;
         fs::copy(bad.join("good.json"), bad.join(".good.json.1.tmp"))?;
 
@@ -255,13 +255,13 @@ mod tests {
         let good = run("good", 1);
         store.put(&good)?;
         let future = runs_dir(&dir).join("future.json");
-        fs::write(&future, json!({"schema": 2, "value": {}}).to_string())?;
+        fs::write(&future, json!({"schema": 3, "value": {}}).to_string())?;
 
         assert_eq!(store.list(&project())?, vec![good.clone()]);
         assert_eq!(store.list_all()?, vec![good]);
         assert_eq!(
             store.get(&project(), &DevRunId("future".into())),
-            Err(StoreError::Schema { found: 2, ours: 1 })
+            Err(StoreError::Schema { found: 3, ours: 2 })
         );
         Ok(())
     }
@@ -312,12 +312,12 @@ mod tests {
         let (dir, store) = store()?;
         let path = runs_dir(&dir).join("r1.json");
         fs::create_dir_all(runs_dir(&dir))?;
-        let future = json!({"schema": 2, "value": {}}).to_string();
+        let future = json!({"schema": 3, "value": {}}).to_string();
         fs::write(&path, &future)?;
 
         let error = expect_err(store.put(&run("r1", 1)))?;
 
-        assert_eq!(error, StoreError::Schema { found: 2, ours: 1 });
+        assert_eq!(error, StoreError::Schema { found: 3, ours: 2 });
         assert_eq!(fs::read_to_string(&path)?, future);
         Ok(())
     }
