@@ -232,6 +232,9 @@ pub(crate) struct LeaveParams {
     /// Leave only the instances in this variant of the services. Without it, the default
     /// instance and every variant instance of them. Not with `all`.
     variant: Option<String>,
+    /// Stop at once each instance this call leaves and nobody else holds, so that its port
+    /// is free.
+    now: Option<bool>,
     #[serde(flatten)]
     at: Cwd,
 }
@@ -471,9 +474,15 @@ worktree)."
         name = "leave",
         description = "Release services this session no longer needs (or all of them); an \
 instance with no holders left stops after its linger time. data.left lists the instance \
-ids. variant limits it to the instances in that variant of the services (without it the \
-default instance and every variant instance). code \"usage\": give services or all, not both. Pass cwd when you work outside the session's project dir (e.g. a \
-worktree)."
+ids, and data.lingering lists, for each left instance that now lingers, its id, port and \
+until (milliseconds since the epoch); to free the port and the process now, call leave \
+with now. With now: true, each instance that this call leaves \
+and that nobody else holds stops at once, and its port is free. Use it before a command \
+that starts its own servers in this checkout. data.stopped lists the ids that stop, and \
+data.kept the left instances that stay up, with the labels of their holders. variant \
+limits it to the instances in that variant of the services (without it the default \
+instance and every variant instance). code \"usage\": give services or all, not both. \
+Pass cwd when you work outside the session's project dir (e.g. a worktree)."
     )]
     async fn leave(
         &self,
@@ -491,7 +500,7 @@ worktree)."
             if variant.is_some() && p.all {
                 return Err(AppError::Usage("variant needs services, not all".into()));
             }
-            leave::view(call, &p.services, p.all, variant)
+            leave::view(call, &p.services, p.all, p.now.unwrap_or(false), variant)
         })
         .await
     }

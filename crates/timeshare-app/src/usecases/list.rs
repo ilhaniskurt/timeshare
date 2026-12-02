@@ -488,7 +488,9 @@ fn variants_line(names: &[&str]) -> String {
 }
 
 fn finish_line() -> String {
-    format!("{TAG} When you have finished: `leave`.")
+    format!(
+        "{TAG} When you have finished: `leave`. To free the port immediately: `leave` with now."
+    )
 }
 
 fn subagent_line() -> String {

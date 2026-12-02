@@ -263,8 +263,9 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps, caller: Holder
         UserCommand::Leave {
             services,
             all,
+            now,
             variant,
-        } => leave::run(&ctx, &services, all, &variant),
+        } => leave::run(&ctx, &services, all, now, &variant),
         UserCommand::Hold { duration } => hold::run(&ctx, duration),
         UserCommand::Note {
             words,

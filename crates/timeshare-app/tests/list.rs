@@ -576,7 +576,7 @@ fn the_intro_of_a_subagent_lacks_the_line_about_subagents() -> TestResult {
         [
             "[timeshare] This project's dev servers run through timeshare. Services: api, web.",
             "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
-            "[timeshare] When you have finished: `leave`.",
+            "[timeshare] When you have finished: `leave`. To free the port immediately: `leave` with now.",
         ]
     );
     assert_eq!(
@@ -696,7 +696,7 @@ fn the_intro_names_the_variants_of_the_config() -> TestResult {
             "[timeshare] This project's dev servers run through timeshare. Services: web.",
             "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
             "[timeshare] For a separate instance with other settings (for example a test database): `up <service>` with variant. Variants: load, testdb.",
-            "[timeshare] When you have finished: `leave`.",
+            "[timeshare] When you have finished: `leave`. To free the port immediately: `leave` with now.",
         ]
     );
     Ok(())

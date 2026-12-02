@@ -286,6 +286,70 @@ async fn restart_logs_leave_and_note_have_a_variant_parameter_and_hold_has_none(
 }
 
 #[tokio::test]
+async fn leave_has_a_now_parameter_and_says_what_it_does() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    let leave = tools
+        .iter()
+        .find(|t| t.name == "leave")
+        .ok_or("no leave tool")?;
+    let schema = Value::Object((*leave.input_schema).clone());
+    let kinds = schema["properties"]["now"]["type"].to_string();
+    assert!(kinds.contains("boolean"), "{schema}");
+    let description = leave.description.as_deref().ok_or("no description")?;
+    assert!(
+        description.contains(
+            "With now: true, each instance that this call leaves and that nobody else holds \
+stops at once, and its port is free. Use it before a command that starts its own servers \
+in this checkout."
+        ),
+        "{description}"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn leave_with_now_stops_what_it_left_and_without_it_lists_what_lingers() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+    let id = env["data"]["services"][0]["instance"].clone();
+    let port = env["data"]["services"][0]["port"].clone();
+
+    let (is_error, env) = call(&client, "leave", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+    let data = &env["data"];
+    assert_eq!(data["left"], json!([id]), "{env}");
+    assert_eq!(data["stopped"], json!([]), "{env}");
+    assert_eq!(data["kept"], json!([]), "{env}");
+    assert_eq!(data["lingering"][0]["instance"], id, "{env}");
+    assert_eq!(data["lingering"][0]["port"], port, "{env}");
+    assert!(data["lingering"][0]["until"].is_u64(), "{env}");
+
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+    let (is_error, env) = call(&client, "leave", json!({"services": ["web"], "now": true})).await?;
+    assert!(!is_error, "{env}");
+    let data = &env["data"];
+    assert_eq!(data["left"], json!([id]), "{env}");
+    assert_eq!(data["stopped"], json!([id]), "{env}");
+    assert_eq!(data["lingering"], json!([]), "{env}");
+    let store = world.store();
+    assert!(
+        support::wait_for(std::time::Duration::from_secs(20), || store
+            .instances()
+            .is_ok_and(|all| all.is_empty())),
+        "the instance is gone"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_logs_note_and_leave_act_on_the_variant_they_name() -> TestResult {
     let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
     let client = world.client().await?;

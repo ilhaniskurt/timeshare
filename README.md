@@ -94,6 +94,7 @@ Then:
 timeshare up docs      # start it, or join it if it already runs; prints the URL
 timeshare ls           # what runs, where, who holds it
 timeshare leave docs   # stop holding it; it stops when the linger time ends
+# timeshare leave --now docs   # or stop it at once, when nobody else holds it
 ```
 
 In Claude Code, ask the agent to "start the docs server". The skill makes it use
@@ -317,7 +318,7 @@ agent command while `up.by.human` counts its resolution.
 | `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--variant NAME [--env KEY=VALUE]...]` | Join or start services. With no names, every enabled service. `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database. `--env` (needs `--variant`) adds env for the services you name; a `--variant` that the config lacks, with `--env`, is an ad hoc variant. The values are kept in the state directory: no secrets |
 | `timeshare restart <svc> [--variant NAME] [--take CAP [--from INSTANCE]] [--force]` | Restart a service you hold, in place, on the same port (`--force` restarts one you do not hold). `--variant` restarts the instance in that variant |
 | `timeshare ls [--mine] [--all-projects]` | List instances, URLs, holders, notes |
-| `timeshare leave [svc...] [--variant NAME] [--all]` | Stop holding services (every instance of them, or with `--variant` only those in that variant) |
+| `timeshare leave [svc...] [--variant NAME] [--all] [--now]` | Stop holding services (every instance of them, or with `--variant` only those in that variant). `--now` also stops, at once, each instance that this call left and that no live holder uses, so that its port is free (a command that starts its own servers in this checkout, such as a Playwright `webServer` or `make verify`, needs that). An instance that another session holds keeps running; one that this call did not hold is never touched. Prints `left <ids>`, and one `stopping <ids>` line when some instances stop. `--json` has `left`, `stopped`, `kept` (`instance` and the `holders` that keep it up, or the reason that it did not stop) and `lingering` (`instance`, `port`, `until` in milliseconds since the epoch: the instances that this call left and that wait out their linger, without `--now`). MCP: `now: true` |
 | `timeshare hold --for <duration>` | Keep this session live while it is idle (at most 60 minutes) |
 | `timeshare note [svc...] [--variant NAME] "text"` / `note --clear [svc...] [--variant NAME]` | Set or clear your note (at most 120 characters); `--variant` (needs a service) limits it to the instance in that variant |
 | `timeshare logs <svc> [-n N] [-f] [--raw] [--variant NAME]` | Print a service's log (ANSI is stripped unless `--raw`); `--variant` reads the instance in that variant |

@@ -73,7 +73,15 @@ Other sessions, and the user, depend on the instances you see.
     When a refused `--take` prints `--from`/`--force` hints for an instance that others
     hold, do not run them; ask the user.
 11. **Leave when done.** `timeshare leave <service>` (or `timeshare leave --all`) when you
-    no longer need it. Do not leave while a background command still uses it.
+    no longer need it. Do not leave while a background command still uses it. The instance
+    then lingers and keeps its port; `leave` says what lingers (MCP: `data.lingering`, with
+    id, port and end time). **Before a command that starts its own servers in this checkout**
+    (a Playwright `webServer`, `make verify`), call `timeshare leave --now <service>` (MCP:
+    `leave` with `now: true`) for the services of this checkout, or point the test at the
+    timeshare URL that `up` printed. With `--now`, each instance that this call leaves and
+    that nobody else holds stops at once and its port is free (`data.stopped`); an instance
+    that another session holds keeps running and is listed in `data.kept`. It never stops an
+    instance you did not hold.
 12. **Brief your subagents.** When you start a subagent that needs a running server, name
     timeshare in its brief and, when necessary, the variant (rule 13). Say that the
     project's servers run through timeshare: it calls `up` for the URL and `leave` when it
@@ -91,9 +99,10 @@ Other sessions, and the user, depend on the instances you see.
     is a usage error. `leave` it like any other service.
     - **Reach a variant instance with the same flag.** `restart`, `logs`, `leave`, `note`
       and `stop` take `--variant <name>` (MCP: `variant` on `restart`, `logs`, `leave` and
-      `note`). Without it they pick the instance you hold, a default instance before a
-      variant instance, and `leave <service>` drops your claims on the default and on every
-      variant instance of the service. Name the variant when you mean one of them, for
+      `note`). Without it `restart`, `logs` and `stop` pick the instance you hold, a default
+      instance before a variant instance; `leave <service>` drops your claims on the default
+      and on every variant instance of the service, and `note <service>` sets the note on
+      all of them. Name the variant when you mean one of them, for
       example `timeshare logs web --variant testdb` or
       `timeshare stop web --variant testdb`. A name that no instance has is the usual "not
       found" error; a bad name is a usage error (exit 2).
@@ -163,12 +172,12 @@ timeshare hold --for 30m
 | `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--note T]` | Join or start |
 | `timeshare up svc --variant NAME [--env KEY=VALUE]...` | Start or join the service (and its dependencies) in a variant of `timeshare.toml`: a separate instance with other env. `--env` adds env for the named service only (also in a new ad hoc variant name); never a secret |
 | `timeshare up svc --take CAP [--from INSTANCE]` | Take a capability (never from an instance others hold; ask the user) |
-| `timeshare note [svc...] [--variant NAME] "text"` / `note --clear [svc...]` | Set or clear your note (`--variant` needs a service) |
+| `timeshare note [svc...] [--variant NAME] "text"` / `note --clear [svc...] [--variant NAME]` | Set or clear your note (`--variant` needs a service) |
 | `timeshare hold --for 30m` | Stay live while idle (max 60m) |
 | `timeshare events [--unseen]` | Restarts, crashes, holders, notes on what you hold |
 | `timeshare logs svc [-n 100] [-f] [--variant NAME]` | Service log (ANSI stripped unless `--raw`) |
 | `timeshare restart svc [--variant NAME]` | Restart in place, same port (only an instance you hold) |
-| `timeshare leave [svc...] [--variant NAME] [--all]` | Stop holding (every instance of the service, or with `--variant` only that variant) |
+| `timeshare leave [svc...] [--variant NAME] [--all] [--now]` | Stop holding (every instance of the service, or with `--variant` only that variant). `--now` also stops, at once, each instance that this call left and nobody else holds, so its port is free; use it before a command that starts its own servers in this checkout |
 | `timeshare stop svc [--variant NAME]` | Leave, and stop it if no live holder is left (`stop --linger` and `stop --every` are for the user only; they are refused in your session) |
 | `timeshare doctor` | Identity, state dir, config, ports |
 
@@ -183,7 +192,7 @@ The same operations as tools: `mcp__plugin_timeshare_timeshare__up` (mode `auto`
 `--variant`; `env: {"KEY": "value"}` for `--env`), `..._leave`, `..._note`,
 `..._hold` (`{"minutes": 30}`, max 60), `..._events`, `..._ls`,
 `..._logs`, `..._restart`, `..._doctor`. `..._leave`, `..._note`, `..._logs` and
-`..._restart` take `variant: "<name>"` for `--variant`. Each returns the JSON envelope. Use them or the
+`..._restart` take `variant: "<name>"` for `--variant`; `..._leave` takes `now: true` for `--now`. Each returns the JSON envelope. Use them or the
 CLI, whichever is at hand; the rules are the same.
 
 The tools act on the session's project dir. Pass `cwd` (an absolute path) when you work

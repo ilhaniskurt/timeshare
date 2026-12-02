@@ -122,12 +122,21 @@ pub(crate) enum UserCommand {
         context: bool,
     },
     /// Leave services (this session no longer holds them).
+    #[command(mut_arg(
+        "variant",
+        |a| a.help("Leave only the instances in this variant (see `up --variant`). Without it, \
+leave the default instance and every variant instance of the service")
+    ))]
     Leave {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         services: Vec<String>,
         /// Leave every instance this session holds, in every project.
         #[arg(long, conflicts_with = "variant")]
         all: bool,
+        /// Stop at once each instance this call leaves and nobody else holds, so that its
+        /// port is free. An instance that another session holds keeps running.
+        #[arg(long)]
+        now: bool,
         #[command(flatten)]
         variant: VariantArg,
     },
@@ -138,6 +147,11 @@ pub(crate) enum UserCommand {
         duration: Duration,
     },
     /// Set or clear this session's note on the services it holds.
+    #[command(mut_arg(
+        "variant",
+        |a| a.help("Note only the instance in this variant (see `up --variant`). Without it, \
+note every instance of the service that you hold")
+    ))]
     Note {
         /// Service names first, then the note text as the last argument
         /// (`note web api "fixing login"`). A single argument is the note text for every

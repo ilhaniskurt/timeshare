@@ -833,7 +833,7 @@ fn session_start_gives_the_intro_when_nothing_runs() -> TestResult {
         [
             "[timeshare] This project's dev servers run through timeshare. Services: api, web.",
             "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
-            "[timeshare] When you have finished: `leave`.",
+            "[timeshare] When you have finished: `leave`. To free the port immediately: `leave` with now.",
             "[timeshare] Tell each subagent that needs a server to use timeshare.",
         ]
     );
