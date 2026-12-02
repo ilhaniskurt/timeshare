@@ -134,6 +134,12 @@ fn is_shell_option(arg: &str) -> bool {
     arg.starts_with('-') || (arg.starts_with('+') && arg.len() > 1)
 }
 
+/// `bash -n` and `bash -o noexec` read the script and run nothing.
+fn is_noexec(arg: &str, value: Option<&String>) -> bool {
+    let short_cluster = arg.starts_with('-') && !arg.starts_with("--");
+    (short_cluster && arg.contains('n')) || (arg == "-o" && value.is_some_and(|v| v == "noexec"))
+}
+
 fn shell_invocation(args: &[String]) -> Unwrapped {
     let mut rest = args;
     while let Some((arg, after)) = rest.split_first() {
@@ -147,6 +153,9 @@ fn shell_invocation(args: &[String]) -> Unwrapped {
             let mut tokens = vec![program];
             tokens.extend_from_slice(after);
             return Unwrapped::Run(tokens);
+        }
+        if is_noexec(arg, after.first()) {
+            return Unwrapped::Run(Vec::new());
         }
         let after = after.get(shell_option_values(arg)..).unwrap_or_default();
         let combined_c = arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c');
@@ -1010,6 +1019,53 @@ mod tests {
         );
     }
 
+    fn shell_script_sigs() -> Vec<ServiceSignature> {
+        vec![sig(
+            "guard",
+            vec![exact("/repo/scripts/sh/launch-dev.sh")],
+            None,
+        )]
+    }
+
+    #[test]
+    fn shell_syntax_check_is_not_a_launch() {
+        for command in [
+            "bash -n scripts/sh/launch-dev.sh",
+            "sh -n ./scripts/sh/launch-dev.sh",
+            "bash -nv scripts/sh/launch-dev.sh",
+            "bash -o noexec scripts/sh/launch-dev.sh",
+            "bash -n /repo/scripts/sh/launch-dev.sh && echo ok",
+        ] {
+            assert_eq!(
+                guard_check(command, Path::new("/repo"), &shell_script_sigs()),
+                None,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_run_with_other_options_is_still_a_launch() {
+        for command in [
+            "bash scripts/sh/launch-dev.sh",
+            "bash -x scripts/sh/launch-dev.sh",
+            "bash -e scripts/sh/launch-dev.sh",
+            "bash -o pipefail scripts/sh/launch-dev.sh",
+            "bash +n scripts/sh/launch-dev.sh",
+        ] {
+            assert!(
+                guard_check(command, Path::new("/repo"), &shell_script_sigs()).is_some(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn noexec_with_inline_script_is_not_a_launch() {
+        assert_eq!(check("bash -nc 'dotnet run'", "/repo/src/Api"), None);
+        assert!(check("bash -c 'dotnet run'", "/repo/src/Api").is_some());
+    }
+
     #[test]
     fn script_paths_resolve_lexically() {
         assert_eq!(
@@ -1156,6 +1212,16 @@ mod boundary_tests {
     }
 
     proptest! {
+        #[test]
+        fn noexec_never_hits(
+            before in "[a-np-zA-NP-Z]{0,4}",
+            after in "[a-np-zA-NP-Z]{0,4}",
+        ) {
+            let sigs = one_sig(&["/repo/scripts/sh/launch-dev.sh"], None, &[]);
+            let command = format!("bash -{before}n{after} scripts/sh/launch-dev.sh");
+            prop_assert!(!hits(&command, "/repo", &sigs), "{}", command);
+        }
+
         #[test]
         fn a_shell_option_with_a_value_never_changes_the_verdict(
             shell in prop::sample::select(vec!["bash", "sh", "zsh", "dash", "/bin/bash"]),
