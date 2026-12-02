@@ -88,7 +88,8 @@ Other sessions, and the user, depend on the instances you see.
     that another session holds keeps running and is listed in `data.kept` (its `holders`; an instance that could not stop has a `reason` instead). It never stops an
     instance you did not hold. Without `--now`, an instance that an agent started lingers 2
     minutes by default (10 minutes when a person started it), unless the service sets its own
-    `linger`.
+    `linger`. An instance in a variant takes the `linger` of the variant, else 2 minutes; the
+    `linger` of the service does not apply to it.
 12. **Brief your subagents.** When you start a subagent that needs a running server, name
     timeshare in its brief and, when necessary, the variant (rule 13). Say that the
     project's servers run through timeshare: it calls `up` for the URL and `leave` when it
@@ -96,13 +97,15 @@ Other sessions, and the user, depend on the instances you see.
     timeshare note at its start, but the brief is where it reads its task.
 13. **A separate instance with other settings: a variant.** When your task needs a service
     with other env, for example a test database, and the `[timeshare]` context lists
-    `Variants: ...`, run `timeshare up <service> --variant <name>` (MCP: `variant`). It runs
+    `Variants: ...`, run `timeshare up <service> --variant <name>` (MCP: `variant`; when the
+    context names no variant, `--variant NAME --env KEY=VALUE` makes one). It runs
     next to the default instance of the checkout and never joins it, and `up` without
     `--variant` never joins it. Its dependencies run in the variant too. `ls` shows
-    `variant <name>` on its row, and the URL that `up` prints is the one to use. Only a
-    variant that `timeshare.toml` names exists; an unknown name is a usage error that lists
-    them (an unknown name with `--env` makes an ad hoc variant, see below). Do not ask for the content of the variant's env file or put a secret on the
-    command line. A variant instance never holds a capability, so `--take` with `--variant`
+    `variant <name>` on its row, and the URL that `up` prints is the one to use. An
+    unknown name is a usage error that lists the variants of `timeshare.toml`, unless the
+    call has `--env` (it makes an ad hoc variant, see below) or an ad hoc instance of that
+    name runs (a call without `--env` joins it). Do not ask for the content of the
+    variant's env file or put a secret on the command line. A variant instance never holds a capability, so `--take` with `--variant`
     is a usage error. `leave` it like any other service.
     - **Reach a variant instance with the same flag.** `restart`, `logs`, `leave`, `note`
       and `stop` take `--variant <name>` (MCP: `variant` on `restart`, `logs`, `leave` and
@@ -162,7 +165,7 @@ A test against a separate database, when `ls` or the context lists the variant `
 timeshare up web --variant testdb                # web and api in testdb, next to the default ones
 # ... run the tests against the URL it prints ...
 timeshare logs web --variant testdb              # the log of that instance, not of the default one
-timeshare leave web api
+timeshare leave web api --variant testdb         # without the flag it also drops your claims on the default web and api
 ```
 
 End of turn with a 25-minute background e2e run:
