@@ -619,10 +619,111 @@ fn session_start_returns_the_context_block() -> TestResult {
 
     let block = block.ok_or("a running instance gives a block")?;
     assert!(
-        block.starts_with("[timeshare] Shared dev servers for this project:"),
+        block.contains("\n[timeshare] Shared dev servers for this project:\n"),
         "{block}"
     );
     assert!(block.contains("timeshare: web running at"), "{block}");
+    Ok(())
+}
+
+#[test]
+fn session_start_gives_the_intro_when_nothing_runs() -> TestResult {
+    let world = world(&[svc("web"), svc("api")], &[]);
+    set_caller(&world, "sess-a");
+
+    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
+
+    let block = block.ok_or("a project with services gives the intro")?;
+    let lines: Vec<&str> = block.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "[timeshare] This project's dev servers run through timeshare. Services: api, web.",
+            "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
+            "[timeshare] When you have finished: `leave`.",
+            "[timeshare] Tell each subagent that needs a server to use timeshare.",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn session_start_puts_the_intro_before_the_instance_lines() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut web = running(&world, "web", MAIN, 100)?;
+    claim(&world, &mut web)?;
+    set_caller(&world, "sess-a");
+
+    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?
+        .ok_or("a running instance gives a block")?;
+
+    let lines: Vec<&str> = block.lines().collect();
+    assert!(
+        lines[0].starts_with("[timeshare] This project's dev servers run through timeshare."),
+        "{block}"
+    );
+    let head = lines
+        .iter()
+        .position(|l| *l == "[timeshare] Shared dev servers for this project:")
+        .ok_or("the instance block is missing")?;
+    assert_eq!(head, 4, "the whole intro comes first: {block}");
+    assert!(lines[head + 1].starts_with("timeshare: web running at"));
+    Ok(())
+}
+
+#[test]
+fn session_start_intro_leaves_out_disabled_services() -> TestResult {
+    let mut off = svc("worker");
+    off.enabled = false;
+    let world = world(&[svc("web"), off], &[]);
+    set_caller(&world, "sess-a");
+
+    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?
+        .ok_or("an enabled service gives the intro")?;
+
+    assert!(block.contains("Services: web."), "{block}");
+    assert!(!block.contains("worker"), "{block}");
+    Ok(())
+}
+
+#[test]
+fn session_start_gives_no_intro_when_no_service_is_enabled() {
+    let mut off = svc("web");
+    off.enabled = false;
+    let world = world(&[off], &[]);
+    set_caller(&world, "sess-a");
+
+    assert_eq!(
+        session_start(&world.deps(), MAIN.as_ref(), &hint()),
+        Ok(None)
+    );
+}
+
+#[test]
+fn intro_is_complete_when_the_instance_block_is_cut() -> TestResult {
+    let names: Vec<String> = (0..30).map(|i| format!("svc{i:02}")).collect();
+    let services: Vec<_> = names.iter().map(|n| svc(n)).collect();
+    let world = world(&services, &[]);
+    for (i, name) in names.iter().enumerate() {
+        running(&world, name, MAIN, 1000 + 2 * u32::try_from(i)?)?;
+    }
+    set_caller(&world, "sess-a");
+
+    let block = session_start(&world.deps(), MAIN.as_ref(), &hint())?
+        .ok_or("running instances give a block")?;
+
+    let lines: Vec<&str> = block.lines().collect();
+    assert!(lines[0].contains("Services: svc00, svc01,"), "{block}");
+    assert!(lines[0].ends_with("svc29."), "{block}");
+    assert!(lines[3].contains("Tell each subagent"), "{block}");
+    assert_eq!(lines[4], "[timeshare] Shared dev servers for this project:");
+    assert_eq!(
+        lines.len() - 4,
+        15,
+        "the instance block keeps its cap: {block}"
+    );
+    assert!(lines[18].contains("more (timeshare ls)"), "{block}");
+    assert!(block.chars().count() < 10_000, "{}", block.chars().count());
     Ok(())
 }
 

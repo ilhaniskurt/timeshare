@@ -551,12 +551,35 @@ fn session_start_context_json() -> TestResult {
 
     let context = context_of(&out, "SessionStart")?;
     let lines: Vec<&str> = context.lines().collect();
-    assert_eq!(lines[0], "[timeshare] Shared dev servers for this project:");
+    assert_eq!(
+        lines[0],
+        "[timeshare] This project's dev servers run through timeshare. Services: api."
+    );
+    assert_eq!(lines[4], "[timeshare] Shared dev servers for this project:");
     assert!(
-        lines[1].starts_with("timeshare: api running at http://localhost:20500 "),
+        lines[5].starts_with("timeshare: api running at http://localhost:20500 "),
         "{context}"
     );
     assert_eq!(world.session(&sess)?.session_id, SessionId("s-1".into()));
+    Ok(())
+}
+
+#[test]
+fn session_start_in_an_idle_project_prints_context() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sess = Sess::new("s-1")?;
+
+    let out = world.hook_here(&sess, "SessionStart", &json!({"source": "startup"}))?;
+
+    let context = context_of(&out, "SessionStart")?;
+    assert!(
+        context.starts_with(
+            "[timeshare] This project's dev servers run through timeshare. Services: api.\n"
+        ),
+        "{context}"
+    );
+    assert!(context.contains("`timeshare up <service>`"), "{context}");
+    assert!(!context.contains("Shared dev servers"), "{context}");
     Ok(())
 }
 

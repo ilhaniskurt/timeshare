@@ -100,6 +100,10 @@ In Claude Code, ask the agent to "start the docs server". The skill makes it use
 `timeshare up`. If it tries `python3 -m http.server` directly, the guard hook denies the
 command.
 
+Every session that starts in a project with a `timeshare.toml` gets a short intro from the
+`SessionStart` hook, also when nothing runs: the services, how to use one (`up`) and how to
+let it go (`leave`). The running instances follow it when there are any.
+
 ## Config reference
 
 The schema is [schema/timeshare.schema.json](schema/timeshare.schema.json).

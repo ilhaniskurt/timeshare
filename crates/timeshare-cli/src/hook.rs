@@ -22,6 +22,7 @@ use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::activity::{ActivityKind, record_activity, track_activity};
 use timeshare_app::usecases::events::{events, events_text};
 use timeshare_app::usecases::guard::guard_command;
+use timeshare_app::usecases::list::block_head;
 use timeshare_app::usecases::session_hooks::{EndReason, session_end, session_start};
 use timeshare_domain::session::HolderKind;
 use timeshare_domain::telemetry::Fact;
@@ -43,6 +44,11 @@ struct HookPayload {
     source: Option<String>,
     tool_name: Option<String>,
     tool_input: Option<Value>,
+    /// Set when the hook runs for a subagent.
+    #[expect(dead_code, reason = "read by the SubagentStart hook of Task 3")]
+    agent_id: Option<String>,
+    #[expect(dead_code, reason = "read by the SubagentStart hook of Task 3")]
+    agent_type: Option<String>,
 }
 
 /// The hook events timeshare acts on.
@@ -182,7 +188,7 @@ fn dispatch(
                         caller: HolderKind::Agent,
                     });
                 }
-                Ok(started.map(|c| context(event, &c)))
+                Ok(started.map(|c| start_context(event, &c)))
             }
             None => news(ActivityKind::Start),
         },
@@ -239,10 +245,22 @@ fn bash_command(input: &HookPayload) -> Option<&str> {
 }
 
 fn context(event: HookEvent, text: &str) -> String {
+    context_json(event, &cap(text, CONTEXT_CAP))
+}
+
+/// The `SessionStart` context. `CONTEXT_CAP` cuts the instance block only: the intro in
+/// front of it is static and always complete.
+fn start_context(event: HookEvent, text: &str) -> String {
+    let at = text.find(&block_head()).unwrap_or(0);
+    let (intro, instances) = text.split_at(at);
+    context_json(event, &format!("{intro}{}", cap(instances, CONTEXT_CAP)))
+}
+
+fn context_json(event: HookEvent, text: &str) -> String {
     json!({
         "hookSpecificOutput": {
             "hookEventName": event.name(),
-            "additionalContext": cap(text, CONTEXT_CAP),
+            "additionalContext": text,
         }
     })
     .to_string()
@@ -302,6 +320,7 @@ fn log_error(state: &Path, event: &str, why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use timeshare_app::testing::TestResult;
 
     #[test]
     fn every_event_parses_from_its_name_and_others_do_not() {
@@ -333,5 +352,21 @@ mod tests {
         assert_eq!(cap("abcd", 3), "ab…");
         assert_eq!(cap("日本語です", 4), "日本語…");
         assert_eq!(cap("", 3), "");
+    }
+
+    #[test]
+    fn the_cap_of_session_start_cuts_the_instance_block_only() -> TestResult {
+        let intro = format!("[timeshare] intro\n{}\n", "i".repeat(CONTEXT_CAP));
+        let text = format!("{intro}{}\n{}", block_head(), "x".repeat(CONTEXT_CAP));
+
+        let json: Value = serde_json::from_str(&start_context(HookEvent::SessionStart, &text))?;
+
+        let out = json["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .ok_or("no additionalContext")?;
+        assert!(out.starts_with(&intro), "the intro is complete");
+        assert_eq!(out.chars().count() - intro.chars().count(), CONTEXT_CAP);
+        assert!(out.ends_with('…'));
+        Ok(())
     }
 }

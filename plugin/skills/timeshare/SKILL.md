@@ -13,7 +13,9 @@ Other sessions, and the user, depend on the instances you see.
 ## The rules
 
 1. **Look first.** Before you start any dev server, read the `[timeshare]` session-start
-   context, or run `timeshare ls`. It shows what runs, its URL, its holders and their notes.
+   context (it is there in every project with a `timeshare.toml`, also when nothing runs:
+   it names the services), or run `timeshare ls`. `ls` shows what runs, its URL, its holders
+   and their notes.
 2. **Never start a project's service outside timeshare.** No `npm run dev`, `vite`,
    `dotnet run`, `dotnet watch`, `python -m http.server` or a project launch script for a
    configured service, even when the user names that command. Use `timeshare up <service>`.

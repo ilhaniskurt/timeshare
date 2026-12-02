@@ -83,23 +83,32 @@ pub struct ListReport {
 ///
 /// Outside a project, and without `all_projects`, the report is empty.
 pub fn list(deps: &Deps, req: &ListRequest) -> Result<ListReport, AppError> {
+    list_with_config(deps, req).map(|(report, _)| report)
+}
+
+/// Like [`list`], and also the config of the cwd's project, when there is one. The
+/// `SessionStart` hook needs both and must not load the config (and ask git) twice.
+pub fn list_with_config(
+    deps: &Deps,
+    req: &ListRequest,
+) -> Result<(ListReport, Option<ProjectConfig>), AppError> {
     let caller = deps.sessions.resolve(&req.hint);
     let caller = if req.mine { Some(caller?) } else { caller.ok() };
-    let report = build_report(deps, req, caller.as_ref())?;
+    let (report, config) = build_report(deps, req, caller.as_ref())?;
     if req.mine
         && let Some(c) = &caller
     {
         let now = deps.clock.now();
         touch_session(deps, c, now)?;
     }
-    Ok(report)
+    Ok((report, config))
 }
 
 fn build_report(
     deps: &Deps,
     req: &ListRequest,
     caller: Option<&CallerIdentity>,
-) -> Result<ListReport, AppError> {
+) -> Result<(ListReport, Option<ProjectConfig>), AppError> {
     let now = deps.clock.now();
     let key = caller.map(CallerIdentity::key);
     let key = key.as_ref();
@@ -114,7 +123,7 @@ fn build_report(
     };
     let project = loaded.as_ref().map(project_of);
     if project.is_none() && !req.all_projects {
-        return Ok(ListReport::default());
+        return Ok((ListReport::default(), None));
     }
     let cfg = loaded.as_ref().map(|l| &l.config);
 
@@ -170,11 +179,12 @@ fn build_report(
         foreign = probed.foreign;
         warnings.extend(probed.same_name);
     }
-    Ok(ListReport {
+    let report = ListReport {
         instances,
         foreign,
         warnings,
-    })
+    };
+    Ok((report, cfg.cloned()))
 }
 
 /// What `ls` and the viewer learn by probing ports and other projects' checkouts.
@@ -388,6 +398,59 @@ pub fn foreign_listener_text(port: u16, info: &ListenerInfo) -> String {
     format!("port {port} is in use by {who}, not by timeshare")
 }
 
+/// Who reads the `SessionStart` intro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    /// The main agent of a session. It also gets the line about its subagents.
+    Main,
+    Subagent,
+}
+
+/// The static part of the `SessionStart` text: what timeshare is for this project and how
+/// to use it. It is never cut. `None` when the project has no enabled service.
+pub fn intro_block(config: &ProjectConfig, audience: Audience) -> Option<String> {
+    let services: Vec<&str> = config
+        .services
+        .values()
+        .filter(|s| s.enabled)
+        .map(|s| s.name.0.as_str())
+        .collect();
+    if services.is_empty() {
+        return None;
+    }
+    let mut lines = vec![services_line(&services), use_line(), finish_line()];
+    if audience == Audience::Main {
+        lines.push(subagent_line());
+    }
+    Some(lines.join("\n"))
+}
+
+fn services_line(services: &[&str]) -> String {
+    format!(
+        "{TAG} This project's dev servers run through timeshare. Services: {}.",
+        services.join(", ")
+    )
+}
+
+fn use_line() -> String {
+    format!(
+        "{TAG} To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly."
+    )
+}
+
+fn finish_line() -> String {
+    format!("{TAG} When you have finished: `leave`.")
+}
+
+fn subagent_line() -> String {
+    format!("{TAG} Tell each subagent that needs a server to use timeshare.")
+}
+
+/// The first line of the instance block of `context_block`.
+pub fn block_head() -> String {
+    format!("{TAG} Shared dev servers for this project:")
+}
+
 /// The `SessionStart` text, or `None` when there is nothing to say. It has at most 15 lines.
 /// Warnings and foreign listeners come first, so that a cut drops instance lines first.
 pub fn context_block(r: &ListReport) -> Option<String> {
@@ -411,7 +474,7 @@ pub fn context_block(r: &ListReport) -> Option<String> {
         entries.truncate(room - 1);
         entries.push(format!("{TAG} … {hidden} more (timeshare ls)"));
     }
-    let mut lines = vec![format!("{TAG} Shared dev servers for this project:")];
+    let mut lines = vec![block_head()];
     lines.extend(entries);
     Some(lines.join("\n"))
 }

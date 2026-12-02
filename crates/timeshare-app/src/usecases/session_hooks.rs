@@ -7,12 +7,13 @@ use crate::ports::session::CallerHint;
 use crate::usecases::TAG;
 use crate::usecases::caller::update_session;
 use crate::usecases::leave::leave_all;
-use crate::usecases::list::{ListRequest, context_block, list};
+use crate::usecases::list::{Audience, ListRequest, context_block, intro_block, list_with_config};
 use crate::usecases::sweep::sweep;
 use std::path::Path;
 
-/// Registers the session, sweeps, and returns the context block for `cwd`.
-/// Without a config the session is still registered and the result is `None`.
+/// Registers the session, sweeps, and returns the context for `cwd`: the intro of the
+/// project, then the instance block. Without a config the session is still registered and
+/// the result is `None`.
 pub fn session_start(
     deps: &Deps,
     cwd: &Path,
@@ -32,8 +33,11 @@ pub fn session_start(
     )]
     let _ = sweep(deps);
     let req = ListRequest::session_start(cwd.to_path_buf(), hint.clone());
-    match list(deps, &req) {
-        Ok(report) => Ok(context_block(&report)),
+    match list_with_config(deps, &req) {
+        Ok((report, config)) => {
+            let intro = config.and_then(|c| intro_block(&c, Audience::Main));
+            Ok(join_blocks(intro, context_block(&report)))
+        }
         // A config being edited is not news. A missing git is: every timeshare tool fails
         // in this checkout until it is fixed. Only this error path pays the git call.
         Err(AppError::Config(_)) => Ok(match deps.git.checkout(cwd) {
@@ -41,6 +45,13 @@ pub fn session_start(
             _ => None,
         }),
         Err(e) => Err(e),
+    }
+}
+
+fn join_blocks(intro: Option<String>, instances: Option<String>) -> Option<String> {
+    match (intro, instances) {
+        (Some(intro), Some(instances)) => Some(format!("{intro}\n{instances}")),
+        (intro, instances) => intro.or(instances),
     }
 }
 
