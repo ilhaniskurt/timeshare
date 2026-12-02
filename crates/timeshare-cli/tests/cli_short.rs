@@ -579,6 +579,42 @@ fn full_stdout_is_reported_and_fails() -> TestResult {
 }
 
 #[test]
+fn init_template_sets_no_linger_and_shows_the_key_with_both_defaults() -> TestResult {
+    let world = World::new()?;
+    let dir = TempDir::new()?;
+    world.cmd_in(dir.path()).arg("init").assert().success();
+    let text = fs::read_to_string(dir.path().join("timeshare.toml"))?;
+    let parsed: toml::Table = text.parse()?;
+    let services = parsed
+        .get("services")
+        .and_then(toml::Value::as_table)
+        .ok_or("no services table")?;
+    for (name, service) in services {
+        assert!(
+            service.get("linger").is_none(),
+            "service {name} sets a linger, which cancels the agent default"
+        );
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let key = lines
+        .iter()
+        .position(|l| l.starts_with("# linger = "))
+        .ok_or("no commented linger key")?;
+    let comment: Vec<&str> = lines[..key]
+        .iter()
+        .rev()
+        .take_while(|l| l.starts_with('#'))
+        .copied()
+        .collect();
+    let comment = comment.join("\n");
+    assert!(
+        comment.contains("10m") && comment.contains("2m"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
 fn init_then_doctor_loads_template() -> TestResult {
     let world = World::new()?;
     let dir = TempDir::new()?;

@@ -30,7 +30,9 @@ project = "src/Api"             # the project directory, relative to the repo ro
 watch = true                    # reloads on file changes, so a running instance stays current
 preferred_port = 5000           # used when free; else a port from the timeshare range
 max_instances = 2               # at most this many instances at once
-linger = "10m"                  # keeps running this long after the last holder leaves
+# How long it keeps running after the last holder leaves. Unset: 10m when a person started
+# the instance, 2m when an agent did. A value here wins for both.
+# linger = "10m"
 guard = ["scripts/launch-dev.sh"]   # launch commands that sessions should not run directly
 ready = { http = "/health" }    # ready when this path answers
 capabilities = ["payments-sandbox", "mail-relay"]
