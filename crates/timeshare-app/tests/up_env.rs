@@ -105,6 +105,23 @@ fn env_key_must_be_a_shell_name() -> TestResult {
 }
 
 #[test]
+fn an_env_value_with_a_nul_byte_is_a_usage_error_that_names_the_key_and_not_the_value() -> TestResult
+{
+    let world = world(&[svc("web")], &[]);
+    let request = call(MAIN, &["web"], Some("load"), &[("TOKEN", "s3cr\0et")]);
+
+    let err = expect_err(up(&world.deps(), &request))?;
+
+    let AppError::Usage(message) = &err else {
+        return Err(format!("not a usage error: {err:?}").into());
+    };
+    assert!(message.contains("TOKEN"), "{message}");
+    assert!(!message.contains("s3cr"), "{message}");
+    assert_eq!(world.store().instances()?, vec![]);
+    Ok(())
+}
+
+#[test]
 fn a_value_can_have_equals_and_be_empty() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let played = answer(&world);

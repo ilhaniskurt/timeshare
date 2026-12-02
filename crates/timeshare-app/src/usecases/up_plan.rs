@@ -279,6 +279,15 @@ fn check_variant(cx: &UpCtx<'_>) -> Result<(), AppError> {
             ));
         }
     }
+    if let Some(key) = req
+        .env
+        .iter()
+        .find_map(|(k, v)| v.contains('\0').then_some(k))
+    {
+        return Err(AppError::Usage(format!(
+            "the value of --env {key} has a NUL byte, which an environment variable cannot hold"
+        )));
+    }
     let Some(variant) = &req.variant else {
         if req.env.is_empty() {
             return Ok(());
