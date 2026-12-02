@@ -49,6 +49,7 @@ fn world() -> World {
         capabilities: BTreeMap::new(),
         services: BTreeMap::from([(ServiceName("web".into()), ServiceConfig::new("web", "fake"))]),
         profiles: BTreeMap::new(),
+        variants: BTreeMap::new(),
     };
     let checkout = CheckoutInfo {
         root: MAIN.into(),

@@ -2,16 +2,17 @@
 
 use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use timeshare_app::config::{
-    CapabilityConfig, Profile, ProjectConfig, ReadyOverride, ServiceConfig, Toggle,
+    CapabilityConfig, Profile, ProjectConfig, ReadyOverride, ServiceConfig, Toggle, Variant,
+    VariantService,
 };
 use timeshare_app::ports::config::ConfigError;
 use timeshare_app::runtime::{RuntimeError, RuntimeRegistry};
 use timeshare_domain::capability::CapabilityDecl;
 use timeshare_domain::fingerprint::{CONFIG_GROUP, OTHER_GROUP};
-use timeshare_domain::ids::{CapabilityName, ServiceName};
+use timeshare_domain::ids::{CapabilityName, ServiceName, VariantName};
 use timeshare_domain::resolution::Mode;
 use toml::Value;
 
@@ -40,11 +41,13 @@ pub(crate) const COMMON_SERVICE_KEYS: [&str; 16] = [
     "input_groups",
 ];
 
-pub(crate) const TOP_KEYS: [&str; 4] = ["name", "capabilities", "services", "profiles"];
+pub(crate) const TOP_KEYS: [&str; 5] = ["name", "capabilities", "services", "profiles", "variants"];
 pub(crate) const CAPABILITY_KEYS: [&str; 2] = ["description", "limit"];
 pub(crate) const PROFILE_KEYS: [&str; 2] = ["services", "mode"];
 pub(crate) const READY_KEYS: [&str; 4] = ["http", "tcp", "timeout_s", "insecure_tls"];
 pub(crate) const TOGGLE_KEYS: [&str; 2] = ["env", "args"];
+pub(crate) const VARIANT_KEYS: [&str; 2] = ["linger", "services"];
+pub(crate) const VARIANT_SERVICE_KEYS: [&str; 3] = ["env", "args", "env_file"];
 
 /// Names end up in instance ids and file names.
 fn check_name(node: &Node<'_>, name: &str) -> Res<()> {
@@ -116,12 +119,75 @@ pub(super) fn build(
         }
     }
 
+    let mut variants = BTreeMap::new();
+    if let Some(node) = top.get("variants") {
+        for (key, variant) in node.table()?.entries() {
+            check_name(&variant, key)?;
+            variants.insert(
+                VariantName(key.clone()),
+                parse_variant(key, &variant, &services)?,
+            );
+        }
+    }
+
     Ok(ProjectConfig {
         name: name.to_owned(),
         root: root.to_path_buf(),
         capabilities,
         services,
         profiles,
+        variants,
+    })
+}
+
+fn parse_variant(
+    key: &str,
+    node: &Node<'_>,
+    services: &BTreeMap<ServiceName, ServiceConfig>,
+) -> Res<Variant> {
+    let fields = node.table()?;
+    fields.only(&VARIANT_KEYS)?;
+    let linger = fields.get("linger").map(|n| parse_linger(&n)).transpose()?;
+    let mut variant_services = BTreeMap::new();
+    if let Some(list) = fields.get("services") {
+        for (name, entry) in list.table()?.entries() {
+            let service = ServiceName(name.clone());
+            let Some(config) = services.get(&service) else {
+                return Err(entry.err(format!(
+                    "variant \"{key}\" names service \"{name}\", which the config does not have"
+                )));
+            };
+            variant_services.insert(service, parse_variant_service(&entry, config)?);
+        }
+    }
+    Ok(Variant {
+        linger,
+        services: variant_services,
+    })
+}
+
+/// The templates of a variant see the same services as the templates of `service`.
+fn parse_variant_service(node: &Node<'_>, service: &ServiceConfig) -> Res<VariantService> {
+    let fields = node.table()?;
+    fields.only(&VARIANT_SERVICE_KEYS)?;
+    let check = Checker::new(&service.depends_on);
+    let env_file = match fields.get("env_file") {
+        None => None,
+        Some(n) if n.string()?.is_empty() => return Err(n.err("must not be empty")),
+        Some(n) => Some(PathBuf::from(n.string()?)),
+    };
+    Ok(VariantService {
+        env: fields
+            .get("env")
+            .map(|n| n.templates_map(&check))
+            .transpose()?
+            .unwrap_or_default(),
+        args: fields
+            .get("args")
+            .map(|n| n.templates_list(&check))
+            .transpose()?
+            .unwrap_or_default(),
+        env_file,
     })
 }
 

@@ -392,6 +392,48 @@
         }
       ]
     },
+    "variant": {
+      "additionalProperties": false,
+      "properties": {
+        "linger": {
+          "description": "How long an instance of this variant without holders stays up, e.g. \"1m\".",
+          "type": "string"
+        },
+        "services": {
+          "additionalProperties": {
+            "$ref": "#/$defs/variant_service"
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "variant_service": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "env_file": {
+          "description": "A file of KEY=VALUE lines: absolute, `~/...` or relative to the project root. The place for a secret.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "without": {
       "additionalProperties": {
         "additionalProperties": false,
@@ -440,6 +482,16 @@
       "additionalProperties": {
         "$ref": "#/$defs/service"
       },
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "type": "object"
+    },
+    "variants": {
+      "additionalProperties": {
+        "$ref": "#/$defs/variant"
+      },
+      "description": "Named sets of overrides for the services of the project.",
       "propertyNames": {
         "pattern": "^[A-Za-z0-9_-]+$"
       },

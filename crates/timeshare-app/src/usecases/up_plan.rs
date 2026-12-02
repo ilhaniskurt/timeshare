@@ -808,6 +808,7 @@ mod tests {
                     .map(|s| (s.name.clone(), s.clone()))
                     .collect(),
                 profiles: BTreeMap::new(),
+                variants: BTreeMap::new(),
             };
             let checkout = CheckoutInfo {
                 root: root.into(),

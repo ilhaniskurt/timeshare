@@ -154,6 +154,30 @@ service's `env` with `{services.api.url}`. Make the change only if the user asks
 them) and `mode = "here"`. Add more profiles only when the user asks or the launch scripts
 show distinct sets (e.g. `front` for the frontend alone).
 
+## Variants
+
+`[variants.<name>]` gives a second instance of a service other settings. Offer one (as a
+question, never in the first draft) only when the project has a test or scratch database,
+or when the user says agents need a second instance of a service with other settings. A
+variant has an optional `linger`, and for each service it changes: `env`, `args` and
+`env_file`.
+
+- The name is a short word for the purpose (`testdb`). Name only services that exist.
+- A secret (a connection string, a password) never goes into `timeshare.toml`. Give
+  `env_file` a path outside the repo, such as `~/.config/<project>/testdb.env`, and tell the
+  user to create that file with `KEY=VALUE` lines. Do not write it yourself.
+- Put into `env` and `args` only what is not secret, for example a flag that turns a
+  background worker off.
+
+```toml
+[variants.testdb]
+linger = "1m"
+
+[variants.testdb.services.api]
+env_file = "~/.config/shop/testdb.env"      # the user creates it: ConnectionStrings__Db=...
+env = { Worker__Enabled = "false" }
+```
+
 ## Example
 
 A repo with `src/Api/Api.csproj` (web SDK, launchSettings `http://localhost:5080`,

@@ -80,6 +80,7 @@ pub(crate) fn world(services: &[ServiceConfig], caps: &[(&str, u32)]) -> World {
                 .map(|s| (s.name.clone(), s.clone()))
                 .collect(),
             profiles: BTreeMap::new(),
+            variants: BTreeMap::new(),
         };
         let checkout = CheckoutInfo {
             root: root.into(),

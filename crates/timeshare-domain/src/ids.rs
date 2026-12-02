@@ -21,6 +21,10 @@ string_id!(
     ServiceName
 );
 string_id!(
+    /// Variant name from the project config. It follows the rule of a service name.
+    VariantName
+);
+string_id!(
     /// Capability name from the project config.
     CapabilityName
 );

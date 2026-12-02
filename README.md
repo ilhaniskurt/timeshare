@@ -146,6 +146,39 @@ Key notes:
   names `other` and `config` are reserved.
 - **Profiles.** `[profiles.<name>]` with `services` and `mode` (`here`, `auto` or
   `shared`) is for the developer commands `timeshare dev up` and `timeshare dev down`.
+- **Variants.** `[variants.<name>]` is a named set of overrides for the services of the
+  project, for a second instance of a service with other settings (for example a test
+  database). The name follows the rule of a service name. Keys:
+  - `linger`: how long an instance of the variant without holders stays up, in the format of
+    a service's `linger`.
+  - `[variants.<name>.services.<service>]`: the settings for one service of the config
+    (it may be disabled). Keys: `env` (a table; its keys replace the same keys of the
+    service), `args` (added after the `args` of the service) and `env_file`. A variant may
+    have no `services` table at all. A service that the config does not have is an error.
+
+  ```toml
+  [variants.testdb]
+  linger = "1m"
+
+  [variants.testdb.services.api]
+  args = ["--no-launch-profile"]
+  env_file = "~/.config/myapp/testdb.env"
+  env = { Worker__Enabled = "false" }
+  ```
+
+  `env_file` is a path to a file of `KEY=VALUE` lines: absolute, `~/...` (your home), or
+  relative to the directory of `timeshare.toml`. `~user/...` is not looked up. The file
+  format:
+  - A line divides at the first `=`. The key must be a shell name: a letter or `_`, then
+    letters, digits or `_`. Nothing around the key is trimmed, so `A =1` and
+    `export A=1` are errors.
+  - The value is the rest of the line, not trimmed and not expanded (`$HOME` stays as it
+    is). One pair of double quotes around the value is removed. An empty value is allowed.
+  - Blank lines and lines that start with `#` are ignored. A later pair with the same key
+    replaces the earlier one. A bad line is reported by its number, never by its text.
+
+  An env file outside the repository is the place for a secret (a connection string).
+  Never put one in `timeshare.toml`.
 
 ## User config and telemetry
 

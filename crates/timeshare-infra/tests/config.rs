@@ -10,7 +10,7 @@ use timeshare_app::config::{ProjectConfig, ReadyOverride, Toggle};
 use timeshare_app::ports::config::{ConfigError, ConfigLoader, LoadedConfig};
 use timeshare_app::ports::git::{CheckoutInfo, GitError, GitInfo};
 use timeshare_app::testing::{FakeGit, TestResult, expect_err};
-use timeshare_domain::ids::{CapabilityName, ServiceName};
+use timeshare_domain::ids::{CapabilityName, ServiceName, VariantName};
 use timeshare_domain::resolution::Mode;
 use timeshare_infra::{GitCli, TomlConfigLoader, json_schema};
 use timeshare_runtimes::default_registry;
@@ -68,6 +68,10 @@ fn err_of(text: &str) -> TestResult<ConfigError> {
 
 fn svc(name: &str) -> ServiceName {
     ServiceName(name.into())
+}
+
+fn variant(name: &str) -> VariantName {
+    VariantName(name.into())
 }
 
 fn cap(name: &str) -> CapabilityName {
@@ -955,5 +959,185 @@ fn git_cli_root_matches_checkout_root() -> TestResult {
     let outside = tempfile::tempdir()?;
     assert_eq!(GitCli.checkout(outside.path()), Err(GitError::NotARepo));
     assert_eq!(GitCli.root(outside.path())?, None);
+    Ok(())
+}
+
+/// `BASE` (service `api`) followed by `extra`, which starts its own tables.
+fn with_variants(extra: &str) -> String {
+    format!("{BASE}\n{extra}\n")
+}
+
+const TESTDB: &str = r#"
+[variants.testdb]
+linger = "1m"
+
+[variants.testdb.services.api]
+args = ["--no-launch-profile"]
+env_file = "~/.config/rota/testdb.env"
+
+[variants.testdb.services.api.env]
+ArventoImportWorker__Enabled = "false"
+"#;
+
+#[test]
+fn loads_a_variant() -> TestResult {
+    let config = load_text(&with_variants(TESTDB))?.map_err(|e| e.to_string())?;
+    let testdb = &config.variants[&variant("testdb")];
+    assert_eq!(testdb.linger, Some(Duration::from_secs(60)));
+    let api = &testdb.services[&svc("api")];
+    assert_eq!(api.args, ["--no-launch-profile"]);
+    assert_eq!(
+        api.env_file,
+        Some(PathBuf::from("~/.config/rota/testdb.env"))
+    );
+    assert_eq!(api.env["ArventoImportWorker__Enabled"], "false");
+    assert_eq!(config.services[&svc("api")].env_file, None);
+    Ok(())
+}
+
+#[test]
+fn the_inline_env_table_of_a_variant_service_is_the_same_thing() -> TestResult {
+    let config = load_text(&with_variants(
+        "[variants.v.services.api]\nenv = { A = \"1\" }\n",
+    ))?
+    .map_err(|e| e.to_string())?;
+    let api = &config.variants[&variant("v")].services[&svc("api")];
+    assert_eq!(api.env["A"], "1");
+    assert!(api.args.is_empty() && api.env_file.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_variant_may_be_only_a_name() -> TestResult {
+    let config = load_text(&with_variants("[variants.bare]"))?.map_err(|e| e.to_string())?;
+    let bare = &config.variants[&variant("bare")];
+    assert_eq!(bare.linger, None);
+    assert!(bare.services.is_empty());
+    assert!(
+        load_text(BASE)?
+            .map_err(|e| e.to_string())?
+            .variants
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_variant_may_name_a_disabled_service() -> TestResult {
+    let text = format!("{BASE}enabled = false\n[variants.v.services.api]\nargs = [\"--x\"]\n");
+    let config = load_text(&text)?.map_err(|e| e.to_string())?;
+    assert_eq!(
+        config.variants[&variant("v")].services[&svc("api")].args,
+        ["--x"]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_local_file_can_add_a_variant() -> TestResult {
+    let dir = project(&[
+        ("timeshare.toml", BASE),
+        (
+            "timeshare.local.toml",
+            "[variants.mine]\nlinger = \"30s\"\n[variants.mine.services.api]\nenv_file = \"mine.env\"\n",
+        ),
+    ])?;
+    let config = load_project(&dir)?.map_err(|e| e.to_string())?;
+    let mine = &config.variants[&variant("mine")];
+    assert_eq!(mine.linger, Some(Duration::from_secs(30)));
+    assert_eq!(
+        mine.services[&svc("api")].env_file,
+        Some(PathBuf::from("mine.env"))
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_bad_variants() -> TestResult {
+    assert_rejected(
+        &with_variants("[variants.v.services.ghost]\nargs = []"),
+        "variants.v.services.ghost",
+        "variant \"v\" names service \"ghost\", which the config does not have",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.\"a.b\"]"),
+        "variants.a.b",
+        "invalid name \"a.b\"",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v]\nlinger = \"soon\""),
+        "variants.v.linger",
+        "invalid duration",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v]\nlinger = 60"),
+        "variants.v.linger",
+        "duration string",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v]\nenv = { A = \"1\" }"),
+        "variants.v.env",
+        "unknown key (valid keys: linger, services)",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v.services.api]\nlinger = \"1m\""),
+        "variants.v.services.api.linger",
+        "unknown key (valid keys: env, args, env_file)",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v.services.api]\nenv = { A = 1 }"),
+        "variants.v.services.api.env.A",
+        "must be a string",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v.services.api]\nargs = [1]"),
+        "variants.v.services.api.args.0",
+        "must be a string",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v.services.api]\nenv_file = 1"),
+        "variants.v.services.api.env_file",
+        "must be a string",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v.services.api]\nenv_file = \"\""),
+        "variants.v.services.api.env_file",
+        "must not be empty",
+    )?;
+    assert_rejected(
+        &with_variants("[variants.v.services.api]\nenv = { A = \"{services.web.url}\" }"),
+        "variants.v.services.api.env.A",
+        "not in depends_on",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_service_does_not_take_env_file() -> TestResult {
+    let err = err_of(&with_api("env_file = \"x.env\""))?;
+    assert!(
+        err.key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("services.api")),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_accepts_variants_and_refuses_unknown_keys_in_them() -> TestResult {
+    let schema = json_schema(&default_registry());
+    let validator = jsonschema::draft202012::new(&schema)?;
+    let good: serde_json::Value = toml::from_str(&with_variants(TESTDB))?;
+    assert!(validator.is_valid(&good));
+    for extra in [
+        "[variants.v]\nenv = {}",
+        "[variants.v.services.api]\nlinger = \"1m\"",
+        "[variants.v.services.api]\nenv_file = 1",
+        "[variants.\"a b\"]",
+    ] {
+        let bad: serde_json::Value = toml::from_str(&with_variants(extra))?;
+        assert!(!validator.is_valid(&bad), "{extra}");
+    }
     Ok(())
 }

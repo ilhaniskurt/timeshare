@@ -17,6 +17,7 @@ use timeshare_app::runtime::RuntimeRegistry;
 #[cfg(test)]
 pub(crate) use validate::{
     CAPABILITY_KEYS, COMMON_SERVICE_KEYS, PROFILE_KEYS, READY_KEYS, TOGGLE_KEYS, TOP_KEYS,
+    VARIANT_KEYS, VARIANT_SERVICE_KEYS,
 };
 
 type Res<T> = Result<T, ConfigError>;
