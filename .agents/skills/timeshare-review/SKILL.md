@@ -59,8 +59,9 @@ touches still exist in that form. A stale diff is a finding in itself.
    `npx tsc --noEmit` for `tsc -w`), as a local script of that name (`./scripts/vite`), or
    from a script body with a shell operator, an assignment, a path or a runner
    (`cross-env`, `dotenv`) as its first word, or with a watch flag (`-w`, `--watch`) in any
-   word of the body. `load_for_guard` stays one bounded
-   file read with no git call and no process, and a missing or broken `package.json` gives no
+   word of the body. `load_for_guard` reads
+   `timeshare.toml` plus at most one bounded read of each enabled npm service's
+   `package.json`, with no git call and no process, and a missing or broken `package.json` gives no
    fact and no error: the hook has 5 s.
 6. **Fakes against real adapters.** If the diff changes a fake in `timeshare-app/src/testing/`
    or a test depends on a fake, check that the fake behaves like the real adapter (partial lines,
