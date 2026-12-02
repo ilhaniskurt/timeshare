@@ -37,7 +37,8 @@ string_id!(
     Generation
 );
 string_id!(
-    /// Instance identity: `"{project}.{service}.{hex8(sha256(checkout))}.{ordinal}"`.
+    /// Instance identity: `"{project}.{service}.{hex8(sha256(checkout))}.{ordinal}"`, and
+    /// `".{variant}"` after it for an instance in a variant.
     InstanceId
 );
 
@@ -72,13 +73,16 @@ impl ProjectId {
     }
 }
 
-/// What makes an instance unique: project, service, checkout and ordinal.
+/// What makes an instance unique: project, service, checkout, ordinal and variant. No
+/// variant is the default slot of the checkout.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InstanceKey {
     pub project: ProjectId,
     pub service: ServiceName,
     pub checkout: PathBuf,
     pub ordinal: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<VariantName>,
 }
 
 impl InstanceKey {
@@ -95,18 +99,30 @@ impl InstanceKey {
             service,
             checkout,
             ordinal,
+            variant: None,
         }
+    }
+
+    /// The key of the same slot in `variant`; `None` is the default slot.
+    #[must_use]
+    pub fn in_variant(self, variant: Option<VariantName>) -> Self {
+        Self { variant, ..self }
     }
 
     /// The stable, human-readable id of this key.
     pub fn id(&self) -> InstanceId {
-        InstanceId(format!(
+        let mut id = format!(
             "{}.{}.{}.{}",
             self.project.0,
             self.service.0,
             hex8(&self.checkout),
             self.ordinal
-        ))
+        );
+        if let Some(variant) = &self.variant {
+            id.push('.');
+            id.push_str(&variant.0);
+        }
+        InstanceId(id)
     }
 }
 
@@ -150,6 +166,7 @@ fn is_canonical(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestResult;
     use proptest::prelude::*;
     use std::path::{Path, PathBuf};
 
@@ -214,6 +231,7 @@ mod tests {
             service: ServiceName("api".into()),
             checkout: checkout.into(),
             ordinal: 0,
+            variant: None,
         }
     }
 
@@ -231,6 +249,39 @@ mod tests {
         let k = key("/w/webapp");
         assert_eq!(k.id(), k.id());
         assert!(k.id().0.starts_with("webapp-1a2b3c4d.api.") && k.id().0.ends_with(".0"));
+    }
+
+    #[test]
+    fn key_without_variant_keeps_its_id() {
+        let k = key("/w/webapp");
+        assert_eq!(k.variant, None);
+        assert_eq!(k.id().0.split('.').count(), 4);
+        assert_eq!(k.clone().in_variant(None).id(), k.id());
+    }
+
+    #[test]
+    fn key_with_variant_has_a_fifth_part() {
+        let plain = key("/w/webapp");
+        let name = |n: &str| Some(VariantName(n.into()));
+        let testdb = plain.clone().in_variant(name("testdb"));
+        assert_eq!(testdb.id().0, format!("{}.testdb", plain.id().0));
+        assert_ne!(testdb.id(), plain.id());
+        assert_ne!(testdb.id(), plain.clone().in_variant(name("load")).id());
+        assert_ne!(testdb, plain);
+    }
+
+    #[test]
+    fn stored_key_without_variant_loads() -> TestResult {
+        let old = r#"{"project": "app-00000000", "service": "web", "checkout": "/work/app", "ordinal": 0}"#;
+        let read: InstanceKey = serde_json::from_str(old)?;
+        assert_eq!(read.variant, None);
+        let written = serde_json::to_value(&read)?;
+        assert!(written.get("variant").is_none(), "{written}");
+
+        let with = read.in_variant(Some(VariantName("testdb".into())));
+        let round: InstanceKey = serde_json::from_value(serde_json::to_value(&with)?)?;
+        assert_eq!(round, with);
+        Ok(())
     }
 
     #[test]

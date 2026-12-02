@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    MAIN, WT, as_human, hold, human_claims, human_key, identity, name, project, running, svc,
-    wait_for_lock_waiters, with_profile, world,
+    MAIN, WT, as_human, hold, human_claims, human_key, identity, name, project, running,
+    running_variant, svc, wait_for_lock_waiters, with_profile, world,
 };
 use std::path::{Path, PathBuf};
 use timeshare_app::error::AppError;
@@ -595,5 +595,31 @@ fn dev_down_names_no_dependency_that_is_in_scope_or_not_held_by_the_human() -> T
     let report = dev_down(&world.deps(), Path::new(MAIN), Some("both"), false)?;
 
     assert_eq!(report.still_held, Vec::<ServiceName>::new());
+    Ok(())
+}
+
+#[test]
+fn dev_down_does_not_act_on_a_variant_instance() -> TestResult {
+    let world = world(&[svc("web"), svc("api")], &[]);
+    with_profile(&world, "front", &["web"], Mode::Here)?;
+    as_human(&world);
+    let mut web = running(&world, "web", MAIN, 1000)?;
+    human_claims(&world, &mut web)?;
+    let mut in_testdb = running_variant(&world, "web", MAIN, 1010, "testdb")?;
+    human_claims(&world, &mut in_testdb)?;
+    // A variant dependency that the human holds is not a default one that is "still held".
+    let mut api = running_variant(&world, "api", MAIN, 1020, "testdb")?;
+    human_claims(&world, &mut api)?;
+    world.store().require_project_lock(world.lock());
+
+    let report = dev_down(&world.deps(), Path::new(MAIN), Some("front"), false)?;
+
+    assert_eq!(stopped_ids(&report), vec![web.id.clone()]);
+    assert_eq!(world.stored(&in_testdb.id)?.state, InstanceState::Ready);
+    assert_eq!(world.stored(&in_testdb.id)?.holders.len(), 1);
+
+    let report = dev_down(&world.deps(), Path::new(MAIN), None, true)?;
+    assert_eq!(report.stopped.len(), 0, "{report:?}");
+    assert_eq!(world.stored(&api.id)?.holders.len(), 1);
     Ok(())
 }

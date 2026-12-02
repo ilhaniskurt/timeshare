@@ -224,6 +224,7 @@ fn running_instance(world: &InstallWorld) -> TestResult {
         service: ServiceName("web".into()),
         checkout: root,
         ordinal: 0,
+        variant: None,
     };
     let id = key.id();
     let inst = Instance {

@@ -4,6 +4,7 @@ mod clock_ids;
 mod config_git;
 mod contract;
 mod dev_runs;
+mod env_files;
 mod install;
 mod lock;
 mod logs;
@@ -21,6 +22,7 @@ pub use contract::{
     log_rotated_part_is_readable_after_rotation, state_store_contract,
 };
 pub use dev_runs::MemDevRuns;
+pub use env_files::FakeEnvFiles;
 pub use install::{
     FakeExe, FakeHarness, FakeProbe, FakeUpdater, HarnessCall, InstallWorld, RecordingObserver,
     install_world,
@@ -72,6 +74,7 @@ pub struct World {
     fingerprinter: Arc<FakeFingerprinter>,
     store: Arc<MemStore>,
     dev_runs: Arc<MemDevRuns>,
+    env_files: Arc<FakeEnvFiles>,
     events: Arc<MemEvents>,
     lock: Arc<FakeLock>,
     spawner: Arc<FakeSpawner>,
@@ -104,6 +107,7 @@ impl World {
             fingerprinter: Arc::default(),
             store: Arc::default(),
             dev_runs: Arc::default(),
+            env_files: Arc::default(),
             events: Arc::default(),
             lock: Arc::default(),
             spawner: Arc::new(FakeSpawner::new(Arc::clone(&processes))),
@@ -148,6 +152,7 @@ impl World {
             fingerprinter: Arc::<FakeFingerprinter>::clone(&self.fingerprinter),
             store: Arc::<MemStore>::clone(&self.store),
             dev_runs: Arc::<MemDevRuns>::clone(&self.dev_runs),
+            env_files: Arc::<FakeEnvFiles>::clone(&self.env_files),
             events: Arc::<MemEvents>::clone(&self.events),
             lock: Arc::<FakeLock>::clone(&self.lock),
             spawner: Arc::<FakeSpawner>::clone(&self.spawner),
@@ -188,6 +193,9 @@ impl World {
     }
     pub fn dev_runs(&self) -> &MemDevRuns {
         &self.dev_runs
+    }
+    pub fn env_files(&self) -> &FakeEnvFiles {
+        &self.env_files
     }
     pub fn events(&self) -> &MemEvents {
         &self.events

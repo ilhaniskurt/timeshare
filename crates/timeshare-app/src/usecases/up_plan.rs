@@ -10,7 +10,7 @@ use crate::ports::session::CallerIdentity;
 use crate::usecases::caller::{parse_note, update_session};
 use crate::usecases::claims_view::{Holder, waiting_for_group};
 use crate::usecases::config_error;
-use crate::usecases::launch::runtime_of;
+use crate::usecases::launch::{env_file_pairs, runtime_of, service_in};
 use crate::usecases::scene::Scene;
 use crate::usecases::take::Take;
 use crate::usecases::up::UpRequest;
@@ -26,7 +26,9 @@ use timeshare_domain::claim::Note;
 use timeshare_domain::fingerprint::{
     Comparison, Fingerprint, ReloadMode, RunningPrint, compare, stale_groups, with_config,
 };
-use timeshare_domain::ids::{CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName};
+use timeshare_domain::ids::{
+    CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName, VariantName,
+};
 use timeshare_domain::instance::{Instance, InstanceState};
 use timeshare_domain::resolution::{
     Candidate, MismatchReport, Mode, Resolution, dependency_layers, resolve,
@@ -97,6 +99,12 @@ impl PlannedService {
         matches!(self.action, PlannedAction::Start { .. })
     }
 
+    /// Whether this service starts a new instance in a variant. An instance in a variant
+    /// never gets a capability.
+    fn starts_in_variant(&self) -> bool {
+        matches!(&self.action, PlannedAction::Start { key, .. } if key.variant.is_some())
+    }
+
     /// The instances to stop so that this service's start fits under `max_instances`.
     pub(super) fn evictions(&self) -> &[InstanceId] {
         match &self.action {
@@ -157,12 +165,23 @@ pub(super) struct PlannedTake {
 }
 
 impl Scene<'_> {
-    /// Instances of `service` that can be joined and that count against `max_instances`.
+    /// Instances of `service`, in every variant, that count against `max_instances`.
     /// Stopping and unsettled instances are excluded.
-    fn available(&self, service: &ServiceName) -> impl Iterator<Item = &Instance> {
+    fn counted(&self, service: &ServiceName) -> impl Iterator<Item = &Instance> {
         self.instances
             .iter()
             .filter(move |i| i.key.service == *service && !self.blocked(i))
+    }
+
+    /// Instances of `service` in `variant` that can be joined. An instance in another
+    /// variant is never a candidate.
+    fn available(
+        &self,
+        service: &ServiceName,
+        variant: Option<&VariantName>,
+    ) -> impl Iterator<Item = &Instance> {
+        self.counted(service)
+            .filter(move |i| i.key.variant.as_ref() == variant)
     }
 
     fn blocked(&self, inst: &Instance) -> bool {
@@ -182,9 +201,9 @@ impl Scene<'_> {
 }
 
 /// Whether a new instance at `key` is the primary instance: only ordinal 0 in the
-/// primary checkout.
+/// primary checkout, and never one in a variant.
 pub(super) fn primary_slot(loaded: &LoadedConfig, key: &InstanceKey) -> bool {
-    loaded.checkout.is_primary && key.ordinal == 0
+    loaded.checkout.is_primary && key.ordinal == 0 && key.variant.is_none()
 }
 
 /// The project of the loaded config.
@@ -206,6 +225,7 @@ pub(super) fn plan_up(
 ) -> Result<UpPlan, AppError> {
     let cfg = &cx.loaded.config;
     let requested = requested_services(cfg, &cx.req.services)?;
+    check_variant(cfg, cx.req)?;
     let note = parse_note(cx.req.note.as_deref())?;
     upsert_session(cx.deps, cx.caller, now)?;
 
@@ -238,6 +258,33 @@ pub(super) fn plan_up(
         takes,
         global_evictions,
     })
+}
+
+/// The variant of the request must be one of the config, and an instance in it takes no
+/// capability.
+fn check_variant(cfg: &ProjectConfig, req: &UpRequest) -> Result<(), AppError> {
+    let Some(variant) = &req.variant else {
+        return Ok(());
+    };
+    if !cfg.variants.contains_key(variant) {
+        let known: Vec<&str> = cfg.variants.keys().map(|v| v.0.as_str()).collect();
+        let listed = if known.is_empty() {
+            "this project has no variants".to_owned()
+        } else {
+            format!("the variants of this project are: {}", known.join(", "))
+        };
+        return Err(AppError::Usage(format!(
+            "unknown variant '{}'; {listed}",
+            variant.0
+        )));
+    }
+    if !req.take.is_empty() {
+        return Err(AppError::Usage(format!(
+            "--take cannot go with --variant '{}': an instance in a variant never holds a capability",
+            variant.0
+        )));
+    }
+    Ok(())
 }
 
 /// Plans one later layer again against fresh state, with the same rules as [`plan_up`].
@@ -319,7 +366,7 @@ fn plan_layers(
         for service in layer {
             let svc = enabled_service(cfg, &service)?;
             let mode = service_mode(req, requested, &service);
-            match plan_service(scene, svc, mode)? {
+            match plan_service(scene, svc, mode, req.variant.as_ref())? {
                 Planned::Action(action) => planned.push(PlannedService { service, action }),
                 Planned::Unresolved(report) => reports.push(report),
             }
@@ -404,14 +451,20 @@ pub(super) fn input_spec(
     })
 }
 
-fn plan_service(scene: &Scene<'_>, svc: &ServiceConfig, mode: Mode) -> Result<Planned, AppError> {
+fn plan_service(
+    scene: &Scene<'_>,
+    svc: &ServiceConfig,
+    mode: Mode,
+    variant: Option<&VariantName>,
+) -> Result<Planned, AppError> {
     let deps = scene.deps;
+    let cfg = &scene.loaded.config;
     let root = &scene.loaded.checkout.root;
-    let spec = input_spec(deps, svc, &scene.loaded.config.root)?;
+    let spec = input_spec(deps, svc, &cfg.root)?;
     let caller_fp = deps.fingerprinter.fingerprint(root, &spec)?;
-    let caller_hash = svc.launch_hash();
+    let caller_hash = service_in(cfg, svc, variant)?.0.launch_hash();
     let candidates = scene
-        .available(&svc.name)
+        .available(&svc.name, variant)
         .map(|i| candidate(scene, i, &caller_fp, &spec, &caller_hash))
         .collect::<Result<Vec<_>, _>>()?;
     let action = match resolve(&svc.name, mode, root, &candidates) {
@@ -433,9 +486,14 @@ fn plan_service(scene: &Scene<'_>, svc: &ServiceConfig, mode: Mode) -> Result<Pl
             }
         }
         Resolution::StartHere => {
-            let key = InstanceKey::new(scene.project.clone(), svc.name.clone(), root.clone(), 0);
+            let key = InstanceKey::new(scene.project.clone(), svc.name.clone(), root.clone(), 0)
+                .in_variant(variant.cloned());
             if let Some(busy) = own_slot_busy(scene, &key.id()) {
                 return Err(busy);
+            }
+            // Before anything is committed: a start in a variant needs a readable env file.
+            if let Some(v) = variant {
+                env_file_pairs(deps, cfg, v, &svc.name)?;
             }
             PlannedAction::Start {
                 key,
@@ -562,7 +620,7 @@ fn candidate(
 /// The instances to evict so that a start of `service` fits under `max_instances`.
 fn plan_evictions(scene: &Scene<'_>, service: &ServiceName) -> Result<Vec<InstanceId>, AppError> {
     let running: Vec<CapacityView> = scene
-        .available(service)
+        .counted(service)
         .map(|i| capacity_view(scene, i))
         .collect();
     let max = scene.loaded.config.services[service].max_instances;
@@ -701,7 +759,8 @@ fn plan_capabilities(
                 plan,
             });
         } else if p.is_start() {
-            let granted = auto_grant(&decl.decl, planned.is_primary, current);
+            let granted =
+                !p.starts_in_variant() && auto_grant(&decl.decl, planned.is_primary, current);
             if granted {
                 current.push(planned);
             }
@@ -883,6 +942,7 @@ mod tests {
             shared_deps: false,
             take: Take::parse(&words, None, false),
             note: None,
+            variant: None,
             hint: CallerHint::default(),
         };
         let caller = deps.sessions.resolve(&req.hint)?;
@@ -915,6 +975,7 @@ mod tests {
             shared_deps: false,
             take: Take::default(),
             note: None,
+            variant: None,
             hint: CallerHint::default(),
         };
         let requested = [name("web")];

@@ -86,6 +86,8 @@ pub fn dev_down(
         .into_iter()
         .filter(|i| !i.state.is_stopped())
         .filter(|i| wanted.as_ref().is_none_or(|w| w.contains(&i.key.service)))
+        // `dev down` ends the claims on default instances; an instance in a variant is not one.
+        .filter(|i| i.key.variant.is_none())
         .filter(|i| i.held_by(&key))
         .map(|i| DownTarget {
             service: i.key.service,
@@ -129,7 +131,7 @@ fn still_held(
     }
     let held: BTreeSet<ServiceName> = project_instances(deps, project)?
         .into_iter()
-        .filter(|i| !i.state.is_stopped() && i.held_by(key))
+        .filter(|i| !i.state.is_stopped() && i.key.variant.is_none() && i.held_by(key))
         .map(|i| i.key.service)
         .collect();
     Ok(outside.intersection(&held).cloned().collect())

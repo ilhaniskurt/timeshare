@@ -216,6 +216,14 @@ fn plan_caps(
     take: &Take,
 ) -> Result<CapPlan, AppError> {
     let cfg = &scene.loaded.config;
+    // An instance in a variant never holds a capability.
+    let in_variant = inst.key.variant.is_some();
+    if in_variant && !wanted.is_empty() {
+        return Err(AppError::Usage(format!(
+            "{} is in a variant, and an instance in a variant never holds a capability",
+            inst.id.0
+        )));
+    }
     let is_on = |cap: &CapabilityName| inst.capabilities.get(cap).is_some_and(|g| g.on);
     let listed: Vec<_> = svc
         .capabilities
@@ -262,7 +270,7 @@ fn plan_caps(
         if is_on(cap) || plan.granted.contains(*cap) {
             continue;
         }
-        if auto_grant(decl, inst.is_primary, &scene.grant_views(cap, &excluded)) {
+        if !in_variant && auto_grant(decl, inst.is_primary, &scene.grant_views(cap, &excluded)) {
             plan.granted.insert((*cap).clone());
         } else {
             plan.caps_off.insert((*cap).clone());

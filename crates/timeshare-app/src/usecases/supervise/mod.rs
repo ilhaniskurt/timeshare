@@ -22,7 +22,7 @@ use crate::ports::store::{StoreError, SupervisorRequest};
 use crate::runtime::{ReadyCheck, StopSignal};
 use crate::usecases::caller::{emit, record_left, stop_events};
 use crate::usecases::claims_view::{has_live_holder, holders};
-use crate::usecases::launch::{allocate_port, render_launch};
+use crate::usecases::launch::{allocate_port, render_launch, service_in};
 use crate::usecases::up_plan::input_spec;
 use crate::usecases::{TAG, config_error};
 use pattern::log_matches;
@@ -886,8 +886,13 @@ impl<'a> Supervisor<'a> {
         };
         let rendered = peers(d, &svc, inst)
             .and_then(|peers| render_launch(d, &cfg, &svc, inst, &peers))
-            .and_then(|(launch, plan)| Ok((launch, plan, input_spec(d, &svc, &cfg.root)?)));
-        let (launch, plan, inputs) = match rendered {
+            .and_then(|(launch, plan)| {
+                let hash = service_in(&cfg, &svc, inst.key.variant.as_ref())?
+                    .0
+                    .launch_hash();
+                Ok((launch, plan, input_spec(d, &svc, &cfg.root)?, hash))
+            });
+        let (launch, plan, inputs, launch_hash) = match rendered {
             Ok(r) => r,
             Err(e) => return self.launch_failed(inst, &format!("cannot render launch: {e}")),
         };
@@ -919,7 +924,7 @@ impl<'a> Supervisor<'a> {
         let before = inst.clone();
         // The config is read again at every launch, so a restart takes the checkout's
         // config as it is now.
-        inst.config_hash = Some(svc.launch_hash());
+        inst.config_hash = Some(launch_hash);
         let recorded = inst
             .apply(ev, now)
             .map_err(AppError::from)

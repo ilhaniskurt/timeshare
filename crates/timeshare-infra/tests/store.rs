@@ -25,6 +25,7 @@ fn instance(ordinal: u16) -> Instance {
         service: ServiceName("web".into()),
         checkout: PathBuf::from("/work/app"),
         ordinal,
+        variant: None,
     };
     Instance {
         generation: Generation("g1".into()),
@@ -583,5 +584,75 @@ fn corrupt_ports_file_reads_as_empty_and_does_not_block_add_bad_port() -> TestRe
 
     assert_eq!(store.bad_ports(Timestamp(0))?, BTreeSet::from([20001]));
     assert_eq!(store.unreadable()?, vec![]);
+    Ok(())
+}
+
+/// The state schema of the binaries that did not know variants.
+const SCHEMA_BEFORE_VARIANTS: u32 = 1;
+
+fn in_testdb(ordinal: u16) -> Instance {
+    let mut inst = instance(ordinal);
+    inst.key = inst
+        .key
+        .in_variant(Some(timeshare_domain::ids::VariantName("testdb".into())));
+    inst.id = inst.key.id();
+    inst
+}
+
+#[test]
+fn an_instance_in_a_variant_is_stored_next_to_the_default_one() -> TestResult {
+    let (dir, store) = store()?;
+    let default = instance(0);
+    let variant = in_testdb(0);
+    assert_ne!(default.id, variant.id);
+
+    store.put_instance(&default)?;
+    store.put_instance(&variant)?;
+
+    assert_eq!(store.instance(&variant.id)?, Some(variant.clone()));
+    let mut stored = store.instances()?;
+    stored.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut both = vec![default.clone(), variant.clone()];
+    both.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(stored, both);
+    let raw = read_json(&dir.path().join(format!("instances/{}.json", variant.id.0)))?;
+    assert_eq!(raw["value"]["key"]["variant"], "testdb");
+    let raw = read_json(&dir.path().join(format!("instances/{}.json", default.id.0)))?;
+    assert_eq!(raw["value"]["key"].get("variant"), None);
+    Ok(())
+}
+
+#[test]
+fn an_older_schema_reader_refuses_a_state_file_of_this_schema() -> TestResult {
+    let (dir, store) = store()?;
+    let inst = in_testdb(0);
+    store.put_instance(&inst)?;
+    let path = dir.path().join(format!("instances/{}.json", inst.id.0));
+
+    // A binary of the schema before variants takes only files of its own schema, so it
+    // refuses this file and cannot read the variant instance as the default one.
+    let raw = read_json(&path)?;
+    assert_eq!(raw["schema"], timeshare_infra::STATE_SCHEMA);
+    assert_ne!(raw["schema"], SCHEMA_BEFORE_VARIANTS);
+    const { assert!(timeshare_infra::STATE_SCHEMA > SCHEMA_BEFORE_VARIANTS) };
+
+    // This binary treats the files of that older schema the same way.
+    let older = json!({"schema": SCHEMA_BEFORE_VARIANTS, "value": raw["value"]});
+    fs::write(&path, older.to_string())?;
+    assert_eq!(
+        store.instance(&inst.id),
+        Err(StoreError::Schema {
+            found: SCHEMA_BEFORE_VARIANTS,
+            ours: timeshare_infra::STATE_SCHEMA
+        })
+    );
+    assert_eq!(
+        store.put_instance(&inst),
+        Err(StoreError::Schema {
+            found: SCHEMA_BEFORE_VARIANTS,
+            ours: timeshare_infra::STATE_SCHEMA
+        }),
+        "it never overwrites a file of another schema"
+    );
     Ok(())
 }

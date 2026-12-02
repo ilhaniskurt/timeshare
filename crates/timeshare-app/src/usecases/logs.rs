@@ -41,7 +41,7 @@ pub fn tail_of(
 }
 
 /// The instance whose log `logs` reads: the one the caller holds, else this checkout's
-/// ordinal 0.
+/// ordinal 0 with no variant.
 pub fn log_target(
     deps: &Deps,
     cwd: &Path,

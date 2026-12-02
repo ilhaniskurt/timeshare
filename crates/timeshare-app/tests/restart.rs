@@ -5,7 +5,7 @@ mod common;
 
 use common::{
     MAIN, WT, as_human, grant, hold, human_claims, identity, name, pay, project, running,
-    running_elsewhere, svc, world,
+    running_elsewhere, running_variant, svc, world,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -970,5 +970,38 @@ fn restart_with_an_observer_that_fails_ends_the_restart_with_its_error() -> Test
     assert_eq!(err, AppError::Cancelled);
     assert_eq!(world.store().take_request(&inst.id)?, None);
     assert_eq!(world.stored(&inst.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+#[test]
+fn restart_of_a_variant_instance_grants_no_capability() -> TestResult {
+    let world = world(&[with_pay("web")], &[("pay", 2)]);
+    let mut inst = running_variant(&world, "web", MAIN, 100, "testdb")?;
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+    let supervisor = restart_on_request(&world, &inst);
+
+    let report = run(&world, MAIN, "web", &[], false)?;
+
+    let SupervisorRequest::Restart { caps_off, .. } = taken(supervisor)? else {
+        return Err("expected a restart request".into());
+    };
+    assert_eq!(caps_off, BTreeSet::from([pay()]));
+    assert_eq!(report.instance, inst.id);
+    assert!(report.capabilities.values().all(|on| !on));
+    assert!(world.stored(&inst.id)?.capabilities.values().all(|g| !g.on));
+    Ok(())
+}
+
+#[test]
+fn restart_take_of_a_variant_instance_is_a_usage_error() -> TestResult {
+    let world = world(&[with_pay("web")], &[("pay", 2)]);
+    let mut inst = running_variant(&world, "web", MAIN, 100, "testdb")?;
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+
+    let err = expect_err(run(&world, MAIN, "web", &["pay"], false))?;
+
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+    assert_eq!(world.store().take_request(&inst.id)?, None);
+    assert_eq!(world.stored(&inst.id)?, inst);
     Ok(())
 }

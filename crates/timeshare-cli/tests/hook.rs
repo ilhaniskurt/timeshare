@@ -197,6 +197,7 @@ impl World {
             service: ServiceName("api".into()),
             checkout: root,
             ordinal: 0,
+            variant: None,
         };
         let id = key.id();
         let fp = Fingerprint {

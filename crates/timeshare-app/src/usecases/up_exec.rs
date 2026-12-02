@@ -8,7 +8,7 @@ use crate::ports::lock::LockGuard;
 use crate::ports::store::SupervisorRequest;
 use crate::usecases::caller::emit;
 use crate::usecases::claims_view::holder_lines;
-use crate::usecases::launch::{allocate_port, launch_plan};
+use crate::usecases::launch::{allocate_port, launch_plan, service_in};
 use crate::usecases::requests::Requests;
 use crate::usecases::up::{ServiceReport, UpAction, UpReport};
 use crate::usecases::up_observer::{CommittedStep, LISTENING_WARNING, UpOptions};
@@ -547,6 +547,12 @@ fn start(
     let checkout = &ex.loaded.checkout;
     let is_primary = primary_slot(ex.loaded, key);
     let plan = launch_plan(deps, &ex.loaded.config, svc)?;
+    let (applied, _) = service_in(&ex.loaded.config, svc, key.variant.as_ref())?;
+    // The linger of a variant instance is the variant's; the service's own does not apply.
+    let linger = match &key.variant {
+        Some(v) => ex.loaded.config.variants.get(v).and_then(|v| v.linger),
+        None => svc.linger,
+    };
     let now = deps.clock.now();
     let (port, ports_lock) = allocate_port(deps, svc, is_primary, now, &ex.project)?;
     let scheme = svc.scheme.clone().unwrap_or_else(|| "http".into());
@@ -566,7 +572,7 @@ fn start(
         dirty_at_start: checkout.dirty,
         fingerprint_at_start: caller_fp.clone(),
         fingerprint_at_ready: None,
-        config_hash: Some(svc.launch_hash()),
+        config_hash: Some(applied.launch_hash()),
         reload: plan.reload,
         last_ready_at: None,
         readiness: None,
@@ -583,7 +589,7 @@ fn start(
             .collect(),
         holders: Vec::new(),
         started_at: now,
-        linger: svc.linger.unwrap_or(deps.settings.default_linger),
+        linger: linger.unwrap_or(deps.settings.default_linger),
         linger_since: None,
         exit_code: None,
         orphan_since: None,

@@ -104,6 +104,7 @@ impl World {
             service: ServiceName("web".into()),
             checkout: root,
             ordinal: 0,
+            variant: None,
         };
         let id = key.id();
         let fp = Fingerprint {

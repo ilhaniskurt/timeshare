@@ -338,6 +338,7 @@ fn drive(
         shared_deps: false,
         take: Take::default(),
         note: None,
+        variant: None,
         hint,
     };
     let options = UpOptions {

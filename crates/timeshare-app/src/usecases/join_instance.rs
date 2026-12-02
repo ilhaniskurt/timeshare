@@ -7,6 +7,7 @@ use crate::ports::session::CallerIdentity;
 use crate::usecases::caller::{load_project, project_instance, touch_session};
 use crate::usecases::claims_view::busy_unsettled;
 use crate::usecases::dev::human_caller;
+use crate::usecases::launch::service_in;
 use crate::usecases::scene::Scene;
 use crate::usecases::up_exec::{Exec, join};
 use crate::usecases::up_observer::{Silent, UpOptions};
@@ -157,6 +158,11 @@ fn compare(
     let Some(svc) = loaded.config.services.get(&inst.key.service) else {
         return Ok(compared(Some(vec![CONFIG_GROUP.to_owned()])));
     };
+    // The variant of the instance, as the viewer's config has it. A config without it
+    // would not launch the instance as it runs.
+    let Ok((applied, _)) = service_in(&loaded.config, svc, inst.key.variant.as_ref()) else {
+        return Ok(compared(Some(vec![CONFIG_GROUP.to_owned()])));
+    };
     let root = &loaded.checkout.root;
     let spec = input_spec(deps, svc, &loaded.config.root)?;
     let caller_fp = deps.fingerprinter.fingerprint(root, &spec)?;
@@ -164,7 +170,7 @@ fn compare(
         root,
         print: &caller_fp,
         spec: &spec,
-        launch_hash: &svc.launch_hash(),
+        launch_hash: &applied.launch_hash(),
     };
     let (comparison, _) = compare_running(deps, &inst, &caller)?;
     Ok(compared(comparison.differing().map(<[String]>::to_vec)))

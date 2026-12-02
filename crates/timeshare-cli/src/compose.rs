@@ -14,8 +14,8 @@ use timeshare_app::telemetry::Telemetry;
 use timeshare_infra::{
     CargoGitUpdater, CargoPathUpdater, CargoProbe, ClaudeCodeHarness, CratesIoUpdater, FileLogSink,
     GitCli, GitFingerprinter, HttpReadiness, JsonDevRunStore, JsonStateStore, JsonTelemetryStore,
-    JsonlEventLog, SchemaPolicy, SelectingFingerprinter, StdFiles, SystemClock, TomlConfigLoader,
-    UuidIds, WalkFingerprinter, load_settings,
+    JsonlEventLog, SchemaPolicy, SelectingFingerprinter, StdEnvFiles, StdFiles, SystemClock,
+    TomlConfigLoader, UuidIds, WalkFingerprinter, load_settings,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -74,6 +74,9 @@ pub(crate) fn deps_with(env: &EnvSnapshot, mode: CallerMode, policy: SchemaPolic
         git,
         store,
         dev_runs: Arc::new(JsonDevRunStore::new(root.clone())),
+        env_files: Arc::new(StdEnvFiles::new(
+            env.get("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
+        )),
         events: Arc::new(JsonlEventLog::new(root.clone())),
         lock: platform.lock,
         spawner: platform.spawner,

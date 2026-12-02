@@ -227,6 +227,7 @@ pub(crate) fn request(call: &Call<'_>, services: &[String], options: UpOptions) 
         shared_deps: options.shared_deps,
         take: options.take,
         note: options.note,
+        variant: None,
         hint: call.hint.clone(),
     }
 }

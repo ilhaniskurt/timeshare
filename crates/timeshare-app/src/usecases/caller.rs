@@ -188,8 +188,8 @@ pub(crate) fn record_left(deps: &Deps, inst: &Instance, claim: &Claim, now: Time
 }
 
 /// The instance of `service` (not Stopped) that a command acts on: the one the caller
-/// holds (this checkout's first), else this checkout's ordinal 0. A caller with no `key`
-/// holds nothing.
+/// holds (this checkout's first), else this checkout's ordinal 0 with no variant. A caller
+/// with no `key` holds nothing.
 pub(crate) fn pick_instance<'a>(
     instances: &'a [Instance],
     service: &ServiceName,
@@ -207,7 +207,11 @@ pub(crate) fn pick_instance<'a>(
         .iter()
         .find(|i| held(i) && here(i))
         .or_else(|| candidates.iter().find(held))
-        .or_else(|| candidates.iter().find(|i| here(i) && i.key.ordinal == 0))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|i| here(i) && i.key.ordinal == 0 && i.key.variant.is_none())
+        })
         .copied()
 }
 
@@ -262,6 +266,7 @@ mod tests {
     use crate::testing::{FakeSessions, TestResult, World};
     use std::sync::mpsc;
     use std::time::Duration;
+    use timeshare_domain::ids::{InstanceKey, VariantName};
 
     /// An update that reports on `inside` when it is in flight, then takes 100 ms.
     fn slow_update(deps: &Deps, caller: &CallerIdentity, inside: &mpsc::Sender<()>) -> TestResult {
@@ -297,5 +302,31 @@ mod tests {
         assert_eq!(session.hold_until, Some(Timestamp(900)));
         assert_eq!(session.last_command_at, Timestamp(5));
         Ok(())
+    }
+
+    #[test]
+    fn pick_instance_never_falls_back_to_a_variant_instance() {
+        let key = |variant: Option<&str>| {
+            InstanceKey::new(
+                ProjectId("demo-1".into()),
+                ServiceName("web".into()),
+                "/w".into(),
+                0,
+            )
+            .in_variant(variant.map(|v| VariantName(v.into())))
+        };
+        let in_testdb = crate::testing::instance(key(Some("testdb")), Timestamp(1));
+        let default = crate::testing::instance(key(None), Timestamp(1));
+        let web = ServiceName("web".into());
+
+        let only_variant = [in_testdb.clone()];
+        assert_eq!(
+            pick_instance(&only_variant, &web, Path::new("/w"), None),
+            None
+        );
+
+        let both = [in_testdb, default.clone()];
+        let picked = pick_instance(&both, &web, Path::new("/w"), None);
+        assert_eq!(picked.map(|i| &i.id), Some(&default.id));
     }
 }

@@ -3,24 +3,24 @@
 
 mod common;
 
-use common::{MAIN, pay, running, world};
+use common::{MAIN, pay, running, with_variant, world};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use timeshare_app::config::{ReadyOverride, ServiceConfig, Toggle};
+use timeshare_app::config::{ReadyOverride, ServiceConfig, Toggle, VariantService};
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::runtime::{
     ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, RuntimeRegistry,
     StopSignal,
 };
-use timeshare_app::testing::{TestResult, World};
+use timeshare_app::testing::{TestResult, World, expect_err};
 use timeshare_app::usecases::launch::render_launch;
 use timeshare_domain::capability::Grant;
 use timeshare_domain::fingerprint::ReloadMode;
 use timeshare_domain::guard::LaunchSignature;
-use timeshare_domain::ids::{ProjectId, ServiceName};
+use timeshare_domain::ids::{ProjectId, ServiceName, VariantName};
 use timeshare_domain::instance::Instance;
 
 /// Runtime `"stub"`: templated argv, three env keys, an insecure Http check and a
@@ -243,5 +243,98 @@ fn ready_override_http_tcp_timeout_and_insecure() -> TestResult {
         ..Default::default()
     })?;
     assert_eq!(both.check, http("/ready", false), "http wins over tcp");
+    Ok(())
+}
+
+/// `web()` in variant `testdb`, which changes `B` and `D`, appends `--vflag` and reads
+/// `/f.env`, for an instance in that variant.
+#[track_caller]
+fn in_testdb() -> TestResult<(World, Deps, Instance)> {
+    let (world, deps, mut inst) = setup(web())?;
+    let settings = VariantService {
+        env: BTreeMap::from([
+            ("B".into(), "variant".into()),
+            ("D".into(), "variant".into()),
+        ]),
+        args: vec!["--vflag".into()],
+        env_file: Some("/f.env".into()),
+    };
+    with_variant(&world, "testdb", None, &[("web", settings)])?;
+    inst.key = inst.key.in_variant(Some(VariantName("testdb".into())));
+    Ok((world, deps, inst))
+}
+
+#[test]
+fn env_file_pairs_are_under_the_variant_env() -> TestResult {
+    let (world, deps, inst) = in_testdb()?;
+    world
+        .env_files()
+        .set("/f.env", "A=file\nB=file\nC=file\nE={port}\n");
+
+    let (argv, env) = launch(&deps, &web(), &inst)?;
+
+    // plan, service env, env file, variant env, then `without.pay` (the grant is off).
+    assert_eq!(
+        env,
+        vec!["A=file", "B=variant", "C=without", "D=variant", "E={port}"]
+    );
+    assert_eq!(
+        argv,
+        vec![
+            "srv",
+            "--port",
+            "20000",
+            "--api",
+            "http://localhost:3000",
+            "--x",
+            "--vflag",
+            "--no-pay"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_variant_without_settings_for_the_service_launches_like_the_default() -> TestResult {
+    let (world, deps, mut inst) = setup(web())?;
+    with_variant(&world, "empty", None, &[])?;
+    let plain = launch(&deps, &web(), &inst)?;
+    inst.key = inst.key.in_variant(Some(VariantName("empty".into())));
+
+    assert_eq!(launch(&deps, &web(), &inst)?, plain);
+    assert_eq!(world.env_files().reads(), Vec::<std::path::PathBuf>::new());
+    Ok(())
+}
+
+#[test]
+fn a_missing_env_file_fails_the_launch_with_its_path() -> TestResult {
+    let (_world, deps, inst) = in_testdb()?;
+    let cfg = deps
+        .config
+        .load(Path::new(MAIN), &deps.runtimes)?
+        .ok_or("no config for the checkout")?
+        .config;
+
+    let err = expect_err(render_launch(&deps, &cfg, &web(), &inst, &peers()))?;
+
+    assert!(matches!(&err, AppError::Config(_)), "{err:?}");
+    assert!(err.to_string().contains("/f.env"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn a_variant_that_the_config_no_longer_has_fails_the_launch() -> TestResult {
+    let (_world, deps, mut inst) = setup(web())?;
+    inst.key = inst.key.in_variant(Some(VariantName("gone".into())));
+    let cfg = deps
+        .config
+        .load(Path::new(MAIN), &deps.runtimes)?
+        .ok_or("no config for the checkout")?
+        .config;
+
+    let err = expect_err(render_launch(&deps, &cfg, &web(), &inst, &peers()))?;
+
+    assert!(matches!(&err, AppError::Config(_)), "{err:?}");
+    assert!(err.to_string().contains("'gone'"), "{err}");
     Ok(())
 }

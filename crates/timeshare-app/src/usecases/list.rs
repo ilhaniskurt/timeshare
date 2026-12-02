@@ -9,6 +9,7 @@ use crate::ports::session::{CallerHint, CallerIdentity};
 use crate::usecases::TAG;
 use crate::usecases::caller::touch_session;
 use crate::usecases::claims_view::{HolderLine, holder_lines, orphan_warning};
+use crate::usecases::launch::service_in;
 use crate::usecases::up_plan::{input_spec, project_of};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -161,6 +162,7 @@ fn build_report(
             i.key.service.0.clone(),
             i.key.checkout.clone(),
             i.key.ordinal,
+            i.key.variant.clone(),
         )
     });
 
@@ -251,7 +253,15 @@ impl Rows<'_> {
         let here = self
             .loaded
             .filter(|l| own && inst.key.checkout == l.checkout.root);
-        let stale = match here.and_then(|l| l.config.services.get(&inst.key.service)) {
+        // A variant instance runs the service as its variant changes it. A config that
+        // lost the variant says nothing about the instance.
+        let applied = here
+            .and_then(|l| {
+                let svc = l.config.services.get(&inst.key.service)?;
+                service_in(&l.config, svc, inst.key.variant.as_ref()).ok()
+            })
+            .map(|(svc, _)| svc);
+        let stale = match applied {
             Some(svc) => {
                 let running = inst.config_hash.as_deref();
                 with_config(Comparison::Match, stale, running, &svc.launch_hash(), true).1

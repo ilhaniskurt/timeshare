@@ -263,6 +263,7 @@ mod tests {
                 service: ServiceName("web".into()),
                 checkout: PathBuf::from("/work/app"),
                 ordinal: 0,
+                variant: None,
             };
             Self {
                 state: InstanceState::Starting,
@@ -698,6 +699,26 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn stored_instance_without_variant_loads() -> TestResult {
+        let read: Instance = serde_json::from_str(OLD_INSTANCE)?;
+        assert_eq!(read.key.variant, None);
+        assert_eq!(read.key.id(), read.id);
+        Ok(())
+    }
+
+    #[test]
+    fn the_instance_builder_gives_a_variant_instance_no_primary_flag() {
+        let plain = crate::testing::instance(Instance::sample().key, Timestamp(1));
+        assert!(plain.is_primary);
+        let key = plain
+            .key
+            .in_variant(Some(crate::ids::VariantName("testdb".into())));
+        let variant = crate::testing::instance(key.clone(), Timestamp(1));
+        assert!(!variant.is_primary);
+        assert_eq!(variant.id, key.id());
     }
 
     #[test]

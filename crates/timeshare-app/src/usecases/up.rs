@@ -11,7 +11,7 @@ use crate::usecases::up_observer::{Silent, UpOptions};
 use crate::usecases::up_plan::{UpCtx, plan_up};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName, VariantName};
 use timeshare_domain::instance::ReadinessOutcome;
 use timeshare_domain::resolution::Mode;
 
@@ -25,6 +25,8 @@ pub struct UpRequest {
     pub shared_deps: bool,
     pub take: Take,
     pub note: Option<String>,
+    /// Start and join the services in this variant of the config; `None` is the default.
+    pub variant: Option<VariantName>,
     pub hint: CallerHint,
 }
 

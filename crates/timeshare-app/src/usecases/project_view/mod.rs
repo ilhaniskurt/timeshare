@@ -177,11 +177,18 @@ pub fn project_view(
         .cloned()
         .collect();
     own.sort_by(|a, b| {
-        (&a.key.checkout, &a.key.service, a.key.ordinal).cmp(&(
-            &b.key.checkout,
-            &b.key.service,
-            b.key.ordinal,
-        ))
+        (
+            &a.key.checkout,
+            &a.key.service,
+            a.key.ordinal,
+            &a.key.variant,
+        )
+            .cmp(&(
+                &b.key.checkout,
+                &b.key.service,
+                b.key.ordinal,
+                &b.key.variant,
+            ))
     });
     let mut warnings: Vec<String> = own.iter().filter_map(orphan_warning).collect();
     let rows = own.iter().map(|i| instance_row(&cx, i)).collect();

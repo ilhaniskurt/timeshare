@@ -3,11 +3,12 @@
 
 mod common;
 
-use common::{MAIN, WT, grant, hold, project, running, svc, world};
+use common::{MAIN, WT, grant, hold, project, running, running_variant, svc, with_variant, world};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use timeshare_app::config::VariantService;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::git::CheckoutInfo;
 use timeshare_app::ports::port_probe::ListenerInfo;
@@ -584,5 +585,27 @@ fn the_intro_of_a_subagent_lacks_the_line_about_subagents() -> TestResult {
     );
     assert!(main.contains("Tell each subagent"), "{main}");
     assert!(!subagent.contains("Tell each subagent"), "{subagent}");
+    Ok(())
+}
+
+#[test]
+fn ls_compares_a_variant_instance_with_the_launch_config_of_its_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let settings = VariantService {
+        args: vec!["--vflag".into()],
+        ..VariantService::default()
+    };
+    with_variant(&world, "testdb", None, &[("web", settings.clone())])?;
+    let mut inst = running_variant(&world, "web", MAIN, 1000, "testdb")?;
+    inst.config_hash = Some(svc("web").in_variant(Some(&settings)).launch_hash());
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+    assert_eq!(report.instances[0].stale, None);
+
+    inst.config_hash = Some(svc("web").launch_hash());
+    world.store().put_instance(&inst)?;
+    let report = list(&world.deps(), &request(MAIN))?;
+    assert_eq!(report.instances[0].stale, Some(vec!["config".to_owned()]));
     Ok(())
 }
