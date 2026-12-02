@@ -65,6 +65,14 @@ installed commit is the one checked out and nothing is uncommitted, and the plug
 files are the same; `--force` installs both again. `update --check` and `doctor` show the
 branch and commit, and the installed commit when it is another.
 
+State files have a schema number, now 2 (variants added fields to an instance record). A
+timeshare of schema 2 reads files of schema 1 and writes schema 2, but it never rewrites the
+record of an instance that an older timeshare started, because that instance's supervisor
+may still run. After an update, such an instance keeps running under the old binary: stop it
+with that binary, or end it and let `timeshare sweep` remove it; a command that would have to
+rewrite its record answers with exit 19. An older binary refuses files of schema 2 (exit 19), so restart a session that
+still runs it. `update --check` shows the schema of the installed and of the new binary.
+
 `update` asks first (`--yes` skips the question). `--binary-only` and `--plugin-only` limit
 it to one part. It updates through the source the binary was installed from: a release
 (the installer above), crates.io (`cargo install timeshare-cli`), `cargo install --path`, or
@@ -275,7 +283,7 @@ instance shows as "repeat ups" and is left out of the share rate.
 
 The report tells who ran the commands. `Agents` counts the commands of agents (MCP and
 CLI, with the share of each), the sessions that started in a timeshare project, how many
-of them called `up`, the `up` calls made inside subagents, the guard denials by shape and
+of them called `up`, the `up` calls made inside subagents, the guard denials by shape (`direct`, `script`, `wrapper`, `dll`, `binary`) and
 the `up` calls that named a variant (`variants`; one for each call, never the name).
 `You` counts the commands that a person typed in a terminal. Days that were recorded
 before the caller was kept (before 0.1.3) show as one block, `Before 0.1.3`, and only
@@ -342,6 +350,11 @@ Global options: `--json`, `--session <ID>`, `--as <LABEL>`.
 
 MCP tools (in Claude Code: `mcp__plugin_timeshare_timeshare__<tool>`): `up`, `leave`,
 `note`, `hold`, `events`, `ls`, `logs`, `restart`, `doctor`.
+
+Each tool has MCP annotations. `ls`, `logs` and `doctor` are read-only. The others are not
+read-only (`events` moves the cursor of the unseen events) and none is destructive. Only `up`
+and `hold` are idempotent. None is open-world. `restart` returns when the service is ready,
+which can take as long as its readiness timeout.
 
 ## Viewer
 

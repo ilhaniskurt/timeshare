@@ -21,7 +21,8 @@ Other sessions, and the user, depend on the instances you see.
    configured service, even when the user names that command. Use `timeshare up <service>`.
    A guard hook denies such commands, also behind a wrapper script (`./with-db.sh dotnet
    run`), as a built dll (`dotnet Api.dll`) and as the binary of the npm script (`npx vite`).
-   Its message gives three paths. Follow the first one that fits:
+   The guard reads command text only: a launch that a script or an alias hides deeper is
+   not denied, but the rule still holds. Its message gives three paths. Follow the first one that fits:
    - **Use the running service:** `timeshare up <service>` (MCP tool `up`). It returns the URL.
    - **Other settings, for example a test database:** `timeshare up <service> --variant
      <name>` (rule 13). The message lists the variants of `timeshare.toml`, or says that there
@@ -81,7 +82,9 @@ Other sessions, and the user, depend on the instances you see.
     timeshare URL that `up` printed. With `--now`, each instance that this call leaves and
     that nobody else holds stops at once and its port is free (`data.stopped`); an instance
     that another session holds keeps running and is listed in `data.kept`. It never stops an
-    instance you did not hold.
+    instance you did not hold. Without `--now`, an instance that an agent started lingers 2
+    minutes by default (10 minutes when a person started it), unless the service sets its own
+    `linger`.
 12. **Brief your subagents.** When you start a subagent that needs a running server, name
     timeshare in its brief and, when necessary, the variant (rule 13). Say that the
     project's servers run through timeshare: it calls `up` for the URL and `leave` when it
@@ -94,7 +97,7 @@ Other sessions, and the user, depend on the instances you see.
     `--variant` never joins it. Its dependencies run in the variant too. `ls` shows
     `variant <name>` on its row, and the URL that `up` prints is the one to use. Only a
     variant that `timeshare.toml` names exists; an unknown name is a usage error that lists
-    them. Do not ask for the content of the variant's env file or put a secret on the
+    them (an unknown name with `--env` makes an ad hoc variant, see below). Do not ask for the content of the variant's env file or put a secret on the
     command line. A variant instance never holds a capability, so `--take` with `--variant`
     is a usage error. `leave` it like any other service.
     - **Reach a variant instance with the same flag.** `restart`, `logs`, `leave`, `note`
@@ -192,7 +195,7 @@ The same operations as tools: `mcp__plugin_timeshare_timeshare__up` (mode `auto`
 `--variant`; `env: {"KEY": "value"}` for `--env`), `..._leave`, `..._note`,
 `..._hold` (`{"minutes": 30}`, max 60), `..._events`, `..._ls`,
 `..._logs`, `..._restart`, `..._doctor`. `..._leave`, `..._note`, `..._logs` and
-`..._restart` take `variant: "<name>"` for `--variant`; `..._leave` takes `now: true` for `--now`. Each returns the JSON envelope. Use them or the
+`..._restart` take `variant: "<name>"` for `--variant`; `..._leave` takes `now: true` for `--now`. Each returns the JSON envelope. `..._restart` returns when the service is ready, which can take as long as its readiness timeout. Use them or the
 CLI, whichever is at hand; the rules are the same.
 
 The tools act on the session's project dir. Pass `cwd` (an absolute path) when you work
