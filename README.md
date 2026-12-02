@@ -112,8 +112,8 @@ command. The denial says what to do instead: use `up`, use `up --variant <name>`
 user.
 
 Every session that starts in a project with a `timeshare.toml` gets a short intro from the
-`SessionStart` hook, also when nothing runs: the services, how to use one (`up`) and how to
-let it go (`leave`). The running instances follow it when there are any.
+`SessionStart` hook, also when nothing runs: the services, how to use one (`up`), the variants (or how
+`--variant NAME --env KEY=VALUE` makes one) and how to let it go (`leave`). The running instances follow it when there are any.
 A subagent gets the same intro (without the line about subagents) and the running instances
 from the `SubagentStart` hook.
 

@@ -576,11 +576,12 @@ fn the_intro_of_a_subagent_lacks_the_line_about_subagents() -> TestResult {
         [
             "[timeshare] This project's dev servers run through timeshare. Services: api, web.",
             "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
+            "[timeshare] For a separate instance with other settings (for example a test database): `up <service> --variant NAME --env KEY=VALUE` makes one.",
             "[timeshare] When you have finished: `leave`. To free the port immediately: `leave` with now.",
         ]
     );
     assert_eq!(
-        main.lines().take(3).collect::<Vec<_>>(),
+        main.lines().take(4).collect::<Vec<_>>(),
         subagent.lines().collect::<Vec<_>>()
     );
     assert!(main.contains("Tell each subagent"), "{main}");

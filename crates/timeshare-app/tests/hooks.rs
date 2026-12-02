@@ -833,9 +833,32 @@ fn session_start_gives_the_intro_when_nothing_runs() -> TestResult {
         [
             "[timeshare] This project's dev servers run through timeshare. Services: api, web.",
             "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
+            "[timeshare] For a separate instance with other settings (for example a test database): `up <service> --variant NAME --env KEY=VALUE` makes one.",
             "[timeshare] When you have finished: `leave`. To free the port immediately: `leave` with now.",
             "[timeshare] Tell each subagent that needs a server to use timeshare.",
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_intro_without_a_variant_in_the_config_says_how_to_make_one() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    set_caller(&world, "sess-a");
+    let line = "[timeshare] For a separate instance with other settings (for example a test database): `up <service> --variant NAME --env KEY=VALUE` makes one.";
+
+    let main = session_start(&world.deps(), MAIN.as_ref(), &hint())?
+        .intro
+        .ok_or("no main intro")?;
+    let subagent = subagent_start(&world.deps(), MAIN.as_ref(), &hint())?
+        .intro
+        .ok_or("no subagent intro")?;
+
+    assert_eq!(main.lines().filter(|l| *l == line).count(), 1, "{main}");
+    assert_eq!(
+        subagent.lines().filter(|l| *l == line).count(),
+        1,
+        "{subagent}"
     );
     Ok(())
 }
@@ -850,7 +873,7 @@ fn session_start_gives_the_intro_and_the_instance_lines_apart() -> TestResult {
     let context = session_start(&world.deps(), MAIN.as_ref(), &hint())?;
 
     let intro = context.intro.ok_or("the intro is missing")?;
-    assert_eq!(intro.lines().count(), 4, "{intro}");
+    assert_eq!(intro.lines().count(), 5, "{intro}");
     assert!(
         intro.starts_with("[timeshare] This project's dev servers run through timeshare."),
         "{intro}"
@@ -908,10 +931,10 @@ fn intro_is_complete_when_the_instance_block_is_cut() -> TestResult {
 
     let intro = context.intro.ok_or("an intro is missing")?;
     let lines: Vec<&str> = intro.lines().collect();
-    assert_eq!(lines.len(), 4, "{intro}");
+    assert_eq!(lines.len(), 5, "{intro}");
     assert!(lines[0].contains("Services: svc00, svc01,"), "{intro}");
     assert!(lines[0].ends_with("svc29."), "{intro}");
-    assert!(lines[3].contains("Tell each subagent"), "{intro}");
+    assert!(lines[4].contains("Tell each subagent"), "{intro}");
     let instances = context.instances.ok_or("running instances give a block")?;
     let lines: Vec<&str> = instances.lines().collect();
     assert_eq!(lines[0], "[timeshare] Shared dev servers for this project:");
@@ -935,7 +958,7 @@ fn subagent_start_gives_intro_and_instances_without_a_session_record() -> TestRe
     let context = subagent_start(&world.deps(), MAIN.as_ref(), &hint())?;
 
     let intro = context.intro.ok_or("the intro is missing")?;
-    assert_eq!(intro.lines().count(), 3, "{intro}");
+    assert_eq!(intro.lines().count(), 4, "{intro}");
     assert!(!intro.contains("Tell each subagent"), "{intro}");
     let instances = context.instances.ok_or("the instance block is missing")?;
     assert!(

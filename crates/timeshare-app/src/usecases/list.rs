@@ -456,10 +456,8 @@ pub fn intro_block(config: &ProjectConfig, audience: Audience) -> Option<String>
         return None;
     }
     let mut lines = vec![services_line(&services), use_line()];
-    if !config.variants.is_empty() {
-        let names: Vec<&str> = config.variants.keys().map(|v| v.0.as_str()).collect();
-        lines.push(variants_line(&names));
-    }
+    let names: Vec<&str> = config.variants.keys().map(|v| v.0.as_str()).collect();
+    lines.push(variants_line(&names));
     lines.push(finish_line());
     if audience == Audience::Main {
         lines.push(subagent_line());
@@ -481,6 +479,11 @@ fn use_line() -> String {
 }
 
 fn variants_line(names: &[&str]) -> String {
+    if names.is_empty() {
+        return format!(
+            "{TAG} For a separate instance with other settings (for example a test database): `up <service> --variant NAME --env KEY=VALUE` makes one."
+        );
+    }
     format!(
         "{TAG} For a separate instance with other settings (for example a test database): `up <service>` with variant. Variants: {}.",
         names.join(", ")
