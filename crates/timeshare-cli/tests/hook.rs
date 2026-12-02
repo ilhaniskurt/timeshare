@@ -39,18 +39,21 @@ project = "src/Api/Api.csproj"
 const LAUNCH: &str = "dotnet run --project src/Api/Api.csproj";
 /// The `PreToolUse` answer that denies `LAUNCH`, for a config with no variant.
 fn deny() -> String {
-    deny_with("This project has no variant in timeshare.toml.")
+    deny_with(
+        "This project has no variant in timeshare.toml; a new name with env makes one: \
+`timeshare up api --variant <new-name> --env KEY=VALUE`.",
+    )
 }
 
-/// The answer with `variants` as the variants sentence. The reason is spec 7.3: one JSON string
-/// whose `\n` are line breaks.
+/// The answer with `variants` as the text under the variants bullet. The reason is spec 7.3: one
+/// JSON string whose `\n` are line breaks.
 fn deny_with(variants: &str) -> String {
     let reason = format!(
         "api is a dev service of this project. timeshare runs it for all sessions, so do not \
 start it directly, through a wrapper script, with npx, or from the build output.\n\
 - To use it: MCP tool `up` with services [\"api\"], or `timeshare up api`. It returns the URL.\n\
 - For a separate instance with other settings (for example a test database):\n  \
-`timeshare up api --variant <name>`. {variants} Other env: add `--env KEY=VALUE`.\n\
+{variants}\n\
 - If neither does what you need, stop and report that to the user or to the agent that gave \
 you this task. Do not start the service a different way."
     );
@@ -390,7 +393,13 @@ fn pretooluse_denial_has_real_line_breaks_and_the_variants_of_the_config() -> Te
 
     let out = world.bash(&sess, LAUNCH)?;
 
-    assert_eq!(out, deny_with("Variants here: testdb."));
+    assert_eq!(
+        out,
+        deny_with(
+            "`timeshare up api --variant <name>`. Variants here: testdb. Other env: add \
+`--env KEY=VALUE` (a new name makes an ad hoc variant).",
+        )
+    );
     let answer: Value = serde_json::from_str(&out)?;
     let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
@@ -608,9 +617,9 @@ fn session_start_context_json() -> TestResult {
         lines[0],
         "[timeshare] This project's dev servers run through timeshare. Services: api."
     );
-    assert_eq!(lines[4], "[timeshare] Shared dev servers for this project:");
+    assert_eq!(lines[5], "[timeshare] Shared dev servers for this project:");
     assert!(
-        lines[5].starts_with("timeshare: api running at http://localhost:20500 "),
+        lines[6].starts_with("timeshare: api running at http://localhost:20500 "),
         "{context}"
     );
     assert_eq!(world.session(&sess)?.session_id, SessionId("s-1".into()));
@@ -634,9 +643,9 @@ fn subagent_start_prints_context_with_its_event_name() -> TestResult {
         "[timeshare] This project's dev servers run through timeshare. Services: api."
     );
     assert!(!context.contains("Tell each subagent"), "{context}");
-    assert_eq!(lines[3], "[timeshare] Shared dev servers for this project:");
+    assert_eq!(lines[4], "[timeshare] Shared dev servers for this project:");
     assert!(
-        lines[4].starts_with("timeshare: api running at http://localhost:20500 "),
+        lines[5].starts_with("timeshare: api running at http://localhost:20500 "),
         "{context}"
     );
     assert_eq!(world.store().sessions()?, vec![], "no session record");

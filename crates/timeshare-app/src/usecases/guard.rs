@@ -75,9 +75,16 @@ pub fn guard_command(
 fn denial_text<'a>(service: &str, variants: impl Iterator<Item = &'a VariantName>) -> String {
     let names: Vec<&str> = variants.map(|v| v.0.as_str()).collect();
     let variants_here = if names.is_empty() {
-        "This project has no variant in timeshare.toml.".to_owned()
+        format!(
+            "This project has no variant in timeshare.toml; a new name with env makes one: \
+`timeshare up {service} --variant <new-name> --env KEY=VALUE`."
+        )
     } else {
-        format!("Variants here: {}.", names.join(", "))
+        format!(
+            "`timeshare up {service} --variant <name>`. Variants here: {}. Other env: add \
+`--env KEY=VALUE` (a new name makes an ad hoc variant).",
+            names.join(", ")
+        )
     };
     format!(
         "{service} is a dev service of this project. timeshare runs it for all sessions, so do \
@@ -85,8 +92,7 @@ not start it directly, through a wrapper script, with npx, or from the build out
 - To use it: MCP tool `up` with services [\"{service}\"], or `timeshare up {service}`. It \
 returns the URL.\n\
 - For a separate instance with other settings (for example a test database):\n  \
-`timeshare up {service} --variant <name>`. {variants_here} Other env: add \
-`--env KEY=VALUE`.\n\
+{variants_here}\n\
 - If neither does what you need, stop and report that to the user or to the agent that gave \
 you this task. Do not start the service a different way."
     )

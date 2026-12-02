@@ -366,7 +366,8 @@ fn denial_names_up_the_variant_path_and_stop() -> TestResult {
 start it directly, through a wrapper script, with npx, or from the build output.\n\
 - To use it: MCP tool `up` with services [\"api\"], or `timeshare up api`. It returns the URL.\n\
 - For a separate instance with other settings (for example a test database):\n  \
-`timeshare up api --variant <name>`. Variants here: testdb. Other env: add `--env KEY=VALUE`.\n\
+`timeshare up api --variant <name>`. Variants here: testdb. Other env: add `--env KEY=VALUE` (a new \
+name makes an ad hoc variant).\n\
 - If neither does what you need, stop and report that to the user or to the agent that \
 gave you this task. Do not start the service a different way."
     );
@@ -385,7 +386,7 @@ fn denial_lists_the_variants_in_sorted_order() -> TestResult {
     assert!(
         denial
             .reason
-            .contains(" Variants here: alpha, zeta. Other env"),
+            .contains(" Variants here: alpha, zeta. Other env: add `--env KEY=VALUE` (a new name makes an ad hoc variant)."),
         "{}",
         denial.reason
     );
@@ -401,14 +402,20 @@ fn denial_without_variants_says_so() -> TestResult {
 
     assert!(
         denial.reason.contains(
-            "This project has no variant in timeshare.toml. Other env: add `--env KEY=VALUE`."
+            "This project has no variant in timeshare.toml; a new name with env makes one: \
+`timeshare up api --variant <new-name> --env KEY=VALUE`."
         ),
         "{}",
         denial.reason
     );
     assert!(
-        !denial.reason.contains("Variants here"),
+        !denial.reason.contains("Variants here") && !denial.reason.contains("Other env"),
         "{}",
+        denial.reason
+    );
+    assert!(
+        !denial.reason.contains("--variant <name>"),
+        "an unknown name is a usage error: {}",
         denial.reason
     );
     Ok(())
@@ -449,7 +456,7 @@ fn denial_names_the_service_in_every_command() -> TestResult {
     assert!(
         denial
             .reason
-            .contains("`timeshare up web --variant <name>`")
+            .contains("`timeshare up web --variant <new-name> --env KEY=VALUE`")
     );
     Ok(())
 }
