@@ -30,6 +30,10 @@ pub struct UpRequest {
     /// `--env` pairs for the services the caller names (not their dependencies). They need a
     /// variant. Kept in the state directory, so they are not for secrets.
     pub env: BTreeMap<String, String>,
+    /// `--start-order` values for this call: they replace `start_order` of the config.
+    pub start_order: BTreeMap<ServiceName, u16>,
+    /// Do not wait for, or hold for, the dependencies of the named services.
+    pub no_deps: bool,
     pub hint: CallerHint,
 }
 

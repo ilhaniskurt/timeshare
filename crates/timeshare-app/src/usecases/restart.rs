@@ -20,7 +20,7 @@ use crate::usecases::up_exec::{
 };
 use crate::usecases::up_observer::{Silent, UpObserver, UpOptions};
 use crate::usecases::up_plan::{PlannedTake, record_refusal};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use timeshare_domain::capability::{
     Grant, TakePlan, TakeRequest, VictimAction, auto_grant, plan_take,
@@ -126,6 +126,7 @@ pub fn restart_with(
             observer,
             wait_on_join: false,
         },
+        orders: &BTreeMap::new(),
     };
     observer.planned(&[(service.clone(), Vec::new())])?;
     let committed = commit(&ex, inst.id.clone(), svc, caps)?;

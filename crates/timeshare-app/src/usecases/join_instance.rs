@@ -12,6 +12,7 @@ use crate::usecases::scene::Scene;
 use crate::usecases::up_exec::{Exec, join};
 use crate::usecases::up_observer::{Silent, UpOptions};
 use crate::usecases::up_plan::{CallerSide, compare_running, input_spec};
+use std::collections::BTreeMap;
 use std::path::Path;
 use timeshare_domain::fingerprint::{CONFIG_GROUP, Fingerprint, ReloadMode};
 use timeshare_domain::ids::{Generation, InstanceId, ProjectId};
@@ -118,6 +119,7 @@ fn join_locked(
             observer: &Silent,
             wait_on_join: false,
         },
+        orders: &BTreeMap::new(),
     };
     join(&ex, id, compared.mismatch.clone())?;
     Ok(true)

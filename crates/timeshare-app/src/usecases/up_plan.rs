@@ -35,6 +35,7 @@ use timeshare_domain::resolution::{
     Candidate, MismatchReport, Mode, Resolution, dependency_layers, resolve,
 };
 use timeshare_domain::session::HolderKind;
+use timeshare_domain::start_order::order_conflict;
 use timeshare_domain::telemetry::{Fact, UpOutcome};
 use timeshare_domain::time::Timestamp;
 
@@ -46,6 +47,9 @@ pub(super) struct UpPlan {
     pub(super) note: Option<Note>,
     pub(super) layers: Vec<Vec<PlannedService>>,
     pub(super) takes: Vec<PlannedTake>,
+    /// The start order of each service of the config that has one: the config value, replaced
+    /// by the request value.
+    pub(super) orders: BTreeMap<ServiceName, u16>,
     /// Instances in any project, with their project, to stop so that the starts fit
     /// under the global `max_instances`. Written with the first layer.
     pub(super) global_evictions: Vec<(ProjectId, InstanceId)>,
@@ -241,6 +245,7 @@ pub(super) fn plan_up(
         .map(|(name, s)| (name.clone(), s.depends_on.clone()))
         .collect();
     let order = dependency_layers(&requested, &depends).map_err(|e| config_error(e.to_string()))?;
+    let orders = effective_orders(cfg, &cx.req.start_order, &order, &depends)?;
     let scene = Scene::load(cx.deps, cx.loaded, cx.caller, now)?;
     let (layers, takes) = recorded(&scene, plan_layers(&scene, cx.req, &requested, order))?;
     let global_evictions = recorded(&scene, plan_global_evictions(cx.deps, &scene, &layers))?;
@@ -262,8 +267,41 @@ pub(super) fn plan_up(
         note,
         layers,
         takes,
+        orders,
         global_evictions,
     })
+}
+
+/// The start order of every service of the config that has one, with the `--start-order`
+/// values of the request in place of the config values.
+fn effective_orders(
+    cfg: &ProjectConfig,
+    given: &BTreeMap<ServiceName, u16>,
+    layers: &[Vec<ServiceName>],
+    depends: &BTreeMap<ServiceName, Vec<ServiceName>>,
+) -> Result<BTreeMap<ServiceName, u16>, AppError> {
+    if let Some(unknown) = given
+        .keys()
+        .find(|service| !layers.iter().flatten().any(|s| s == *service))
+    {
+        return Err(AppError::Usage(format!(
+            "--start-order names '{}', which is not a service of this run",
+            unknown.0
+        )));
+    }
+    let mut orders: BTreeMap<ServiceName, u16> = cfg
+        .services
+        .iter()
+        .filter_map(|(name, s)| s.start_order.map(|o| (name.clone(), o)))
+        .collect();
+    orders.extend(given.iter().map(|(name, order)| (name.clone(), *order)));
+    if let Some((dependent, dependency)) = order_conflict(&orders, depends) {
+        return Err(AppError::Usage(format!(
+            "--start-order: '{}' depends on '{}', so '{}' cannot start later",
+            dependent.0, dependency.0, dependency.0
+        )));
+    }
+    Ok(orders)
 }
 
 /// The request's `--env` needs a variant and names shell keys. The variant must be one of
@@ -1023,6 +1061,8 @@ mod tests {
             note: None,
             variant: None,
             env: BTreeMap::new(),
+            start_order: BTreeMap::new(),
+            no_deps: false,
             hint: CallerHint::default(),
         };
         let caller = deps.sessions.resolve(&req.hint)?;
@@ -1057,6 +1097,8 @@ mod tests {
             note: None,
             variant: None,
             env: BTreeMap::new(),
+            start_order: BTreeMap::new(),
+            no_deps: false,
             hint: CallerHint::default(),
         };
         let requested = [name("web")];

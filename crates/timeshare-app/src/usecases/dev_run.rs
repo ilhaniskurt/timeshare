@@ -340,6 +340,8 @@ fn drive(
         note: None,
         variant: None,
         env: BTreeMap::new(),
+        start_order: BTreeMap::new(),
+        no_deps: false,
         hint,
     };
     let options = UpOptions {

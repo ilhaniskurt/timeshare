@@ -240,6 +240,8 @@ pub(crate) fn request(call: &Call<'_>, services: &[String], options: UpOptions) 
         note: options.note,
         variant: options.variant,
         env: options.env,
+        start_order: BTreeMap::new(),
+        no_deps: false,
         hint: call.hint.clone(),
     }
 }

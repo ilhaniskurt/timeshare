@@ -23,13 +23,16 @@ use timeshare_domain::event::EventKind;
 use timeshare_domain::fingerprint::Fingerprint;
 use timeshare_domain::ids::{CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName};
 use timeshare_domain::instance::{
-    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason, VariantOrigin, local_url,
+    Blocker, Hold, Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
+    VariantOrigin, local_url,
 };
 use timeshare_domain::session::{HolderKind, SessionKey};
+use timeshare_domain::start_order::{blocks, hold_until};
 use timeshare_domain::telemetry::Fact;
+use timeshare_domain::time::Timestamp;
 
 const POLL: Duration = Duration::from_millis(250);
-/// Extra time on top of the runtime's readiness timeout before `up` gives up.
+/// Extra time on top of a readiness timeout: before `up` gives up, and in a hold.
 const GRACE: Duration = Duration::from_secs(5);
 const LOG_TAIL: usize = 20;
 
@@ -44,6 +47,8 @@ pub(super) struct Exec<'a> {
     pub(super) kind: HolderKind,
     pub(super) note: Option<Note>,
     pub(super) options: &'a UpOptions<'a>,
+    /// The start order of every service of the config that has one.
+    pub(super) orders: &'a BTreeMap<ServiceName, u16>,
 }
 
 impl Exec<'_> {
@@ -90,6 +95,7 @@ pub(super) fn execute_plan(
         kind: caller.kind,
         note: plan.note.clone(),
         options: cx.options,
+        orders: &plan.orders,
     };
     let order: Vec<Vec<ServiceName>> = plan
         .layers
@@ -331,7 +337,10 @@ fn commit_services(
     requests: &mut Requests,
 ) -> Result<Vec<Committed>, AppError> {
     let mut committed = Vec::new();
-    for p in planned {
+    // Lowest number first, services with no number before them; equals keep their order.
+    let mut by_order: Vec<&PlannedService> = planned.iter().collect();
+    by_order.sort_by_key(|p| ex.orders.get(&p.service));
+    for p in by_order {
         let svc = &ex.loaded.config.services[&p.service];
         let (instance, action, stale, wait) = match &p.action {
             PlannedAction::Join {
@@ -384,6 +393,8 @@ fn commit_services(
             wait,
         });
     }
+    // The report keeps the order of the plan, whatever the order of the commits was.
+    committed.sort_by_key(|c| planned.iter().position(|p| p.service == c.service));
     for t in takes {
         let gained = t.plan != TakePlan::AlreadyHeld;
         // A started instance got its grant at start; an existing one relaunches with it.
@@ -551,6 +562,36 @@ struct StartWith<'a> {
     env: &'a BTreeMap<String, String>,
 }
 
+/// The hold of a new instance of `key`: it waits for each instance of its checkout that is
+/// still building and has another start order, until the last of their timeouts is over.
+fn hold_for(ex: &Exec<'_>, key: &InstanceKey, now: Timestamp) -> Result<Option<Hold>, AppError> {
+    let Some(order) = ex.orders.get(&key.service).copied() else {
+        return Ok(None);
+    };
+    let mut waits_for = Vec::new();
+    let mut timings = Vec::new();
+    for other in ex.deps.store.instances()? {
+        let Some(svc) = ex.loaded.config.services.get(&other.key.service) else {
+            continue;
+        };
+        let other_order = ex.orders.get(&other.key.service).copied();
+        if !blocks(key, order, &other, other_order) {
+            continue;
+        }
+        let timeout = launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout;
+        timings.push((other.hold.as_ref().map(|h| h.until), timeout));
+        waits_for.push(Blocker {
+            instance: other.id,
+            generation: other.generation,
+            service: other.key.service,
+        });
+    }
+    Ok((!waits_for.is_empty()).then(|| Hold {
+        waits_for,
+        until: hold_until(now, &timings, GRACE),
+    }))
+}
+
 /// Writes the new instance and spawns its supervisor. The victims of `max_instances`
 /// already have their requests. Returns the readiness timeout.
 fn start(
@@ -624,6 +665,7 @@ fn start(
         no_deps: false,
         missing_deps: Vec::new(),
     };
+    inst.hold = hold_for(ex, key, now)?;
     add_claim(ex, &mut inst, None)?;
     deps.store.put_instance(&inst)?;
     drop(ports_lock);
