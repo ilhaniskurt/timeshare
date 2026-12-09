@@ -1286,6 +1286,9 @@ impl UpObserver for Recorder<'_> {
         self.note(Seen::Ready(service.clone(), outcome));
         Ok(())
     }
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         let poll = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
         let mine = self.lock.project_held_by_me(&project());
@@ -1757,6 +1760,9 @@ impl UpObserver for Failing {
     fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
         Err(AppError::Internal("observer failed".into()))
     }
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         Ok(false)
     }
@@ -1819,6 +1825,9 @@ impl UpObserver for DeletesOnCommit {
         Ok(())
     }
     fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
         Ok(())
     }
     fn cancelled(&self) -> Result<bool, AppError> {

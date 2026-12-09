@@ -8,17 +8,22 @@ use common::{
     req as up_request, running, running_elsewhere, running_variant, svc, world,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use timeshare_app::config::{ReadyOverride, ServiceConfig};
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
+use timeshare_app::ports::logs::LogSink;
+use timeshare_app::ports::process::ExitInfo;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{
     CallbackLog, FakeSessions, PlayedSupervisor, TestResult, World, expect_err,
 };
 use timeshare_app::usecases::restart::{RestartRequest, restart, restart_with};
+use timeshare_app::usecases::supervise::Supervisor;
 use timeshare_app::usecases::up::{ServiceReport, UpAction, up};
 use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver};
 use timeshare_domain::capability::TakeRefusal;
@@ -26,7 +31,7 @@ use timeshare_domain::claim::Note;
 use timeshare_domain::event::EventKind;
 use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName, VariantName};
 use timeshare_domain::instance::{
-    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
+    Blocker, Hold, Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
 };
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{HolderKind, SessionKey};
@@ -37,7 +42,7 @@ fn caller_key() -> SessionKey {
     FakeSessions::default_caller().key()
 }
 
-fn with_pay(name: &str) -> timeshare_app::config::ServiceConfig {
+fn with_pay(name: &str) -> ServiceConfig {
     let mut s = svc(name);
     s.capabilities = vec![pay()];
     s
@@ -942,6 +947,9 @@ impl UpObserver for Told {
         self.push(format!("ready {} {}", service.0, outcome.word()));
         Ok(())
     }
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         Ok(false)
     }
@@ -982,6 +990,9 @@ fn restart_with_an_observer_that_fails_ends_the_restart_with_its_error() -> Test
             Ok(())
         }
         fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
             Ok(())
         }
         fn cancelled(&self) -> Result<bool, AppError> {
@@ -1089,5 +1100,154 @@ fn restart_without_flag_takes_the_default_before_a_held_variant() -> TestResult 
     taken(supervisor)?;
     assert_eq!(report.instance, default.id);
     assert_eq!(world.stored(&in_testdb.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+/// Plays the real supervisor of a held instance while `restart` waits: at the first check
+/// for a cancel it takes the restart request and 200 s pass; at the second, the blocker is
+/// ready and the supervisor launches.
+struct ReleasesHeld<'a> {
+    sup: Mutex<Supervisor<'a>>,
+    world: &'a World,
+    blocker: &'a Instance,
+    held: &'a Instance,
+    polls: AtomicUsize,
+    state_at_request: Mutex<Option<InstanceState>>,
+    waiting: Mutex<Vec<(ServiceName, Vec<ServiceName>)>>,
+    log: CallbackLog,
+}
+
+impl ReleasesHeld<'_> {
+    fn play(&self, poll: usize) -> TestResult {
+        let deps = self.world.deps();
+        let mut sup = self.sup.lock().map_err(|_| "the supervisor is poisoned")?;
+        match poll {
+            0 => {
+                let state = self.world.stored(&self.held.id)?.state;
+                *self.state_at_request.lock().map_err(|_| "poisoned")? = Some(state);
+                sup.on_request();
+                self.world.clock().advance(Duration::from_secs(200));
+            }
+            1 => {
+                {
+                    let _lock = deps.lock.project(&self.held.key.project)?;
+                    let mut api = self.world.stored(&self.blocker.id)?;
+                    api.apply(
+                        InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                        deps.clock.now(),
+                    )?;
+                    self.world.store().put_instance(&api)?;
+                }
+                sup.poll_readiness();
+                let _lock = deps.lock.project(&self.held.key.project)?;
+                let mut worker = self.world.stored(&self.held.id)?;
+                worker.apply(
+                    InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                    deps.clock.now(),
+                )?;
+                self.world.store().put_instance(&worker)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl UpObserver for ReleasesHeld<'_> {
+    fn planned(&self, _: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn committed(&self, _: &CommittedStep) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn waiting(&self, service: &ServiceName, waits_for: &[ServiceName]) -> Result<(), AppError> {
+        self.waiting
+            .lock()
+            .map_err(|_| AppError::Internal("poisoned".into()))?
+            .push((service.clone(), waits_for.to_vec()));
+        Ok(())
+    }
+    fn cancelled(&self) -> Result<bool, AppError> {
+        let poll = self.polls.fetch_add(1, Ordering::SeqCst);
+        self.log.record(|| self.play(poll));
+        Ok(false)
+    }
+}
+
+#[test]
+fn restart_of_a_held_instance_waits_for_the_release() -> TestResult {
+    let ready_in_30 = ReadyOverride {
+        http: None,
+        tcp: false,
+        timeout_s: Some(30),
+        insecure_tls: None,
+    };
+    let worker_config = ServiceConfig {
+        ready: Some(ready_in_30),
+        ..svc("worker")
+    };
+    let world = world(&[svc("api"), worker_config], &[]);
+    let api = Instance {
+        state: InstanceState::Starting,
+        readiness: None,
+        last_ready_at: None,
+        ..running(&world, "api", MAIN, 600)?
+    };
+    world.store().put_instance(&api)?;
+    let mut worker = running(&world, "worker", MAIN, 500)?;
+    world.exit_child(
+        501,
+        ExitInfo {
+            code: Some(0),
+            signal: None,
+            usage: None,
+        },
+    );
+    worker.state = InstanceState::Starting;
+    worker.child = None;
+    worker.child_pgid = None;
+    worker.last_ready_at = None;
+    worker.log_path = world.logs().path(&worker.id);
+    worker.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: api.id.clone(),
+            generation: api.generation.clone(),
+            service: api.key.service.clone(),
+        }],
+        until: world.deps().clock.now().plus(Duration::from_secs(1000)),
+    });
+    hold(&world, &mut worker, CALLER, HolderKind::Agent)?;
+    world.store().require_project_lock(world.lock());
+    let deps = world.deps();
+    let driver = ReleasesHeld {
+        sup: Mutex::new(Supervisor::boot(&deps, &worker.id)?),
+        world: &world,
+        blocker: &api,
+        held: &worker,
+        polls: AtomicUsize::new(0),
+        state_at_request: Mutex::default(),
+        waiting: Mutex::default(),
+        log: CallbackLog::default(),
+    };
+
+    let report = restart_with(&deps, &request(MAIN, "worker", &[]), &driver)?;
+
+    driver.log.check()?;
+    let state = driver
+        .state_at_request
+        .lock()
+        .map_err(|_| "poisoned")?
+        .take();
+    assert_eq!(state, Some(InstanceState::Restarting));
+    assert_eq!(report.action, UpAction::Restarted);
+    assert_eq!(report.waited_for, vec![name("api")]);
+    assert_eq!(report.readiness, Some(ReadinessOutcome::Answered));
+    assert_eq!(world.spawner().launches().len(), 1);
+    assert_eq!(world.stored(&worker.id)?.hold, None);
+    let told = driver.waiting.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(told, vec![(name("worker"), vec![name("api")])]);
     Ok(())
 }

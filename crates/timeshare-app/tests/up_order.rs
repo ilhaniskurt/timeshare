@@ -3,15 +3,23 @@
 
 mod common;
 
-use common::{MAIN, WT, answer, hold, name, project, req, running, running_variant, svc, world};
+use common::{
+    MAIN, WT, answer, hold, identity, name, project, req, running, running_variant, svc, world,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use timeshare_app::config::{ReadyOverride, ServiceConfig};
+use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::store::StateStore;
-use timeshare_app::testing::{TestResult, World, expect_err};
-use timeshare_app::usecases::up::{UpRequest, up};
-use timeshare_domain::ids::{InstanceId, InstanceKey};
-use timeshare_domain::instance::{Blocker, Hold, Instance, InstanceState};
+use timeshare_app::testing::{CallbackLog, TestResult, World, expect_err};
+use timeshare_app::usecases::up::{UpAction, UpRequest, up, up_with};
+use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver, UpOptions};
+use timeshare_domain::ids::{InstanceId, InstanceKey, ServiceName};
+use timeshare_domain::instance::{
+    Blocker, Hold, Instance, InstanceEvent, InstanceState, ReadinessOutcome,
+};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
 
@@ -331,5 +339,292 @@ fn the_conflict_error_names_both_services() -> TestResult {
         return Err(format!("not a usage error: {err:?}").into());
     };
     assert!(text.contains("web") && text.contains("api"), "{text}");
+    Ok(())
+}
+
+/// `service` with a readiness timeout of `secs`.
+fn ready_in(service: ServiceConfig, secs: u64) -> ServiceConfig {
+    ServiceConfig {
+        ready: Some(ReadyOverride {
+            http: None,
+            tcp: false,
+            timeout_s: Some(secs),
+            insecure_tls: None,
+        }),
+        ..service
+    }
+}
+
+type Act<'a> = Box<dyn Fn() -> TestResult + 'a>;
+
+/// Plays the supervisors during the readiness wait: the `n`th action runs at the `n`th
+/// check for a cancel after `commits` services were committed. It never cancels.
+struct Script<'a> {
+    commits: usize,
+    committed: AtomicUsize,
+    polls: AtomicUsize,
+    acts: Vec<Act<'a>>,
+    waiting: Mutex<Vec<(ServiceName, Vec<ServiceName>)>>,
+    log: CallbackLog,
+}
+
+impl<'a> Script<'a> {
+    fn new(commits: usize, acts: Vec<Act<'a>>) -> Self {
+        Self {
+            commits,
+            committed: AtomicUsize::new(0),
+            polls: AtomicUsize::new(0),
+            acts,
+            waiting: Mutex::default(),
+            log: CallbackLog::default(),
+        }
+    }
+
+    fn waiting(&self) -> Vec<(ServiceName, Vec<ServiceName>)> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl UpObserver for Script<'_> {
+    fn planned(&self, _: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn committed(&self, _: &CommittedStep) -> Result<(), AppError> {
+        self.committed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn waiting(&self, service: &ServiceName, waits_for: &[ServiceName]) -> Result<(), AppError> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((service.clone(), waits_for.to_vec()));
+        Ok(())
+    }
+    fn cancelled(&self) -> Result<bool, AppError> {
+        if self.committed.load(Ordering::SeqCst) >= self.commits {
+            let poll = self.polls.fetch_add(1, Ordering::SeqCst);
+            if let Some(act) = self.acts.get(poll) {
+                self.log.record(act);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn options<'a>(script: &'a Script<'a>, wait_on_join: bool) -> UpOptions<'a> {
+    UpOptions {
+        observer: script,
+        wait_on_join,
+    }
+}
+
+/// The supervisor of `id` reports `event`.
+fn reports(deps: &Deps, id: &InstanceId, event: InstanceEvent) -> TestResult {
+    let _lock = deps.lock.project(&project())?;
+    let mut inst = deps
+        .store
+        .instance(id)?
+        .ok_or("the instance is not stored")?;
+    inst.apply(event, deps.clock.now())?;
+    deps.store.put_instance(&inst)?;
+    Ok(())
+}
+
+/// The supervisor of `id` launches the held instance, and its child answers.
+fn releases(deps: &Deps, id: &InstanceId) -> TestResult {
+    {
+        let _lock = deps.lock.project(&project())?;
+        let mut inst = deps
+            .store
+            .instance(id)?
+            .ok_or("the instance is not stored")?;
+        inst.hold = None;
+        inst.child = Some(identity(900));
+        deps.store.put_instance(&inst)?;
+    }
+    reports(
+        deps,
+        id,
+        InstanceEvent::Readiness(ReadinessOutcome::Answered),
+    )
+}
+
+fn api_and_worker(worker_timeout: u64) -> World {
+    world(
+        &[
+            ready_in(ordered("api", 1), 30),
+            ready_in(ordered("worker", 2), worker_timeout),
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn up_does_not_time_out_a_held_instance() -> TestResult {
+    let world = api_and_worker(30);
+    let (deps, clock) = (world.deps(), world.clock().clone());
+    let (api, worker) = (id_of("api"), id_of("worker"));
+    let script = Script::new(
+        2,
+        vec![
+            Box::new(|| {
+                reports(
+                    &deps,
+                    &api,
+                    InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                )
+            }),
+            Box::new(|| {
+                clock.advance(Duration::from_secs(200));
+                Ok(())
+            }),
+            Box::new(|| releases(&deps, &worker)),
+        ],
+    );
+
+    let report = up_with(
+        &deps,
+        &req(MAIN, &["api", "worker"], Mode::Auto),
+        &options(&script, false),
+    )?;
+
+    script.log.check()?;
+    let services: Vec<_> = report.services.iter().map(|s| s.service.clone()).collect();
+    assert_eq!(services, vec![name("api"), name("worker")]);
+    assert_eq!(report.services[0].waited_for, vec![]);
+    assert_eq!(report.services[1].waited_for, vec![name("api")]);
+    assert_eq!(
+        report.services[1].readiness,
+        Some(ReadinessOutcome::Answered)
+    );
+    assert_eq!(hold_of(&world, "worker")?, None);
+    Ok(())
+}
+
+#[test]
+fn the_observer_hears_waiting_once() -> TestResult {
+    let world = world(
+        &[
+            ordered("api", 1),
+            ordered("zed", 1),
+            ready_in(ordered("worker", 2), 30),
+        ],
+        &[],
+    );
+    let deps = world.deps();
+    starting(&world, running(&world, "zed", MAIN, 300)?)?;
+    starting(&world, running(&world, "api", MAIN, 100)?)?;
+    starting(&world, running_variant(&world, "api", MAIN, 200, "test")?)?;
+    let worker = id_of("worker");
+    let script = Script::new(
+        1,
+        vec![
+            Box::new(|| Ok(())),
+            Box::new(|| Ok(())),
+            Box::new(|| releases(&deps, &worker)),
+        ],
+    );
+
+    up_with(
+        &deps,
+        &req(MAIN, &["worker"], Mode::Auto),
+        &options(&script, false),
+    )?;
+
+    script.log.check()?;
+    assert_eq!(script.polls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        script.waiting(),
+        vec![(name("worker"), vec![name("api"), name("zed")])]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_later_service_starts_after_the_earlier_one_failed() -> TestResult {
+    let world = api_and_worker(30);
+    let (deps, clock) = (world.deps(), world.clock().clone());
+    let (api, worker) = (id_of("api"), id_of("worker"));
+    let script = Script::new(
+        2,
+        vec![
+            Box::new(|| {
+                reports(
+                    &deps,
+                    &api,
+                    InstanceEvent::Readiness(ReadinessOutcome::TimedOut),
+                )
+            }),
+            Box::new(|| {
+                clock.advance(Duration::from_secs(200));
+                Ok(())
+            }),
+            Box::new(|| releases(&deps, &worker)),
+        ],
+    );
+
+    let err = expect_err(up_with(
+        &deps,
+        &req(MAIN, &["api", "worker"], Mode::Auto),
+        &options(&script, false),
+    ))?;
+
+    script.log.check()?;
+    let AppError::Readiness {
+        service, outcome, ..
+    } = &err
+    else {
+        return Err(format!("not a readiness error: {err:?}").into());
+    };
+    assert_eq!(*service, name("api"));
+    assert_eq!(*outcome, ReadinessOutcome::TimedOut);
+    let stored = world.stored(&worker)?;
+    assert_eq!(stored.hold, None);
+    assert!(stored.child.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_joined_held_instance_is_waited_for_with_wait_on_join() -> TestResult {
+    let world = api_and_worker(30);
+    let deps = world.deps();
+    let clock = world.clock().clone();
+    let api = starting(&world, running(&world, "api", MAIN, 100)?)?;
+    let mut held = starting(&world, running(&world, "worker", MAIN, 200)?)?;
+    held.child = None;
+    held.child_pgid = None;
+    held.hold = Some(Hold {
+        waits_for: vec![blocker_of(&api)],
+        until: deps.clock.now().plus(Duration::from_secs(1000)),
+    });
+    hold(&world, &mut held, "session-a", HolderKind::Agent)?;
+    let script = Script::new(
+        1,
+        vec![
+            Box::new(|| Ok(())),
+            Box::new(|| {
+                clock.advance(Duration::from_secs(200));
+                Ok(())
+            }),
+            Box::new(|| releases(&deps, &held.id)),
+        ],
+    );
+
+    let report = up_with(
+        &deps,
+        &req(MAIN, &["worker"], Mode::Auto),
+        &options(&script, true),
+    )?;
+
+    script.log.check()?;
+    assert_eq!(report.services[0].action, UpAction::Joined);
+    assert_eq!(report.services[0].waited_for, vec![name("api")]);
+    assert_eq!(script.waiting(), vec![(name("worker"), vec![name("api")])]);
     Ok(())
 }

@@ -281,6 +281,9 @@ impl UpObserver for Board {
         Ok(())
     }
 
+    fn waiting(&self, _service: &ServiceName, _waits_for: &[ServiceName]) -> Result<(), AppError> {
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         Ok(false)
     }

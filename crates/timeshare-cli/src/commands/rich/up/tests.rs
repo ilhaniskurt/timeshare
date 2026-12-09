@@ -35,6 +35,7 @@ fn service(name: &str, action: UpAction, readiness: Option<ReadinessOutcome>) ->
         capabilities: BTreeMap::from([(CapabilityName("upstream".into()), true)]),
         stale: None,
         warnings: Vec::new(),
+        waited_for: Vec::new(),
     })
 }
 

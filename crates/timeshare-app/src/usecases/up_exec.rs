@@ -133,9 +133,9 @@ pub(super) fn execute_plan(
         let announced = snapshot(&ex, &committed)?;
         drop(lock);
         announce_committed(&ex, &announced)?;
-        let outcomes = wait_ready(&ex, &committed)?;
+        let settled = wait_ready(&ex, &committed)?;
         for c in committed {
-            services.push(report(&ex, c, &outcomes)?);
+            services.push(report(&ex, c, &settled)?);
         }
     }
     Ok(UpReport { services })
@@ -712,65 +712,52 @@ fn linger_for(
     }
 }
 
+/// What `wait_ready` found out about each instance.
+#[derive(Default)]
+pub(super) struct Settled {
+    outcomes: BTreeMap<InstanceId, ReadinessOutcome>,
+    /// The services of the blockers at the first poll that saw the instance held.
+    waited_for: BTreeMap<InstanceId, Vec<ServiceName>>,
+    /// When the deadline of an instance began: its first poll with no hold.
+    began: BTreeMap<InstanceId, Timestamp>,
+    /// Instances that were deleted during the wait.
+    gone: BTreeSet<InstanceId>,
+}
+
+/// The services an instance is held for before its first launch, deduplicated and
+/// sorted. `None` when it is not held or is going down.
+fn held_for(inst: &Instance) -> Option<Vec<ServiceName>> {
+    let hold = inst.hold.as_ref()?;
+    if !matches!(
+        inst.state,
+        InstanceState::Starting | InstanceState::Restarting
+    ) {
+        return None;
+    }
+    let services: BTreeSet<ServiceName> =
+        hold.waits_for.iter().map(|b| b.service.clone()).collect();
+    Some(services.into_iter().collect())
+}
+
 /// Polls until every instance with a wait has a readiness outcome or its deadline
-/// (timeout + 5 s) passes. Fails with `Cancelled` on a turn where the observer cancels. Fails on the first `TimedOut` or Exited, in layer order.
+/// (timeout + 5 s) passes. The deadline of an instance counts from the first poll that
+/// sees it with no hold, so a held instance never times out. Fails with `Cancelled` on a
+/// turn where the observer cancels. Fails on the first `TimedOut` or Exited, in layer order.
 /// An instance that is deleted during the wait counts as Exited with no log tail. A joined
 /// instance that is stopping, stopped or crashed with no outcome counts as Exited at once.
-pub(super) fn wait_ready(
-    ex: &Exec<'_>,
-    committed: &[Committed],
-) -> Result<BTreeMap<InstanceId, ReadinessOutcome>, AppError> {
+pub(super) fn wait_ready(ex: &Exec<'_>, committed: &[Committed]) -> Result<Settled, AppError> {
     let deps = ex.deps;
     let begin = deps.clock.now();
-    let mut outcomes = BTreeMap::new();
-    let mut gone = BTreeSet::new();
+    let mut settled = Settled::default();
     loop {
         ex.check_cancelled()?;
         let now = deps.clock.now();
         for c in committed {
-            let Some(wait) = c.wait else { continue };
-            if outcomes.contains_key(&c.instance) {
-                continue;
-            }
-            let Some(inst) = deps.store.instance(&c.instance)? else {
-                gone.insert(c.instance.clone());
-                settle(
-                    ex,
-                    &mut outcomes,
-                    c,
-                    ReadinessOutcome::Exited { code: None },
-                )?;
-                continue;
-            };
-            let settled = inst.readiness.filter(|r| {
-                inst.state == InstanceState::Ready
-                    || matches!(
-                        r,
-                        ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. }
-                    )
-            });
-            // A joined instance that goes down while it settles will not become ready.
-            let went_down = c.action == UpAction::Joined
-                && matches!(
-                    inst.state,
-                    InstanceState::Stopping { .. }
-                        | InstanceState::Stopped { .. }
-                        | InstanceState::Crashed
-                );
-            if let Some(outcome) = settled {
-                settle(ex, &mut outcomes, c, outcome)?;
-            } else if went_down {
-                let outcome = ReadinessOutcome::Exited {
-                    code: inst.exit_code,
-                };
-                settle(ex, &mut outcomes, c, outcome)?;
-            } else if now >= begin.plus(wait + GRACE) {
-                settle(ex, &mut outcomes, c, ReadinessOutcome::TimedOut)?;
-            }
+            poll_one(ex, c, (begin, now), &mut settled)?;
         }
         if committed
             .iter()
-            .all(|c| c.wait.is_none() || outcomes.contains_key(&c.instance))
+            .all(|c| c.wait.is_none() || settled.outcomes.contains_key(&c.instance))
         {
             break;
         }
@@ -778,9 +765,9 @@ pub(super) fn wait_ready(
     }
     for c in committed {
         if let Some(outcome @ (ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. })) =
-            outcomes.get(&c.instance).copied()
+            settled.outcomes.get(&c.instance).copied()
         {
-            let log_tail = if gone.contains(&c.instance) {
+            let log_tail = if settled.gone.contains(&c.instance) {
                 Vec::new()
             } else {
                 deps.logs.tail(&c.instance, LOG_TAIL)?
@@ -792,27 +779,92 @@ pub(super) fn wait_ready(
             });
         }
     }
-    Ok(outcomes)
+    Ok(settled)
+}
+
+/// One turn of the wait for `c`: settles it, or tells the observer that it is held, or
+/// times it out. `begin` and `now` are the start of the wait and the time of this poll.
+fn poll_one(
+    ex: &Exec<'_>,
+    c: &Committed,
+    (begin, now): (Timestamp, Timestamp),
+    settled: &mut Settled,
+) -> Result<(), AppError> {
+    let Some(wait) = c.wait else { return Ok(()) };
+    if settled.outcomes.contains_key(&c.instance) {
+        return Ok(());
+    }
+    let Some(inst) = ex.deps.store.instance(&c.instance)? else {
+        settled.gone.insert(c.instance.clone());
+        return settle(ex, settled, c, ReadinessOutcome::Exited { code: None });
+    };
+    let outcome = inst.readiness.filter(|r| {
+        inst.state == InstanceState::Ready
+            || matches!(
+                r,
+                ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. }
+            )
+    });
+    // A joined instance that goes down while it settles will not become ready.
+    let went_down = c.action == UpAction::Joined
+        && matches!(
+            inst.state,
+            InstanceState::Stopping { .. } | InstanceState::Stopped { .. } | InstanceState::Crashed
+        );
+    if let Some(outcome) = outcome {
+        return settle(ex, settled, c, outcome);
+    }
+    if went_down {
+        let outcome = ReadinessOutcome::Exited {
+            code: inst.exit_code,
+        };
+        return settle(ex, settled, c, outcome);
+    }
+    if let Some(blockers) = held_for(&inst) {
+        if !settled.waited_for.contains_key(&c.instance) {
+            ex.options.observer.waiting(&c.service, &blockers)?;
+            settled.waited_for.insert(c.instance.clone(), blockers);
+        }
+        return Ok(());
+    }
+    let held_before = settled.waited_for.contains_key(&c.instance);
+    let from = *settled
+        .began
+        .entry(c.instance.clone())
+        .or_insert(if held_before { now } else { begin });
+    if now >= from.plus(wait + GRACE) {
+        return settle(ex, settled, c, ReadinessOutcome::TimedOut);
+    }
+    Ok(())
 }
 
 /// Stores the outcome of `c` and tells the observer.
 fn settle(
     ex: &Exec<'_>,
-    outcomes: &mut BTreeMap<InstanceId, ReadinessOutcome>,
+    settled: &mut Settled,
     c: &Committed,
     outcome: ReadinessOutcome,
 ) -> Result<(), AppError> {
-    outcomes.insert(c.instance.clone(), outcome);
+    settled.outcomes.insert(c.instance.clone(), outcome);
     ex.options.observer.ready(&c.service, outcome)
 }
 
 pub(super) fn report(
     ex: &Exec<'_>,
     c: Committed,
-    outcomes: &BTreeMap<InstanceId, ReadinessOutcome>,
+    settled: &Settled,
 ) -> Result<ServiceReport, AppError> {
     let inst = load(ex, &c.instance)?;
-    let readiness = outcomes.get(&c.instance).copied().or(inst.readiness);
+    let readiness = settled
+        .outcomes
+        .get(&c.instance)
+        .copied()
+        .or(inst.readiness);
+    let waited_for = settled
+        .waited_for
+        .get(&c.instance)
+        .cloned()
+        .unwrap_or_default();
     let warnings = match readiness {
         Some(ReadinessOutcome::Listening) => vec![LISTENING_WARNING.to_owned()],
         _ => Vec::new(),
@@ -834,6 +886,7 @@ pub(super) fn report(
         capabilities,
         stale: c.stale,
         warnings,
+        waited_for,
     })
 }
 

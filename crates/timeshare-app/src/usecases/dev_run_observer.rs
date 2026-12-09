@@ -115,6 +115,9 @@ impl UpObserver for RunObserver<'_> {
         }])
     }
 
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         let state = self.state.borrow();
         let (project, id) = (&state.record.project, &state.record.id);

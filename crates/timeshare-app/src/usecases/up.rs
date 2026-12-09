@@ -65,6 +65,9 @@ pub struct ServiceReport {
     pub capabilities: BTreeMap<CapabilityName, bool>,
     pub stale: Option<Vec<String>>,
     pub warnings: Vec<String>,
+    /// The services of the blockers the instance was held for at the first poll that saw
+    /// the hold; empty when it was never held.
+    pub waited_for: Vec<ServiceName>,
 }
 
 /// The outcome of `up`, dependencies first.

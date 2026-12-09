@@ -134,8 +134,8 @@ pub fn restart_with(
     let announced = snapshot(&ex, std::slice::from_ref(&committed))?;
     drop(lock);
     announce_committed(&ex, &announced)?;
-    let outcomes = wait_ready(&ex, std::slice::from_ref(&committed))?;
-    report(&ex, committed, &outcomes)
+    let settled = wait_ready(&ex, std::slice::from_ref(&committed))?;
+    report(&ex, committed, &settled)
 }
 
 /// The config that decides the restart, the project to lock, and the checkout of `cwd`.

@@ -381,6 +381,7 @@ mod tests {
             capabilities: BTreeMap::from([(CapabilityName("upstream".into()), true)]),
             stale: None,
             warnings: Vec::new(),
+            waited_for: Vec::new(),
         }
     }
 
