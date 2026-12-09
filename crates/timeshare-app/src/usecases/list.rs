@@ -320,7 +320,7 @@ impl Rows<'_> {
             } else {
                 BTreeMap::new()
             },
-            uptime: now.since(inst.started_at),
+            uptime: inst.uptime(now),
             instance: inst.clone(),
         };
         (view, warning)

@@ -29,8 +29,8 @@ use timeshare_app::usecases::project_view::{
 use timeshare_domain::claim::Claim;
 use timeshare_domain::dev_run::{DevRunEnd, DevRunRecord};
 use timeshare_domain::event::{Event, EventKind, NewEvent};
-use timeshare_domain::ids::{InstanceId, ProjectId, SessionId};
-use timeshare_domain::instance::{Instance, InstanceState};
+use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName, SessionId};
+use timeshare_domain::instance::{Blocker, Hold, Instance, InstanceState};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{Activity, HolderKind, Liveness, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
@@ -390,6 +390,29 @@ fn uptime_and_linger_are_given() -> TestResult {
     let row = instance_row(&v, "web", MAIN)?;
     assert_eq!(row.uptime, Duration::from_secs(100));
     assert_eq!(row.linger_left, Some(Duration::from_secs(500)));
+    Ok(())
+}
+
+#[test]
+fn a_held_instance_has_no_uptime_yet() -> TestResult {
+    let world = demo(&["web"])?;
+    let mut web = running(&world, "web", MAIN, 1000)?;
+    web.state = InstanceState::Starting;
+    web.readiness = None;
+    web.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: web.generation.clone(),
+            service: ServiceName("api".into()),
+        }],
+        until: Timestamp(9_000_000),
+    });
+    world.store().put_instance(&web)?;
+    world.clock().advance(Duration::from_secs(100));
+
+    let v = view(&world)?;
+
+    assert_eq!(instance_row(&v, "web", MAIN)?.uptime, Duration::ZERO);
     Ok(())
 }
 

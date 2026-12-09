@@ -881,13 +881,22 @@ impl<'a> Supervisor<'a> {
             self.stopped = Some(StoppedFact {
                 at: now,
                 reason,
-                uptime_ms: now.0.saturating_sub(inst.started_at.0),
+                uptime_ms: now.0.saturating_sub(self.up_since(&inst, now).0),
             });
         }
         for kind in stop_events(&inst, reason) {
             emit(self.deps, &inst, None, kind)?;
         }
         Ok(Next::Exit)
+    }
+
+    /// Where the uptime of `inst` counts from: its start, or the end of its hold. An instance
+    /// that is still held never ran, so its uptime is empty.
+    fn up_since(&self, inst: &Instance, now: Timestamp) -> Timestamp {
+        if inst.hold.is_some() {
+            return now;
+        }
+        self.released_at.unwrap_or(inst.started_at)
     }
 
     /// Ends the child group and launches again on the same port, with the stored grants.

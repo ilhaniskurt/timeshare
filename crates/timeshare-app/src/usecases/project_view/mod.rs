@@ -267,7 +267,7 @@ fn instance_row(cx: &Ctx<'_>, inst: &Instance) -> InstanceRow {
         relation,
         started_by,
         holders: rows,
-        uptime: now.since(inst.started_at),
+        uptime: inst.uptime(now),
         linger_left: inst
             .linger_since
             .map(|since| inst.linger.saturating_sub(now.since(since))),

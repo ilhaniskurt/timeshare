@@ -328,6 +328,15 @@ impl Instance {
         ) && self.readiness.is_none()
     }
 
+    /// How long the instance has run, from `started_at`; none while a hold keeps the child
+    /// back.
+    pub fn uptime(&self, now: Timestamp) -> Duration {
+        if self.hold.is_some() {
+            return Duration::ZERO;
+        }
+        now.since(self.started_at)
+    }
+
     /// Drops the readiness of the previous child, before a new child starts.
     pub fn forget_readiness(&mut self) {
         self.readiness = None;
