@@ -13,8 +13,8 @@ use timeshare_app::config::{ReadyOverride, ServiceConfig};
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::store::StateStore;
-use timeshare_app::testing::{CallbackLog, TestResult, World, expect_err};
-use timeshare_app::usecases::up::{UpAction, UpRequest, up, up_with};
+use timeshare_app::testing::{CallbackLog, FakeClock, TestResult, World, expect_err};
+use timeshare_app::usecases::up::{UpAction, UpReport, UpRequest, up, up_with};
 use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver, UpOptions};
 use timeshare_domain::ids::{InstanceId, InstanceKey, ServiceName};
 use timeshare_domain::instance::{
@@ -251,9 +251,8 @@ fn start_order_flag_replaces_the_config_for_one_up() -> TestResult {
 
 #[test]
 fn the_report_keeps_the_order_of_the_plan_whatever_the_commit_order() -> TestResult {
-    let services = |report: timeshare_app::usecases::up::UpReport| -> Vec<_> {
-        report.services.into_iter().map(|s| s.service).collect()
-    };
+    let services =
+        |report: UpReport| -> Vec<_> { report.services.into_iter().map(|s| s.service).collect() };
     let plain = project_world();
     let played = answer(&plain);
     let before = services(up(
@@ -436,18 +435,22 @@ fn reports(deps: &Deps, id: &InstanceId, event: InstanceEvent) -> TestResult {
     Ok(())
 }
 
+/// The supervisor of `id` launches the held instance: no hold, a child, no outcome yet.
+fn launches(deps: &Deps, id: &InstanceId) -> TestResult {
+    let _lock = deps.lock.project(&project())?;
+    let mut inst = deps
+        .store
+        .instance(id)?
+        .ok_or("the instance is not stored")?;
+    inst.hold = None;
+    inst.child = Some(identity(900));
+    deps.store.put_instance(&inst)?;
+    Ok(())
+}
+
 /// The supervisor of `id` launches the held instance, and its child answers.
 fn releases(deps: &Deps, id: &InstanceId) -> TestResult {
-    {
-        let _lock = deps.lock.project(&project())?;
-        let mut inst = deps
-            .store
-            .instance(id)?
-            .ok_or("the instance is not stored")?;
-        inst.hold = None;
-        inst.child = Some(identity(900));
-        deps.store.put_instance(&inst)?;
-    }
+    launches(deps, id)?;
     reports(
         deps,
         id,
@@ -455,10 +458,12 @@ fn releases(deps: &Deps, id: &InstanceId) -> TestResult {
     )
 }
 
-fn api_and_worker(worker_timeout: u64) -> World {
+/// api = 1 and worker = 2 with readiness timeouts in seconds. The hold of the worker lasts
+/// `api_timeout` + 5 s.
+fn api_and_worker(api_timeout: u64, worker_timeout: u64) -> World {
     world(
         &[
-            ready_in(ordered("api", 1), 30),
+            ready_in(ordered("api", 1), api_timeout),
             ready_in(ordered("worker", 2), worker_timeout),
         ],
         &[],
@@ -467,7 +472,7 @@ fn api_and_worker(worker_timeout: u64) -> World {
 
 #[test]
 fn up_does_not_time_out_a_held_instance() -> TestResult {
-    let world = api_and_worker(30);
+    let world = api_and_worker(300, 30);
     let (deps, clock) = (world.deps(), world.clock().clone());
     let (api, worker) = (id_of("api"), id_of("worker"));
     let script = Script::new(
@@ -548,7 +553,7 @@ fn the_observer_hears_waiting_once() -> TestResult {
 
 #[test]
 fn a_later_service_starts_after_the_earlier_one_failed() -> TestResult {
-    let world = api_and_worker(30);
+    let world = api_and_worker(300, 30);
     let (deps, clock) = (world.deps(), world.clock().clone());
     let (api, worker) = (id_of("api"), id_of("worker"));
     let script = Script::new(
@@ -584,15 +589,123 @@ fn a_later_service_starts_after_the_earlier_one_failed() -> TestResult {
     };
     assert_eq!(*service, name("api"));
     assert_eq!(*outcome, ReadinessOutcome::TimedOut);
+    assert_eq!(
+        script.waiting(),
+        vec![(name("worker"), vec![name("api")])],
+        "the worker was held for the api that failed"
+    );
+    assert_eq!(
+        script.polls.load(Ordering::SeqCst),
+        3,
+        "the wait went on until the worker was launched"
+    );
     let stored = world.stored(&worker)?;
     assert_eq!(stored.hold, None);
     assert!(stored.child.is_some());
     Ok(())
 }
 
+/// Checks that `result` is the timeout of the worker, and that the acts did not fail.
+fn worker_timed_out(script: &Script<'_>, result: Result<UpReport, AppError>) -> TestResult {
+    let err = expect_err(result)?;
+    let AppError::Readiness {
+        service, outcome, ..
+    } = &err
+    else {
+        return Err(format!("not a readiness error: {err:?}").into());
+    };
+    assert_eq!(*service, name("worker"));
+    assert_eq!(*outcome, ReadinessOutcome::TimedOut);
+    script.log.check()
+}
+
+fn advances(clock: &FakeClock, secs: u64) -> Act<'_> {
+    Box::new(move || {
+        clock.advance(Duration::from_secs(secs));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_hold_that_outlives_its_limit_times_out_from_the_limit() -> TestResult {
+    // The hold lasts 30 + 5 s and nobody launches the worker (its supervisor died). Its
+    // deadline is `until` + 30 s + 5 s = 70 s after the start.
+    let world = api_and_worker(30, 30);
+    let (deps, clock) = (world.deps(), world.clock().clone());
+    let api = id_of("api");
+    let script = Script::new(
+        2,
+        vec![
+            Box::new(|| {
+                reports(
+                    &deps,
+                    &api,
+                    InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                )
+            }),
+            advances(&clock, 69),
+            Box::new(|| Ok(())),
+            advances(&clock, 2),
+        ],
+    );
+
+    let result = up_with(
+        &deps,
+        &req(MAIN, &["api", "worker"], Mode::Auto),
+        &options(&script, false),
+    );
+
+    worker_timed_out(&script, result)?;
+    assert_eq!(
+        script.polls.load(Ordering::SeqCst),
+        4,
+        "no timeout before the deadline, one after it"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_deadline_of_a_released_instance_counts_from_the_release() -> TestResult {
+    // Launched at the third poll with no answer yet: 35 s from then, not from the start.
+    let world = api_and_worker(300, 30);
+    let (deps, clock) = (world.deps(), world.clock().clone());
+    let (api, worker) = (id_of("api"), id_of("worker"));
+    let script = Script::new(
+        2,
+        vec![
+            Box::new(|| {
+                reports(
+                    &deps,
+                    &api,
+                    InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                )
+            }),
+            advances(&clock, 200),
+            Box::new(|| launches(&deps, &worker)),
+            advances(&clock, 30),
+            Box::new(|| Ok(())),
+            advances(&clock, 6),
+        ],
+    );
+
+    let result = up_with(
+        &deps,
+        &req(MAIN, &["api", "worker"], Mode::Auto),
+        &options(&script, false),
+    );
+
+    worker_timed_out(&script, result)?;
+    assert_eq!(
+        script.polls.load(Ordering::SeqCst),
+        6,
+        "no timeout 30 s after the release, one 36 s after it"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_joined_held_instance_is_waited_for_with_wait_on_join() -> TestResult {
-    let world = api_and_worker(30);
+    let world = api_and_worker(300, 30);
     let deps = world.deps();
     let clock = world.clock().clone();
     let api = starting(&world, running(&world, "api", MAIN, 100)?)?;

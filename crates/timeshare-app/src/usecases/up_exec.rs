@@ -724,24 +724,28 @@ pub(super) struct Settled {
     gone: BTreeSet<InstanceId>,
 }
 
-/// The services an instance is held for before its first launch, deduplicated and
-/// sorted. `None` when it is not held or is going down.
-fn held_for(inst: &Instance) -> Option<Vec<ServiceName>> {
-    let hold = inst.hold.as_ref()?;
-    if !matches!(
-        inst.state,
-        InstanceState::Starting | InstanceState::Restarting
-    ) {
-        return None;
-    }
+/// The hold of an instance that waits for its first launch: only while it is starting or
+/// restarting.
+fn active_hold(inst: &Instance) -> Option<&Hold> {
+    inst.hold.as_ref().filter(|_| {
+        matches!(
+            inst.state,
+            InstanceState::Starting | InstanceState::Restarting
+        )
+    })
+}
+
+/// The services a hold waits for, deduplicated and sorted.
+fn blocker_services(hold: &Hold) -> Vec<ServiceName> {
     let services: BTreeSet<ServiceName> =
         hold.waits_for.iter().map(|b| b.service.clone()).collect();
-    Some(services.into_iter().collect())
+    services.into_iter().collect()
 }
 
 /// Polls until every instance with a wait has a readiness outcome or its deadline
 /// (timeout + 5 s) passes. The deadline of an instance counts from the first poll that
-/// sees it with no hold, so a held instance never times out. Fails with `Cancelled` on a
+/// sees it with no hold, or from `Hold.until` when the hold outlives its limit (its
+/// supervisor would have launched by then); it never times out while `now < until`. Fails with `Cancelled` on a
 /// turn where the observer cancels. Fails on the first `TimedOut` or Exited, in layer order.
 /// An instance that is deleted during the wait counts as Exited with no log tail. A joined
 /// instance that is stopping, stopped or crashed with no outcome counts as Exited at once.
@@ -820,8 +824,10 @@ fn poll_one(
         };
         return settle(ex, settled, c, outcome);
     }
-    if let Some(blockers) = held_for(&inst) {
+    let hold = active_hold(&inst);
+    if let Some(hold) = hold.filter(|h| now < h.until) {
         if !settled.waited_for.contains_key(&c.instance) {
+            let blockers = blocker_services(hold);
             ex.options.observer.waiting(&c.service, &blockers)?;
             settled.waited_for.insert(c.instance.clone(), blockers);
         }
@@ -831,7 +837,11 @@ fn poll_one(
     let from = *settled
         .began
         .entry(c.instance.clone())
-        .or_insert(if held_before { now } else { begin });
+        .or_insert_with(|| match hold {
+            Some(h) => h.until,
+            None if held_before => now,
+            None => begin,
+        });
     if now >= from.plus(wait + GRACE) {
         return settle(ex, settled, c, ReadinessOutcome::TimedOut);
     }

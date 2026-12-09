@@ -28,8 +28,8 @@ pub trait UpObserver {
     fn committed(&self, step: &CommittedStep) -> Result<(), AppError>;
     /// Called once per service, when its readiness is known.
     fn ready(&self, service: &ServiceName, outcome: ReadinessOutcome) -> Result<(), AppError>;
-    /// Called once per service, at the first poll that finds it held for other builds:
-    /// `waits_for` has the services of its blockers, deduplicated, in name order.
+    /// Called once per instance of the wait, at the first poll that finds it held for other
+    /// builds. `waits_for` has the services of its blockers, deduplicated, in name order.
     fn waiting(&self, service: &ServiceName, waits_for: &[ServiceName]) -> Result<(), AppError>;
     /// Whether the caller wants `up` to stop. Checked under the project lock before each
     /// layer is committed, and on each turn of the readiness wait.
