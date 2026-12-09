@@ -73,6 +73,8 @@ pub(super) enum PlannedAction {
         lingering: bool,
         /// The caller already holds the instance.
         already_holding: bool,
+        /// The instance runs without dependencies and this call has them: relaunch it.
+        reconnect: bool,
     },
     RestartCrashed {
         instance: InstanceId,
@@ -88,6 +90,8 @@ pub(super) enum PlannedAction {
         forced_here: bool,
         /// The `--env` pairs of the instance: those of the call for a named service.
         env: BTreeMap<String, String>,
+        /// Started by `up --no-deps`: a missing dependency gets the null address.
+        no_deps: bool,
     },
 }
 
@@ -231,6 +235,11 @@ pub(super) fn plan_up(
     _locked: &LockGuard,
 ) -> Result<UpPlan, AppError> {
     let cfg = &cx.loaded.config;
+    if cx.req.no_deps && cx.req.services.is_empty() {
+        return Err(AppError::Usage(
+            "--no-deps needs the name of a service".into(),
+        ));
+    }
     let requested = requested_services(cfg, &cx.req.services)?;
     check_variant(cx)?;
     if cx.req.variant.is_some() {
@@ -242,7 +251,11 @@ pub(super) fn plan_up(
     let depends: BTreeMap<ServiceName, Vec<ServiceName>> = cfg
         .services
         .iter()
-        .map(|(name, s)| (name.clone(), s.depends_on.clone()))
+        .map(|(name, s)| {
+            let wanted = |dep: &&ServiceName| !cx.req.no_deps || requested.contains(dep);
+            let deps = s.depends_on.iter().filter(wanted).cloned().collect();
+            (name.clone(), deps)
+        })
         .collect();
     let order = dependency_layers(&requested, &depends).map_err(|e| config_error(e.to_string()))?;
     let orders = effective_orders(cfg, &cx.req.start_order, &order, &depends)?;
@@ -453,7 +466,7 @@ fn plan_layers(
             let mode = service_mode(req, requested, &service);
             // The pairs go to the services the call names, not to their dependencies.
             let env = requested.contains(&service).then_some(&req.env);
-            match plan_service(scene, svc, mode, req.variant.as_ref(), env)? {
+            match plan_service(scene, svc, mode, req, env)? {
                 Planned::Action(action) => planned.push(PlannedService { service, action }),
                 Planned::Unresolved(report) => reports.push(report),
             }
@@ -549,9 +562,10 @@ fn plan_service(
     scene: &Scene<'_>,
     svc: &ServiceConfig,
     mode: Mode,
-    variant: Option<&VariantName>,
+    req: &UpRequest,
     env: Option<&BTreeMap<String, String>>,
 ) -> Result<Planned, AppError> {
+    let variant = req.variant.as_ref();
     let deps = scene.deps;
     let cfg = &scene.loaded.config;
     let root = &scene.loaded.checkout.root;
@@ -589,6 +603,7 @@ fn plan_service(
             PlannedAction::Join {
                 lingering: joined.is_some_and(|i| i.linger_since.is_some()),
                 already_holding: joined.is_some_and(|i| i.held_by(&caller)),
+                reconnect: !req.no_deps && joined.is_some_and(|i| !i.missing_deps.is_empty()),
                 instance,
                 despite,
                 stale,
@@ -618,6 +633,7 @@ fn plan_service(
                 grants: BTreeMap::new(),
                 forced_here: mode == Mode::Here && candidates.iter().any(|c| !c.crashed),
                 env: env.clone(),
+                no_deps: req.no_deps,
             }
         }
     };

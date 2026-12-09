@@ -1758,3 +1758,149 @@ fn a_variant_instance_stores_the_hash_of_its_variant_launch_at_each_launch() -> 
     );
     Ok(())
 }
+
+fn web_with_api_env(api_scheme: Option<&str>) -> Vec<ServiceConfig> {
+    let mut web = svc("web");
+    web.depends_on = vec![ServiceName("api".into())];
+    web.env.insert("API".into(), "{services.api.url}".into());
+    let mut api = svc("api");
+    api.scheme = api_scheme.map(str::to_owned);
+    vec![web, api]
+}
+
+/// A `no_deps` instance of web that has not launched yet.
+#[track_caller]
+fn starting_no_deps(world: &World) -> TestResult<Instance> {
+    let mut inst = starting(world, "web")?;
+    inst.no_deps = true;
+    world.store().put_instance(&inst)?;
+    Ok(inst)
+}
+
+#[test]
+fn a_missing_dependency_gets_the_null_address() -> TestResult {
+    let world = world(&web_with_api_env(None), &[]);
+    let inst = starting_no_deps(&world)?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    let launch = &world.spawner().launches()[0].0;
+    assert_eq!(
+        launch.env.get("API"),
+        Some(&"http://localhost:1".to_owned())
+    );
+    let now = world.stored(&inst.id)?;
+    assert_eq!(now.missing_deps, [ServiceName("api".into())]);
+    assert_eq!(now.state, InstanceState::Starting);
+    let lines = world.logs().lines(&inst.id);
+    let notes: Vec<_> = lines
+        .iter()
+        .filter(|l| l.contains("api is not running; web runs without it"))
+        .collect();
+    assert_eq!(
+        notes,
+        ["[timeshare] api is not running; web runs without it"]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_null_address_has_the_scheme_of_the_dependency() -> TestResult {
+    let world = world(&web_with_api_env(Some("https")), &[]);
+    let inst = starting_no_deps(&world)?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    let launch = &world.spawner().launches()[0].0;
+    assert_eq!(
+        launch.env.get("API"),
+        Some(&"https://localhost:1".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_running_dependency_is_used_with_no_deps() -> TestResult {
+    let world = world(&web_with_api_env(None), &[]);
+    let mut api = running(&world, "api", MAIN, 600)?;
+    api.port = 5000;
+    api.url = "http://localhost:5000".into();
+    world.store().put_instance(&api)?;
+    let inst = starting_no_deps(&world)?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    let launch = &world.spawner().launches()[0].0;
+    assert_eq!(
+        launch.env.get("API"),
+        Some(&"http://localhost:5000".to_owned())
+    );
+    let now = world.stored(&inst.id)?;
+    assert_eq!(now.missing_deps, Vec::<ServiceName>::new());
+    assert!(
+        !world
+            .logs()
+            .lines(&inst.id)
+            .iter()
+            .any(|l| l.contains("runs without it"))
+    );
+    Ok(())
+}
+
+#[test]
+fn without_no_deps_a_missing_dependency_still_fails() -> TestResult {
+    let world = world(&web_with_api_env(None), &[]);
+    let inst = starting(&world, "web")?;
+    checked(&world);
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    assert_eq!(world.spawner().launches().len(), 0);
+    let now = world.stored(&inst.id)?;
+    assert_eq!(now.state, InstanceState::Crashed);
+    assert_eq!(now.missing_deps, Vec::<ServiceName>::new());
+    assert!(
+        world
+            .logs()
+            .lines(&inst.id)
+            .iter()
+            .any(|l| l.starts_with("[timeshare] cannot render launch: ")),
+        "{:?}",
+        world.logs().lines(&inst.id)
+    );
+    Ok(())
+}
+
+#[test]
+fn restart_looks_again() -> TestResult {
+    let world = world(&web_with_api_env(None), &[]);
+    let inst = starting_no_deps(&world)?;
+    checked(&world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &inst.id)?;
+    make_ready(&world, &mut sup);
+    assert_eq!(
+        world.stored(&inst.id)?.missing_deps,
+        [ServiceName("api".into())]
+    );
+    {
+        let _lock = deps.lock.project(&inst.key.project)?;
+        let mut api = running(&world, "api", MAIN, 600)?;
+        api.port = 5000;
+        api.url = "http://localhost:5000".into();
+        world.store().put_instance(&api)?;
+        world.store().put_request(&inst.id, &restart(&inst, &[]))?;
+    }
+    assert_eq!(sup.on_request(), Next::Continue);
+
+    let launches = world.spawner().launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(
+        launches[1].0.env.get("API"),
+        Some(&"http://localhost:5000".to_owned())
+    );
+    let now = world.stored(&inst.id)?;
+    assert_eq!(now.missing_deps, Vec::<ServiceName>::new());
+    assert!(now.no_deps);
+    Ok(())
+}

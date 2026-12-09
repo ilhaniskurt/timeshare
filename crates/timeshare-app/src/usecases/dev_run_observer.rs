@@ -63,7 +63,9 @@ const fn verb_of(action: &UpAction) -> DevRunVerb {
     match action {
         UpAction::Joined | UpAction::JoinedDespiteMismatch { .. } => DevRunVerb::Joined,
         UpAction::Started => DevRunVerb::Started,
-        UpAction::RestartedCrashed | UpAction::Restarted => DevRunVerb::Restarted,
+        UpAction::RestartedCrashed | UpAction::Restarted | UpAction::Reconnected => {
+            DevRunVerb::Restarted
+        }
     }
 }
 

@@ -975,9 +975,12 @@ impl<'a> Supervisor<'a> {
             Ok(loaded) => loaded,
             Err(e) => return self.launch_failed(inst, &format!("cannot render launch: {e}")),
         };
-        let rendered = peers(d, &svc, inst)
-            .and_then(|peers| render_launch(d, &cfg, &svc, inst, &peers))
-            .and_then(|(launch, plan)| {
+        let rendered = peers(d, &cfg, &svc, inst)
+            .and_then(|peers| {
+                let (launch, plan) = render_launch(d, &cfg, &svc, inst, &peers.map)?;
+                Ok((launch, plan, peers.missing))
+            })
+            .and_then(|(launch, plan, missing)| {
                 let hash = service_in(
                     &cfg,
                     &svc,
@@ -986,12 +989,18 @@ impl<'a> Supervisor<'a> {
                 )?
                 .0
                 .launch_hash();
-                Ok((launch, plan, input_spec(d, &svc, &cfg.root)?, hash))
+                Ok((launch, plan, input_spec(d, &svc, &cfg.root)?, hash, missing))
             });
-        let (launch, plan, inputs, launch_hash) = match rendered {
+        let (launch, plan, inputs, launch_hash, missing) = match rendered {
             Ok(r) => r,
             Err(e) => return self.launch_failed(inst, &format!("cannot render launch: {e}")),
         };
+        for dep in &missing {
+            self.note(&format!(
+                "{} is not running; {} runs without it",
+                dep.0, svc.name.0
+            ));
+        }
         self.stop_signal = plan.stop_signal;
         let log_offset = match d
             .logs
@@ -1021,6 +1030,7 @@ impl<'a> Supervisor<'a> {
         // The config is read again at every launch, so a restart takes the checkout's
         // config as it is now.
         inst.config_hash = Some(launch_hash);
+        inst.missing_deps = missing;
         let recorded = inst
             .apply(ev, now)
             .map_err(AppError::from)

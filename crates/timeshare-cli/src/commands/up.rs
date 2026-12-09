@@ -54,7 +54,9 @@ impl From<&ServiceReport> for ServiceView {
                 ("joined_despite_mismatch", Some(groups.clone()))
             }
             UpAction::Started => ("started", None),
-            UpAction::RestartedCrashed | UpAction::Restarted => ("restarted", None),
+            UpAction::RestartedCrashed | UpAction::Restarted | UpAction::Reconnected => {
+                ("restarted", None)
+            }
         };
         Self {
             service: r.service.0.clone(),
@@ -382,6 +384,7 @@ mod tests {
             stale: None,
             warnings: Vec::new(),
             waited_for: Vec::new(),
+            without: Vec::new(),
         }
     }
 

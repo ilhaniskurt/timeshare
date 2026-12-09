@@ -107,7 +107,7 @@ const fn action_word(action: &UpAction) -> &'static str {
     match action {
         UpAction::Joined | UpAction::JoinedDespiteMismatch { .. } => "joined",
         UpAction::Started => "started",
-        UpAction::RestartedCrashed | UpAction::Restarted => "restarted",
+        UpAction::RestartedCrashed | UpAction::Restarted | UpAction::Reconnected => "restarted",
     }
 }
 

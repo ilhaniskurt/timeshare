@@ -368,15 +368,21 @@ fn commit_services(
                 instance,
                 despite,
                 stale,
+                reconnect,
                 ..
             } => {
                 new_claim = join(ex, instance, despite.clone())?;
-                let wait = join_wait(ex, instance, svc)?;
-                let action = match despite {
-                    Some(groups) => UpAction::JoinedDespiteMismatch {
-                        groups: groups.clone(),
-                    },
-                    None => UpAction::Joined,
+                let (action, wait) = if *reconnect {
+                    let wait = reconnect_join(ex, instance, svc, requests)?;
+                    (UpAction::Reconnected, Some(wait))
+                } else {
+                    let action = match despite {
+                        Some(groups) => UpAction::JoinedDespiteMismatch {
+                            groups: groups.clone(),
+                        },
+                        None => UpAction::Joined,
+                    };
+                    (action, join_wait(ex, instance, svc)?)
                 };
                 (instance.clone(), action, stale.clone(), wait)
             }
@@ -395,12 +401,14 @@ fn commit_services(
                 caller_fp,
                 grants,
                 env,
+                no_deps,
                 ..
             } => {
                 let with = StartWith {
                     caller_fp,
                     grants,
                     env,
+                    no_deps: *no_deps,
                 };
                 let wait = start(ex, svc, key, &with)?;
                 new_claim = true;
@@ -442,12 +450,40 @@ fn grant_existing(
     let mut inst = load(ex, &t.requester)?;
     let grant = Grant::on(ex.deps.clock.now());
     inst.capabilities.insert(t.cap.clone(), grant);
-    inst.forget_readiness();
-    ex.deps.store.put_instance(&inst)?;
     let kind = EventKind::CapabilityGranted { cap: t.cap.clone() };
-    emit(ex.deps, &inst, Some(ex.actor()), kind)?;
-    requests.queue(&inst, restart_request(ex, &inst, BTreeSet::new()));
     let svc = &ex.loaded.config.services[&t.service];
+    relaunch(ex, &mut inst, svc, Some(kind), requests)
+}
+
+/// Joins an instance that runs without dependencies and relaunches it with them: the
+/// readiness is forgotten, `no_deps` is cleared, and a restart request is queued.
+/// Returns the readiness timeout.
+fn reconnect_join(
+    ex: &Exec<'_>,
+    id: &InstanceId,
+    svc: &ServiceConfig,
+    requests: &mut Requests,
+) -> Result<Duration, AppError> {
+    let mut inst = load(ex, id)?;
+    inst.no_deps = false;
+    relaunch(ex, &mut inst, svc, None, requests)
+}
+
+/// Stores `inst` with its readiness forgotten, emits `event` and queues a restart request
+/// for its supervisor. Returns the readiness timeout.
+fn relaunch(
+    ex: &Exec<'_>,
+    inst: &mut Instance,
+    svc: &ServiceConfig,
+    event: Option<EventKind>,
+    requests: &mut Requests,
+) -> Result<Duration, AppError> {
+    inst.forget_readiness();
+    ex.deps.store.put_instance(inst)?;
+    if let Some(kind) = event {
+        emit(ex.deps, inst, Some(ex.actor()), kind)?;
+    }
+    requests.queue(inst, restart_request(ex, inst, BTreeSet::new()));
     Ok(launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout)
 }
 
@@ -583,6 +619,7 @@ struct StartWith<'a> {
     caller_fp: &'a Fingerprint,
     grants: &'a BTreeMap<CapabilityName, bool>,
     env: &'a BTreeMap<String, String>,
+    no_deps: bool,
 }
 
 /// The hold of a new instance of `key`: it waits for each instance of its checkout that is
@@ -627,6 +664,7 @@ fn start(
         caller_fp,
         grants,
         env,
+        no_deps,
     } = *with;
     let deps = ex.deps;
     let checkout = &ex.loaded.checkout;
@@ -685,7 +723,7 @@ fn start(
         env_overrides: env.clone(),
         variant_origin: VariantOrigin::of(adhoc),
         hold: None,
-        no_deps: false,
+        no_deps,
         missing_deps: Vec::new(),
     };
     inst.hold = hold_for(ex, key, now)?;
@@ -1004,6 +1042,7 @@ pub(super) fn report(
         stale: c.stale,
         warnings,
         waited_for,
+        without: inst.missing_deps,
     })
 }
 

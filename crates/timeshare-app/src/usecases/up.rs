@@ -48,6 +48,8 @@ pub enum UpAction {
     RestartedCrashed,
     /// Restarted in place by `restart`.
     Restarted,
+    /// Joined, and relaunched to give it the dependencies it ran without.
+    Reconnected,
 }
 
 /// The outcome for one service.
@@ -68,6 +70,8 @@ pub struct ServiceReport {
     /// The services of the blockers the instance was held for at the first poll that saw
     /// the hold; empty when it was never held.
     pub waited_for: Vec<ServiceName>,
+    /// The dependencies the instance runs without (`Instance.missing_deps`).
+    pub without: Vec<ServiceName>,
 }
 
 /// The outcome of `up`, dependencies first.
