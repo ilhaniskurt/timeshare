@@ -14,12 +14,24 @@ use timeshare_domain::ids::{InstanceId, InstanceKey};
 use timeshare_domain::instance::{Blocker, Hold, Instance, InstanceState};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
-use timeshare_domain::time::Timestamp;
 
 fn ordered(service: &str, order: u16) -> ServiceConfig {
     ServiceConfig {
         start_order: Some(order),
         ..svc(service)
+    }
+}
+
+/// api = 1 with a readiness timeout of `secs`.
+fn api_ready_in(secs: u64) -> ServiceConfig {
+    ServiceConfig {
+        ready: Some(ReadyOverride {
+            http: None,
+            tcp: false,
+            timeout_s: Some(secs),
+            insecure_tls: None,
+        }),
+        ..ordered("api", 1)
     }
 }
 
@@ -43,6 +55,7 @@ fn id_of(service: &str) -> InstanceId {
     id_in(service, MAIN)
 }
 
+#[track_caller]
 fn hold_of(world: &World, service: &str) -> TestResult<Option<Hold>> {
     Ok(world.stored(&id_of(service))?.hold)
 }
@@ -177,16 +190,7 @@ fn an_instance_of_a_service_that_left_the_config_holds_nobody() -> TestResult {
 
 #[test]
 fn hold_until_is_the_blockers_timeout_plus_grace() -> TestResult {
-    let api = ServiceConfig {
-        ready: Some(ReadyOverride {
-            http: None,
-            tcp: false,
-            timeout_s: Some(60),
-            insecure_tls: None,
-        }),
-        ..ordered("api", 1)
-    };
-    let world = world(&[api, ordered("worker", 2)], &[]);
+    let world = world(&[api_ready_in(60), ordered("worker", 2)], &[]);
     starting(&world, running(&world, "api", MAIN, 100)?)?;
     let played = answer(&world);
     let now = world.deps().clock.now();
@@ -200,8 +204,8 @@ fn hold_until_is_the_blockers_timeout_plus_grace() -> TestResult {
 
 #[test]
 fn a_blocker_that_is_held_itself_extends_the_wait_from_its_own_until() -> TestResult {
-    let world = project_world();
-    let own_until = Timestamp(1_000_000);
+    let world = world(&[api_ready_in(60), ordered("worker", 2)], &[]);
+    let own_until = world.deps().clock.now().plus(Duration::from_secs(100));
     let api = Instance {
         hold: Some(Hold {
             waits_for: Vec::new(),
@@ -215,7 +219,7 @@ fn a_blocker_that_is_held_itself_extends_the_wait_from_its_own_until() -> TestRe
     up(&world.deps(), &req(MAIN, &["worker"], Mode::Auto))?;
 
     let held = hold_of(&world, "worker")?.ok_or("worker has no hold")?;
-    assert!(held.until > own_until, "{held:?}");
+    assert_eq!(held.until, own_until.plus(Duration::from_secs(65)));
     played.check()
 }
 
@@ -259,6 +263,34 @@ fn the_report_keeps_the_order_of_the_plan_whatever_the_commit_order() -> TestRes
     let after = services(up(&flagged.deps(), &request)?);
 
     assert_eq!(after, before);
+    played.check()
+}
+
+#[test]
+fn services_commit_by_number_and_those_with_no_number_commit_first() -> TestResult {
+    let world = project_world();
+    let played = answer(&world);
+    up(
+        &world.deps(),
+        &req(MAIN, &["worker", "api", "docs"], Mode::Auto),
+    )?;
+    assert_eq!(
+        world.spawner().supervisors(),
+        vec![id_of("docs"), id_of("api"), id_of("worker")]
+    );
+    played.check()?;
+
+    let flagged = project_world();
+    let played = answer(&flagged);
+    let request = UpRequest {
+        start_order: [(name("worker"), 0)].into(),
+        ..req(MAIN, &["api", "worker", "docs"], Mode::Auto)
+    };
+    up(&flagged.deps(), &request)?;
+    assert_eq!(
+        flagged.spawner().supervisors(),
+        vec![id_of("docs"), id_of("worker"), id_of("api")]
+    );
     played.check()
 }
 
