@@ -995,18 +995,19 @@ impl<'a> Supervisor<'a> {
             Ok(r) => r,
             Err(e) => return self.launch_failed(inst, &format!("cannot render launch: {e}")),
         };
+        self.stop_signal = plan.stop_signal;
+        if let Err(e) = d.logs.rotate_if_large(&self.id) {
+            return self.launch_failed(inst, &format!("cannot open the log: {e}"));
+        }
+        // After the rotation, so that it stays in this launch's part of the log, and before
+        // the offset, so that the readiness patterns do not scan it.
         for dep in &missing {
             self.note(&format!(
                 "{} is not running; {} runs without it",
                 dep.0, svc.name.0
             ));
         }
-        self.stop_signal = plan.stop_signal;
-        let log_offset = match d
-            .logs
-            .rotate_if_large(&self.id)
-            .and_then(|()| d.logs.end_offset(&self.id))
-        {
+        let log_offset = match d.logs.end_offset(&self.id) {
             Ok(offset) => offset,
             Err(e) => return self.launch_failed(inst, &format!("cannot open the log: {e}")),
         };
@@ -1065,6 +1066,7 @@ impl<'a> Supervisor<'a> {
     /// Marks the instance Crashed. A log line that cannot be written does not stop that.
     fn launch_failed(&mut self, inst: &mut Instance, why: &str) -> Result<(), AppError> {
         self.note(why);
+        inst.missing_deps.clear();
         self.crash(inst, None)
     }
 

@@ -1850,7 +1850,10 @@ fn a_running_dependency_is_used_with_no_deps() -> TestResult {
 #[test]
 fn without_no_deps_a_missing_dependency_still_fails() -> TestResult {
     let world = world(&web_with_api_env(None), &[]);
-    let inst = starting(&world, "web")?;
+    let mut inst = starting(&world, "web")?;
+    // Left by an earlier launch that ran without api.
+    inst.missing_deps = vec![ServiceName("api".into())];
+    world.store().put_instance(&inst)?;
     checked(&world);
     let deps = world.deps();
     let _sup = Supervisor::boot(&deps, &inst.id)?;

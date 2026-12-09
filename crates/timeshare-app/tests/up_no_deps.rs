@@ -12,7 +12,7 @@ use timeshare_app::testing::{PlayedSupervisor, TestResult, World, expect_err};
 use timeshare_app::usecases::up::{UpAction, UpRequest, up, up_with};
 use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver, UpOptions};
 use timeshare_domain::ids::{InstanceId, InstanceKey, ServiceName};
-use timeshare_domain::instance::{Instance, InstanceEvent, ReadinessOutcome};
+use timeshare_domain::instance::{Instance, InstanceEvent, InstanceState, ReadinessOutcome};
 use timeshare_domain::resolution::Mode;
 
 fn id_of(service: &str) -> InstanceId {
@@ -131,6 +131,10 @@ fn up_with_deps_reconnects_a_service_that_runs_without_them() -> TestResult {
             (name("web"), UpAction::Reconnected)
         ]
     );
+    assert_eq!(
+        report.services[1].readiness,
+        Some(ReadinessOutcome::Answered)
+    );
     let supervisor = observer
         .played
         .lock()
@@ -176,5 +180,59 @@ fn a_no_deps_join_changes_nothing() -> TestResult {
     assert_eq!(after.missing_deps, before.missing_deps);
     assert_eq!(after.generation, before.generation);
     assert_eq!(world.store().take_request(&before.id)?, None);
+    played.check()
+}
+
+/// web crashed: `missing_deps` as the supervisor left them, `no_deps` as given.
+#[track_caller]
+fn crashed_web(world: &World, no_deps: bool) -> TestResult<Instance> {
+    let mut web = running(world, "web", MAIN, 700)?;
+    web.state = InstanceState::Crashed;
+    web.readiness = Some(ReadinessOutcome::Exited { code: Some(1) });
+    web.no_deps = no_deps;
+    world.store().put_instance(&web)?;
+    Ok(web)
+}
+
+#[test]
+fn up_no_deps_restarts_a_crashed_instance_without_dependencies() -> TestResult {
+    let world = world(&[web_needing_api(), svc("api")], &[]);
+    let web = crashed_web(&world, false)?;
+    let supervisor = world.restart_on_request(
+        &web,
+        vec![
+            InstanceEvent::RestartRequested,
+            InstanceEvent::Readiness(ReadinessOutcome::Answered),
+        ],
+    );
+
+    let report = up(&world.deps(), &no_deps(&["web"]))?;
+
+    supervisor.join()?;
+    assert_eq!(report.services[0].action, UpAction::RestartedCrashed);
+    assert!(world.stored(&web.id)?.no_deps);
+    assert_eq!(world.store().instance(&id_of("api"))?, None);
+    Ok(())
+}
+
+#[test]
+fn a_plain_up_restarts_a_crashed_no_deps_instance_with_dependencies() -> TestResult {
+    let world = world(&[web_needing_api(), svc("api")], &[]);
+    let web = crashed_web(&world, true)?;
+    let played = answer(&world);
+    let observer = PlayWeb {
+        world: &world,
+        web: web.clone(),
+        played: Mutex::new(None),
+    };
+    let options = UpOptions {
+        observer: &observer,
+        wait_on_join: false,
+    };
+
+    let report = up_with(&world.deps(), &req(MAIN, &["web"], Mode::Auto), &options)?;
+
+    assert_eq!(report.services[1].action, UpAction::RestartedCrashed);
+    assert!(!world.stored(&web.id)?.no_deps);
     played.check()
 }

@@ -386,8 +386,8 @@ fn commit_services(
                 };
                 (instance.clone(), action, stale.clone(), wait)
             }
-            PlannedAction::RestartCrashed { instance } => {
-                new_claim = restart_crashed(ex, instance, requests)?;
+            PlannedAction::RestartCrashed { instance, no_deps } => {
+                new_claim = restart_crashed(ex, instance, *no_deps, requests)?;
                 let wait = launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout;
                 (
                     instance.clone(),
@@ -599,9 +599,11 @@ fn join_wait(
 fn restart_crashed(
     ex: &Exec<'_>,
     id: &InstanceId,
+    no_deps: bool,
     requests: &mut Requests,
 ) -> Result<bool, AppError> {
     let mut inst = load(ex, id)?;
+    inst.no_deps = no_deps;
     let added = add_claim(ex, &mut inst, None)?;
     // The old outcome must not count as the restart's readiness.
     inst.forget_readiness();

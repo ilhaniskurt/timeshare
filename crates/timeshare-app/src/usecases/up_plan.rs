@@ -78,6 +78,8 @@ pub(super) enum PlannedAction {
     },
     RestartCrashed {
         instance: InstanceId,
+        /// The flag of this call: the relaunch follows it, in both directions.
+        no_deps: bool,
     },
     Start {
         key: InstanceKey,
@@ -99,9 +101,8 @@ impl PlannedService {
     /// The instance the caller will hold for this service.
     pub(super) fn target(&self) -> InstanceId {
         match &self.action {
-            PlannedAction::Join { instance, .. } | PlannedAction::RestartCrashed { instance } => {
-                instance.clone()
-            }
+            PlannedAction::Join { instance, .. }
+            | PlannedAction::RestartCrashed { instance, .. } => instance.clone(),
             PlannedAction::Start { key, .. } => key.id(),
         }
     }
@@ -592,7 +593,10 @@ fn plan_service(
         .collect::<Result<Vec<_>, _>>()?;
     let action = match resolve(&svc.name, mode, root, &candidates) {
         Resolution::Unresolved(report) => return Ok(Planned::Unresolved(report)),
-        Resolution::RestartCrashed { instance } => PlannedAction::RestartCrashed { instance },
+        Resolution::RestartCrashed { instance } => PlannedAction::RestartCrashed {
+            instance,
+            no_deps: req.no_deps,
+        },
         Resolution::Join { instance, despite } => {
             let stale = candidates
                 .iter()
@@ -1133,7 +1137,7 @@ mod tests {
                 instance: instance.clone(),
                 despite: despite.clone(),
             },
-            PlannedAction::RestartCrashed { instance } => Resolution::RestartCrashed {
+            PlannedAction::RestartCrashed { instance, .. } => Resolution::RestartCrashed {
                 instance: instance.clone(),
             },
             PlannedAction::Start { .. } => Resolution::StartHere,
