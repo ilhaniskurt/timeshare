@@ -17,6 +17,7 @@ fn not_ready(log: &[&str]) -> AppError {
         service: ServiceName("api".into()),
         outcome: ReadinessOutcome::TimedOut,
         log_tail: log.iter().map(|l| (*l).to_owned()).collect(),
+        released: Vec::new(),
     }
 }
 

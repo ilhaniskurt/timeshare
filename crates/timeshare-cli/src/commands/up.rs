@@ -460,6 +460,7 @@ mod tests {
             service: ServiceName("api".into()),
             outcome: ReadinessOutcome::TimedOut,
             log_tail: vec!["\x1b[31mboom\x1b[0m".into()],
+            released: Vec::new(),
         };
         assert_eq!(
             up_error_text(&e),
@@ -472,6 +473,7 @@ mod tests {
             service: ServiceName("api".into()),
             outcome: ReadinessOutcome::Exited { code: Some(1) },
             log_tail: Vec::new(),
+            released: Vec::new(),
         };
         assert_eq!(
             up_error_text(&exited),

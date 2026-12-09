@@ -1,13 +1,14 @@
 //! Execution for `up`: commits each layer under the project lock, then waits for it.
 
-use crate::config::{ServiceConfig, Variant};
+use crate::config::{ProjectConfig, ServiceConfig, Variant};
 use crate::deps::{Deps, Settings};
-use crate::error::AppError;
+use crate::error::{AppError, Released};
 use crate::ports::config::LoadedConfig;
 use crate::ports::lock::LockGuard;
+use crate::ports::session::CallerIdentity;
 use crate::ports::store::SupervisorRequest;
-use crate::usecases::caller::emit;
-use crate::usecases::claims_view::holder_lines;
+use crate::usecases::caller::{drop_claim, emit};
+use crate::usecases::claims_view::{has_live_holder, holder_lines};
 use crate::usecases::launch::{allocate_port, launch_plan, service_in};
 use crate::usecases::requests::Requests;
 use crate::usecases::up::{ServiceReport, UpAction, UpReport};
@@ -75,6 +76,8 @@ pub(super) struct Committed {
     /// Started or restarted: wait this long for readiness. None for a join, unless it
     /// waits for an instance that is still starting.
     pub(super) wait: Option<Duration>,
+    /// This run added the caller's claim to the instance (it did not hold it before).
+    pub(super) new_claim: bool,
 }
 
 /// Runs `plan` layer by layer. `guard` is the project lock taken for planning; it covers
@@ -112,6 +115,7 @@ pub(super) fn execute_plan(
     let mut first = Some((first_layer, first_takes, plan.global_evictions));
     let mut guard = Some(guard);
     let mut services = Vec::new();
+    let mut claimed: Vec<(ServiceName, InstanceId)> = Vec::new();
     announce_plan(cx, &order)?;
     for layer in order {
         let lock = match guard.take() {
@@ -129,11 +133,27 @@ pub(super) fn execute_plan(
         };
         record_resolved(&ex, caller.kind, &planned);
         let committed = commit_layer(&ex, &planned, &takes, &global)?;
+        let added = committed.iter().filter(|c| c.new_claim);
+        claimed.extend(added.map(|c| (c.service.clone(), c.instance.clone())));
         record_takes(ex.deps, &ex.project, gained_takes(&takes));
         let announced = snapshot(&ex, &committed)?;
         drop(lock);
         announce_committed(&ex, &announced)?;
-        let settled = wait_ready(&ex, &committed)?;
+        let settled = wait_settled(&ex, &committed)?;
+        if let Some(err) = first_failure(&ex, &committed, &settled)? {
+            let up = services
+                .iter()
+                .map(|s: &ServiceReport| s.service.clone())
+                .chain(
+                    committed
+                        .iter()
+                        .filter(|c| !failed(&settled, c))
+                        .map(|c| c.service.clone()),
+                )
+                .collect();
+            let keep = kept_services(&ex.loaded.config, &plan.requested, &up);
+            return Err(release_unneeded(&ex, caller, &keep, &claimed, err));
+        }
         for c in committed {
             services.push(report(&ex, c, &settled)?);
         }
@@ -342,6 +362,7 @@ fn commit_services(
     by_order.sort_by_key(|p| ex.orders.get(&p.service));
     for p in by_order {
         let svc = &ex.loaded.config.services[&p.service];
+        let new_claim;
         let (instance, action, stale, wait) = match &p.action {
             PlannedAction::Join {
                 instance,
@@ -349,7 +370,7 @@ fn commit_services(
                 stale,
                 ..
             } => {
-                join(ex, instance, despite.clone())?;
+                new_claim = join(ex, instance, despite.clone())?;
                 let wait = join_wait(ex, instance, svc)?;
                 let action = match despite {
                     Some(groups) => UpAction::JoinedDespiteMismatch {
@@ -360,7 +381,7 @@ fn commit_services(
                 (instance.clone(), action, stale.clone(), wait)
             }
             PlannedAction::RestartCrashed { instance } => {
-                restart_crashed(ex, instance, requests)?;
+                new_claim = restart_crashed(ex, instance, requests)?;
                 let wait = launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout;
                 (
                     instance.clone(),
@@ -382,6 +403,7 @@ fn commit_services(
                     env,
                 };
                 let wait = start(ex, svc, key, &with)?;
+                new_claim = true;
                 (key.id(), UpAction::Started, None, Some(wait))
             }
         };
@@ -391,6 +413,7 @@ fn commit_services(
             action,
             stale,
             wait,
+            new_claim,
         });
     }
     // The report keeps the order of the plan, whatever the order of the commits was.
@@ -479,13 +502,13 @@ fn add_claim(
     Ok(true)
 }
 
-/// Adds the caller's claim to `id`. With telemetry on, a new claim on a ready instance
-/// stores the group's RSS, and every new claim records `Joined`.
+/// Adds the caller's claim to `id` and returns whether it is new. With telemetry on, a new
+/// claim on a ready instance stores the group's RSS, and every new claim records `Joined`.
 pub(super) fn join(
     ex: &Exec<'_>,
     id: &InstanceId,
     despite: Option<Vec<String>>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let mut inst = load(ex, id)?;
     let added = add_claim(ex, &mut inst, despite)?;
     let telemetry = ex.deps.telemetry.as_ref().filter(|_| added);
@@ -508,7 +531,7 @@ pub(super) fn join(
         };
         t.record(ex.deps.clock.now(), Some(&ex.project), &fact);
     }
-    Ok(())
+    Ok(added)
 }
 
 /// How long a join waits for the joined instance: only with `wait_on_join`, and only
@@ -541,7 +564,7 @@ fn restart_crashed(
     ex: &Exec<'_>,
     id: &InstanceId,
     requests: &mut Requests,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let mut inst = load(ex, id)?;
     let added = add_claim(ex, &mut inst, None)?;
     // The old outcome must not count as the restart's readiness.
@@ -551,7 +574,7 @@ fn restart_crashed(
         emit(ex.deps, &inst, Some(ex.actor()), EventKind::HolderJoined)?;
     }
     requests.queue(&inst, restart_request(ex, &inst, BTreeSet::new()));
-    Ok(())
+    Ok(added)
 }
 
 /// What the plan decided for a start, besides the key of the instance.
@@ -742,14 +765,23 @@ fn blocker_services(hold: &Hold) -> Vec<ServiceName> {
     services.into_iter().collect()
 }
 
+/// [`wait_settled`], then the first failure in layer order as an error.
+pub(super) fn wait_ready(ex: &Exec<'_>, committed: &[Committed]) -> Result<Settled, AppError> {
+    let settled = wait_settled(ex, committed)?;
+    match first_failure(ex, committed, &settled)? {
+        Some(err) => Err(err),
+        None => Ok(settled),
+    }
+}
+
 /// Polls until every instance with a wait has a readiness outcome or its deadline
 /// (timeout + 5 s) passes. The deadline of an instance counts from the first poll that
 /// sees it with no hold, or from `Hold.until` when the hold outlives its limit (its
 /// supervisor would have launched by then); it never times out while `now < until`. Fails with `Cancelled` on a
-/// turn where the observer cancels. Fails on the first `TimedOut` or Exited, in layer order.
+/// turn where the observer cancels. A `TimedOut` or Exited outcome is no error here.
 /// An instance that is deleted during the wait counts as Exited with no log tail. A joined
 /// instance that is stopping, stopped or crashed with no outcome counts as Exited at once.
-pub(super) fn wait_ready(ex: &Exec<'_>, committed: &[Committed]) -> Result<Settled, AppError> {
+fn wait_settled(ex: &Exec<'_>, committed: &[Committed]) -> Result<Settled, AppError> {
     let deps = ex.deps;
     let begin = deps.clock.now();
     let mut settled = Settled::default();
@@ -767,23 +799,98 @@ pub(super) fn wait_ready(ex: &Exec<'_>, committed: &[Committed]) -> Result<Settl
         }
         deps.clock.sleep(POLL);
     }
-    for c in committed {
-        if let Some(outcome @ (ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. })) =
-            settled.outcomes.get(&c.instance).copied()
-        {
-            let log_tail = if settled.gone.contains(&c.instance) {
-                Vec::new()
-            } else {
-                deps.logs.tail(&c.instance, LOG_TAIL)?
-            };
-            return Err(AppError::Readiness {
-                service: c.service.clone(),
-                outcome,
-                log_tail,
-            });
+    Ok(settled)
+}
+
+/// Whether `c` settled as `TimedOut` or Exited.
+fn failed(settled: &Settled, c: &Committed) -> bool {
+    matches!(
+        settled.outcomes.get(&c.instance),
+        Some(ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. })
+    )
+}
+
+/// The first service of `committed`, in layer order, that did not come up, as the error.
+fn first_failure(
+    ex: &Exec<'_>,
+    committed: &[Committed],
+    settled: &Settled,
+) -> Result<Option<AppError>, AppError> {
+    for c in committed.iter().filter(|c| failed(settled, c)) {
+        let Some(outcome) = settled.outcomes.get(&c.instance).copied() else {
+            continue;
+        };
+        let log_tail = if settled.gone.contains(&c.instance) {
+            Vec::new()
+        } else {
+            ex.deps.logs.tail(&c.instance, LOG_TAIL)?
+        };
+        return Ok(Some(AppError::Readiness {
+            service: c.service.clone(),
+            outcome,
+            log_tail,
+            released: Vec::new(),
+        }));
+    }
+    Ok(None)
+}
+
+/// The services whose claim a failed run keeps: the named ones, and what a named service
+/// that came up (`up`) needs, directly or through other services.
+fn kept_services(
+    config: &ProjectConfig,
+    requested: &[ServiceName],
+    up: &BTreeSet<ServiceName>,
+) -> BTreeSet<ServiceName> {
+    let mut keep: BTreeSet<ServiceName> = requested.iter().cloned().collect();
+    let mut open: Vec<&ServiceName> = requested.iter().filter(|s| up.contains(*s)).collect();
+    while let Some(name) = open.pop() {
+        for dep in config.services.get(name).iter().flat_map(|s| &s.depends_on) {
+            if keep.insert(dep.clone()) {
+                open.push(dep);
+            }
         }
     }
-    Ok(settled)
+    keep
+}
+
+/// Removes the caller's claim from each service in `claimed` that is not in `keep`, and
+/// lists them in `err`, which is returned. The instances keep running.
+///
+/// This is best effort: the readiness failure is the error of the call, so a lock or store
+/// failure here only leaves a claim in place, as the call did before.
+fn release_unneeded(
+    ex: &Exec<'_>,
+    caller: &CallerIdentity,
+    keep: &BTreeSet<ServiceName>,
+    claimed: &[(ServiceName, InstanceId)],
+    mut err: AppError,
+) -> AppError {
+    let AppError::Readiness { released, .. } = &mut err else {
+        return err;
+    };
+    let Ok(_lock) = ex.deps.lock.project(&ex.project) else {
+        return err;
+    };
+    let now = ex.deps.clock.now();
+    for (service, id) in claimed {
+        if keep.contains(service) {
+            continue;
+        }
+        let Ok(Some(mut inst)) = ex.deps.store.instance(id) else {
+            continue;
+        };
+        if !matches!(drop_claim(ex.deps, caller, &mut inst, now), Ok(true)) {
+            continue;
+        }
+        let stops_at = (!has_live_holder(ex.deps, &inst, now)).then(|| now.plus(inst.linger));
+        released.push(Released {
+            service: service.clone(),
+            instance: id.clone(),
+            stops_at,
+        });
+    }
+    err
 }
 
 /// One turn of the wait for `c`: settles it, or tells the observer that it is held, or

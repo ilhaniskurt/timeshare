@@ -9,6 +9,8 @@ use crate::ports::process::{SignalError, SpawnError};
 use crate::ports::session::IdentityError;
 use crate::ports::store::StoreError;
 use crate::runtime::RuntimeError;
+use crate::usecases::events::clock_text;
+use serde::Serialize;
 use std::fmt;
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::capacity::{CapacityRefusal, CapacityScope};
@@ -17,6 +19,29 @@ use timeshare_domain::ids::{
 };
 use timeshare_domain::instance::{ReadinessOutcome, TransitionError};
 use timeshare_domain::resolution::MismatchReport;
+use timeshare_domain::time::Timestamp;
+
+/// A dependency whose claim a failed `up` removed again. The instance keeps running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Released {
+    pub service: ServiceName,
+    pub instance: InstanceId,
+    /// When the instance stops if no session joins it; `None` while another session holds it.
+    pub stops_at: Option<Timestamp>,
+}
+
+impl Released {
+    fn line(&self) -> String {
+        match self.stops_at {
+            Some(at) => format!(
+                "{} stays up until {} unless a session joins it",
+                self.service.0,
+                clock_text(at)
+            ),
+            None => format!("{} stays up: other sessions hold it", self.service.0),
+        }
+    }
+}
 
 /// Why a use case failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,10 +69,13 @@ pub enum AppError {
         refusal: TakeRefusal,
     },
     Forbidden(String),
+    /// `released` are the dependencies that this `up` added only for the services that did
+    /// not come up, and whose claim it removed again.
     Readiness {
         service: ServiceName,
         outcome: ReadinessOutcome,
         log_tail: Vec<String>,
+        released: Vec<Released>,
     },
     NoIdentity(String),
     /// A `dev` command in an agent session; `instead` is the `timeshare` command that an
@@ -307,13 +335,21 @@ impl fmt::Display for AppError {
                 }
             },
             Self::Readiness {
-                service, outcome, ..
-            } => write!(
-                f,
-                "{} did not become ready: {}",
-                service.0,
-                outcome_text(*outcome)
-            ),
+                service,
+                outcome,
+                released,
+                ..
+            } => {
+                write!(
+                    f,
+                    "{} did not become ready: {}",
+                    service.0,
+                    outcome_text(*outcome)
+                )?;
+                released
+                    .iter()
+                    .try_for_each(|r| write!(f, "\n{}", r.line()))
+            }
             Self::AgentSession { instead } => write!(
                 f,
                 "this command is for humans; in an agent session use `timeshare {instead}`"
@@ -460,6 +496,7 @@ mod tests {
                     service: svc(),
                     outcome: ReadinessOutcome::TimedOut,
                     log_tail: Vec::new(),
+                    released: Vec::new(),
                 },
                 14,
                 "readiness_failed",
@@ -646,10 +683,35 @@ mod tests {
             service: svc(),
             outcome: ReadinessOutcome::Exited { code: Some(3) },
             log_tail: Vec::new(),
+            released: Vec::new(),
         };
         assert_eq!(
             err.to_string(),
             "web did not become ready: exited with code 3"
+        );
+    }
+
+    #[test]
+    fn readiness_message_has_a_line_for_each_released_dependency() {
+        let released = |service: &str, stops_at| Released {
+            service: ServiceName(service.into()),
+            instance: InstanceId(format!("demo.{service}.0")),
+            stops_at,
+        };
+        let err = AppError::Readiness {
+            service: svc(),
+            outcome: ReadinessOutcome::TimedOut,
+            log_tail: Vec::new(),
+            released: vec![
+                released("api", Some(Timestamp((13 * 60 + 5) * 60_000))),
+                released("db", None),
+            ],
+        };
+        assert_eq!(
+            err.to_string(),
+            "web did not become ready: timed out\n\
+             api stays up until 13:05 UTC unless a session joins it\n\
+             db stays up: other sessions hold it"
         );
     }
 

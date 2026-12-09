@@ -207,6 +207,7 @@ pub(super) fn readiness_end(service: &str, tail: usize) -> DevRunEnd {
         service: svc(service),
         outcome: ReadinessOutcome::TimedOut,
         log_tail: (0..tail).map(|i| format!("tail {i}")).collect(),
+        released: Vec::new(),
     })
 }
 

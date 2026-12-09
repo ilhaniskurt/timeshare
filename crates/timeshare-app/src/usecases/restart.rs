@@ -354,5 +354,6 @@ fn commit(
         action: UpAction::Restarted,
         stale: None,
         wait: Some(launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout),
+        new_claim: false,
     })
 }

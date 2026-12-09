@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use timeshare_app::config::{ProjectConfig, ServiceConfig};
 use timeshare_app::deps::Deps;
-use timeshare_app::error::AppError;
+use timeshare_app::error::{AppError, Released};
 use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{
     CallbackLog, FakeLock, FakeSessions, PlayedSupervisor, TestResult, World, expect_err,
@@ -562,6 +562,7 @@ fn readiness_timeout_returns_exit_14_with_tail() -> TestResult {
             service: name("web"),
             outcome: ReadinessOutcome::TimedOut,
             log_tail: tail,
+            released: Vec::new(),
         }
     );
     assert_eq!(err.exit_code(), 14);
@@ -832,6 +833,7 @@ fn instance_deleted_during_wait_is_exited() -> TestResult {
             service: name("web"),
             outcome: ReadinessOutcome::Exited { code: None },
             log_tail: Vec::new(),
+            released: Vec::new(),
         }
     );
     played.check()
@@ -1660,6 +1662,11 @@ fn wait_on_join_fails_when_the_joined_service_crashes() -> TestResult {
             service: name("api"),
             outcome: ReadinessOutcome::Exited { code: Some(2) },
             log_tail: Vec::new(),
+            released: vec![Released {
+                service: name("api"),
+                instance: api.id.clone(),
+                stops_at: None,
+            }],
         }
     );
     assert_eq!(world.store().pending_request(&api.id), None);
@@ -1863,6 +1870,7 @@ fn an_instance_deleted_between_commit_and_wait_is_exited() -> TestResult {
             service: name("web"),
             outcome: ReadinessOutcome::Exited { code: None },
             log_tail: Vec::new(),
+            released: Vec::new(),
         }
     );
     Ok(())
@@ -1964,6 +1972,11 @@ fn a_joined_starting_instance_that_already_timed_out_ends_the_wait_at_once() -> 
             service: name("api"),
             outcome: ReadinessOutcome::TimedOut,
             log_tail: Vec::new(),
+            released: vec![Released {
+                service: name("api"),
+                instance: api.id,
+                stops_at: None,
+            }],
         }
     );
     assert_eq!(world.deps().clock.now(), begin, "no poll turn slept");
