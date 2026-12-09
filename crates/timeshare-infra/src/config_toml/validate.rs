@@ -17,12 +17,12 @@ use timeshare_domain::resolution::Mode;
 use toml::Value;
 
 use super::Res;
-use super::checks::{Checker, check_cycles, check_ports};
+use super::checks::{Checker, check_cycles, check_ports, check_start_order};
 use super::node::{Fields, Node};
 use super::source::Cx;
 
 /// Service keys that timeshare owns. Every other key belongs to the runtime.
-pub(crate) const COMMON_SERVICE_KEYS: [&str; 16] = [
+pub(crate) const COMMON_SERVICE_KEYS: [&str; 17] = [
     "runtime",
     "enabled",
     "preferred_port",
@@ -39,6 +39,7 @@ pub(crate) const COMMON_SERVICE_KEYS: [&str; 16] = [
     "inputs",
     "respect_gitignore",
     "input_groups",
+    "start_order",
 ];
 
 pub(crate) const TOP_KEYS: [&str; 5] = ["name", "capabilities", "services", "profiles", "variants"];
@@ -110,6 +111,7 @@ pub(super) fn build(
     }
 
     check_cycles(cx, &services)?;
+    check_start_order(cx, &services)?;
     check_ports(cx, &services)?;
 
     let mut profiles = BTreeMap::new();
@@ -338,6 +340,9 @@ fn parse_service(
     }
     if let Some(n) = fields.get("depends_on") {
         svc.depends_on = service_list(&n, known)?;
+    }
+    if let Some(n) = fields.get("start_order") {
+        svc.start_order = Some(n.start_order()?);
     }
     let check = Checker::new(&svc.depends_on);
     if let Some(n) = fields.get("without") {

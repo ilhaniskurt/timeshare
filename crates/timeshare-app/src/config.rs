@@ -43,6 +43,9 @@ pub struct ServiceConfig {
     pub capabilities: Vec<CapabilityName>,
     pub without: BTreeMap<CapabilityName, Toggle>,
     pub depends_on: Vec<ServiceName>,
+    /// Launch rank among the services of one checkout: a lower number starts first. Not part
+    /// of `launch_hash`.
+    pub start_order: Option<u16>,
     pub env: BTreeMap<String, String>,
     pub args: Vec<String>,
     pub scheme: Option<String>,
@@ -70,6 +73,7 @@ impl ServiceConfig {
             capabilities: Vec::new(),
             without: BTreeMap::new(),
             depends_on: Vec::new(),
+            start_order: None,
             env: BTreeMap::new(),
             args: Vec::new(),
             scheme: None,
@@ -271,6 +275,14 @@ mod tests {
             change(&mut s);
             assert_ne!(s.launch_hash(), base.launch_hash(), "{s:?}");
         }
+    }
+
+    #[test]
+    fn launch_hash_ignores_start_order() {
+        let base = ServiceConfig::new("web", "npm");
+        let mut ordered = base.clone();
+        ordered.start_order = Some(3);
+        assert_eq!(ordered.launch_hash(), base.launch_hash());
     }
 
     #[test]

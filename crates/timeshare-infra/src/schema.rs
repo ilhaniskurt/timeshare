@@ -125,6 +125,7 @@ fn common_properties() -> Map<String, Value> {
         "capabilities": strings,
         "without": {"$ref": "#/$defs/without"},
         "depends_on": strings,
+        "start_order": {"type": "integer", "minimum": 0, "maximum": 65535, "description": "Launch rank within one checkout: a service with a lower number starts first and equal numbers start together. A service must not have a lower number than a service it depends on (when both have one)."},
         "env": {"type": "object", "additionalProperties": {"type": "string"}},
         "args": strings,
         "scheme": {"enum": ["http", "https"]},

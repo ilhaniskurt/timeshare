@@ -489,6 +489,65 @@ fn rejects_dependency_cycle() -> TestResult {
 }
 
 #[test]
+fn start_order_is_read() -> TestResult {
+    let config = load_text(&with_api("start_order = 2"))?.map_err(|e| e.to_string())?;
+    assert_eq!(
+        config.services.get(&svc("api")).ok_or("api")?.start_order,
+        Some(2)
+    );
+    let config = load_text(&with_api(""))?.map_err(|e| e.to_string())?;
+    assert_eq!(
+        config.services.get(&svc("api")).ok_or("api")?.start_order,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn start_order_rejects_bad_values() -> TestResult {
+    for value in ["-1", "65536", "\"2\"", "1.5"] {
+        let err = err_of(&with_api(&format!("start_order = {value}")))?;
+        assert_eq!(
+            err.key.as_deref(),
+            Some("services.api.start_order"),
+            "{value}: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn start_order_that_contradicts_depends_on_is_an_error() -> TestResult {
+    let text = |web: u16| {
+        format!(
+            "{BASE}start_order = 2\n[services.web]\nruntime = \"command\"\ncmd = [\"web\"]\n\
+             depends_on = [\"api\"]\nstart_order = {web}\n"
+        )
+    };
+    let err = err_of(&text(1))?;
+    assert_eq!(
+        err.key.as_deref(),
+        Some("services.web.start_order"),
+        "{err}"
+    );
+    assert!(
+        err.message.contains("web") && err.message.contains("api"),
+        "{err}"
+    );
+    load_text(&text(2))?.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn a_variant_cannot_set_start_order() -> TestResult {
+    assert_rejected(
+        &with_variants("[variants.x.services.api]\nstart_order = 1"),
+        "variants.x.services.api.start_order",
+        "unknown key (valid keys: env, args, env_file)",
+    )
+}
+
+#[test]
 fn rejects_undeclared_capabilities() -> TestResult {
     assert_rejected(
         &with_api("capabilities = [\"ghost\"]"),

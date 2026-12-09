@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use timeshare_app::config::ServiceConfig;
 use timeshare_domain::ids::ServiceName;
 use timeshare_domain::resolution::dependency_layers;
+use timeshare_domain::start_order::order_conflict;
 use timeshare_domain::template::{TemplateVars, referenced_services, render};
 
 use super::Res;
@@ -63,6 +64,30 @@ pub(super) fn check_cycles(cx: &Cx, services: &BTreeMap<ServiceName, ServiceConf
             e.to_string(),
         )
     })
+}
+
+pub(super) fn check_start_order(
+    cx: &Cx,
+    services: &BTreeMap<ServiceName, ServiceConfig>,
+) -> Res<()> {
+    let orders = services
+        .iter()
+        .filter_map(|(k, s)| s.start_order.map(|o| (k.clone(), o)))
+        .collect();
+    let deps = services
+        .iter()
+        .map(|(k, s)| (k.clone(), s.depends_on.clone()))
+        .collect();
+    match order_conflict(&orders, &deps) {
+        None => Ok(()),
+        Some((dependent, dependency)) => Err(cx.error(
+            &["services".into(), dependent.0.clone(), "start_order".into()],
+            format!(
+                "{} starts before {}, which it depends on; give {} a start_order of at most {}'s",
+                dependent.0, dependency.0, dependency.0, dependent.0
+            ),
+        )),
+    }
 }
 
 pub(super) fn check_ports(cx: &Cx, services: &BTreeMap<ServiceName, ServiceConfig>) -> Res<()> {
