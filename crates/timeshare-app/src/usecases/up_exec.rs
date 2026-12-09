@@ -620,6 +620,9 @@ fn start(
         cold_cpu_ms: None,
         env_overrides: env.clone(),
         variant_origin: VariantOrigin::of(adhoc),
+        hold: None,
+        no_deps: false,
+        missing_deps: Vec::new(),
     };
     add_claim(ex, &mut inst, None)?;
     deps.store.put_instance(&inst)?;

@@ -1,7 +1,7 @@
 use crate::capability::Grant;
 use crate::claim::Claim;
 use crate::fingerprint::{Fingerprint, ReloadMode};
-use crate::ids::{CapabilityName, Generation, InstanceId, InstanceKey};
+use crate::ids::{CapabilityName, Generation, InstanceId, InstanceKey, ServiceName};
 use crate::process::ProcessIdentity;
 use crate::session::SessionKey;
 use crate::time::Timestamp;
@@ -123,6 +123,10 @@ impl fmt::Display for TransitionError {
 impl std::error::Error for TransitionError {}
 
 /// One running (or recently run) service process group and its bookkeeping.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a stored record: each flag is one separate fact that old state files already hold"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
     pub key: InstanceKey,
@@ -179,6 +183,40 @@ pub struct Instance {
     /// config, also when the config gets a variant of that name later.
     #[serde(default, skip_serializing_if = "VariantOrigin::is_config")]
     pub variant_origin: VariantOrigin,
+    /// Set while the instance waits for other builds before its first launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<Hold>,
+    /// The `up` that started this instance had `--no-deps`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_deps: bool,
+    /// Dependencies that `--no-deps` left out and that were not running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_deps: Vec<ServiceName>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// An instance that another one waits for, as it was at the commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub instance: InstanceId,
+    pub generation: Generation,
+    /// For display only.
+    pub service: ServiceName,
+}
+
+/// The wait of an instance that has not launched yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    pub waits_for: Vec<Blocker>,
+    /// The supervisor launches at this time at the latest.
+    pub until: Timestamp,
 }
 
 /// Whether the variant of an instance is in the config.
@@ -273,6 +311,14 @@ impl Instance {
         self.holders.iter().any(|c| &c.session == session)
     }
 
+    /// Starting or Restarting with no readiness outcome.
+    pub const fn is_building(&self) -> bool {
+        matches!(
+            self.state,
+            InstanceState::Starting | InstanceState::Restarting
+        ) && self.readiness.is_none()
+    }
+
     /// Drops the readiness of the previous child, before a new child starts.
     pub fn forget_readiness(&mut self) {
         self.readiness = None;
@@ -288,7 +334,7 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{ProjectId, ServiceName};
+    use crate::ids::ProjectId;
     use crate::session::SessionKey;
     use crate::testing::{TestResult, expect_err};
 
@@ -795,6 +841,70 @@ mod tests {
         assert_eq!(read.starter_label.as_deref(), Some("a"));
         assert_eq!(read, set);
         Ok(())
+    }
+
+    #[test]
+    fn old_instance_json_loads_without_the_new_fields() -> TestResult {
+        let read: Instance = serde_json::from_str(OLD_INSTANCE)?;
+        assert_eq!(read.hold, None);
+        assert!(!read.no_deps);
+        assert_eq!(read.missing_deps, Vec::<ServiceName>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn new_fields_are_left_out_when_empty() -> TestResult {
+        let json = serde_json::to_value(Instance::sample())?;
+        for key in ["hold", "no_deps", "missing_deps"] {
+            assert!(json.get(key).is_none(), "{key} is written: {json}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn new_fields_round_trip_when_set() -> TestResult {
+        let set = Instance {
+            hold: Some(Hold {
+                waits_for: vec![Blocker {
+                    instance: InstanceId("app.api.0.0".into()),
+                    generation: Generation("g1".into()),
+                    service: ServiceName("api".into()),
+                }],
+                until: Timestamp(9),
+            }),
+            no_deps: true,
+            missing_deps: vec![ServiceName("db".into())],
+            ..Instance::sample()
+        };
+        let read: Instance = serde_json::from_value(serde_json::to_value(&set)?)?;
+        assert_eq!(read, set);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_starting_or_restarting_instance_without_readiness_is_building() {
+        let settled = Some(ReadinessOutcome::TimedOut);
+        for (state, readiness, building) in [
+            (InstanceState::Starting, None, true),
+            (InstanceState::Restarting, None, true),
+            (InstanceState::Starting, settled, false),
+            (InstanceState::Restarting, settled, false),
+            (InstanceState::Ready, None, false),
+            (InstanceState::Crashed, None, false),
+            (
+                InstanceState::Stopping {
+                    reason: StopReason::Requested,
+                },
+                None,
+                false,
+            ),
+        ] {
+            let inst = Instance {
+                readiness,
+                ..in_state(state)
+            };
+            assert_eq!(inst.is_building(), building, "{state:?} {readiness:?}");
+        }
     }
 
     #[test]

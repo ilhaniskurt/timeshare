@@ -175,6 +175,7 @@ fn run_row(view: &ProjectView, run: &RunRow) -> Row {
             let step = match latest.get(service) {
                 None => "queued",
                 Some(DevRunStep::Planned { .. }) => "planned",
+                Some(DevRunStep::Waiting { .. }) => "waiting",
                 Some(DevRunStep::Committed { .. }) => "starting",
                 Some(DevRunStep::Ready { .. }) => "ready",
             };

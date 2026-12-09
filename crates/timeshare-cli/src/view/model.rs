@@ -732,7 +732,7 @@ fn failed_service(record: &DevRunRecord, failure: &DevRunFailure) -> Option<Serv
                 outcome,
                 ReadinessOutcome::Answered | ReadinessOutcome::Listening
             ),
-            Some(DevRunStep::Planned { .. }) | None => false,
+            Some(DevRunStep::Planned { .. } | DevRunStep::Waiting { .. }) | None => false,
         })
         .cloned()
 }

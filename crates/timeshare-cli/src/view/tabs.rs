@@ -521,7 +521,7 @@ fn from_runs<'a, 'v>(
         DevRunStep::Committed { instance, .. } | DevRunStep::Ready { instance, .. } => live
             .iter()
             .find(|l| l.id() == instance && l.service() == service),
-        DevRunStep::Planned { .. } => None,
+        DevRunStep::Planned { .. } | DevRunStep::Waiting { .. } => None,
     }
 }
 

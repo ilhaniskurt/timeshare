@@ -91,6 +91,9 @@ pub fn instance(key: InstanceKey, now: Timestamp) -> Instance {
         cold_cpu_ms: None,
         env_overrides: BTreeMap::new(),
         variant_origin: VariantOrigin::Config,
+        hold: None,
+        no_deps: false,
+        missing_deps: Vec::new(),
     }
 }
 

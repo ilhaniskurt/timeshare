@@ -355,6 +355,7 @@ fn drive(
 const fn step_word(step: &DevRunStep) -> &'static str {
     match step {
         DevRunStep::Planned { .. } => "planned",
+        DevRunStep::Waiting { .. } => "waiting",
         DevRunStep::Committed { .. } => "committed",
         DevRunStep::Ready { .. } => "ready",
     }

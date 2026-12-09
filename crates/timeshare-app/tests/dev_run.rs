@@ -94,6 +94,7 @@ fn step_words(record: &DevRunRecord) -> Vec<(String, &'static str)> {
         .map(|line| {
             let word = match line.step {
                 DevRunStep::Planned { .. } => "planned",
+                DevRunStep::Waiting { .. } => "waiting",
                 DevRunStep::Committed { .. } => "committed",
                 DevRunStep::Ready { .. } => "ready",
             };
@@ -619,7 +620,9 @@ fn reattach_reuses_the_claim() -> TestResult {
                 assert_eq!(started_by.as_deref(), Some("you@pts/0"));
                 Some(*verb)
             }
-            DevRunStep::Planned { .. } | DevRunStep::Ready { .. } => None,
+            DevRunStep::Planned { .. } | DevRunStep::Waiting { .. } | DevRunStep::Ready { .. } => {
+                None
+            }
         })
         .collect();
     assert_eq!(verbs, vec![DevRunVerb::Joined]);

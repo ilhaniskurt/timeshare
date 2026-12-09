@@ -17,6 +17,7 @@ pub mod process;
 pub mod resolution;
 pub mod session;
 pub mod shell;
+pub mod start_order;
 pub mod telemetry;
 pub mod template;
 #[cfg(any(test, feature = "testing"))]

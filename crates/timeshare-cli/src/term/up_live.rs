@@ -184,7 +184,7 @@ impl Board {
     pub(crate) fn apply(&self, line: &DevRunLine, now: Instant) {
         let service = line.service.0.as_str();
         match &line.step {
-            DevRunStep::Planned { waits_for } => {
+            DevRunStep::Planned { waits_for } | DevRunStep::Waiting { waits_for } => {
                 let waits = waits_for.iter().map(|s| s.0.clone()).collect();
                 self.plan(&[(service.to_owned(), waits)]);
             }

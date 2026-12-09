@@ -20,7 +20,7 @@ fn line_in(line: &DevRunLine, names: usize, urls: usize) -> Option<String> {
     let service = &line.service.0;
     let (text, warning) = match &line.step {
         DevRunStep::Planned { waits_for } if waits_for.is_empty() => return None,
-        DevRunStep::Planned { waits_for } => {
+        DevRunStep::Planned { waits_for } | DevRunStep::Waiting { waits_for } => {
             let each: Vec<&str> = waits_for.iter().map(|s| s.0.as_str()).collect();
             (format!("waits for {}", each.join(", ")), None)
         }
@@ -136,7 +136,9 @@ pub(crate) fn run_view(record: &DevRunRecord) -> RunView {
                 action: verb.as_str(),
                 started_by: started_by.clone(),
             }),
-            DevRunStep::Planned { .. } | DevRunStep::Ready { .. } => None,
+            DevRunStep::Planned { .. } | DevRunStep::Waiting { .. } | DevRunStep::Ready { .. } => {
+                None
+            }
         })
         .collect();
     RunView {
