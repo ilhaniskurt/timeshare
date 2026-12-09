@@ -365,6 +365,33 @@ fn a_running_launch_says_where_each_service_is() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_held_service_of_a_launch_says_waiting_after_it_was_committed() -> TestResult {
+    let mut v = spec_view();
+    let api = id_of(&v.worktrees[0].instances[0]);
+    let waiting = timeshare_domain::dev_run::DevRunLine {
+        service: svc("db"),
+        step: DevRunStep::Waiting {
+            waits_for: vec![svc("api")],
+        },
+    };
+    v.runs = vec![run(
+        HERE,
+        &["api", "db"],
+        RunState::Running,
+        vec![plan("db"), committed("db", &api), waiting],
+    )];
+    let model = model_of(v, (124, 40));
+    let shot = render(&model, 124, 40)?;
+    let row = shot.row(body_row(&shot, "running")?);
+    assert!(row.contains("db waiting"), "{row}");
+    assert!(
+        !row.contains("db planned") && !row.contains("db starting"),
+        "{row}"
+    );
+    Ok(())
+}
+
 fn ready_step(service: &str, id: &InstanceId) -> timeshare_domain::dev_run::DevRunLine {
     timeshare_domain::dev_run::DevRunLine {
         service: svc(service),

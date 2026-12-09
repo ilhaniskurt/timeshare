@@ -280,3 +280,70 @@ fn a_variant_instance_shows_its_variant_beside_the_service() {
     );
     assert!(!plain.contains("testdb"), "{plain}");
 }
+
+#[test]
+fn a_service_without_a_dependency_has_it_dim_after_its_name_and_a_reconnect_is_reconnected() {
+    let mut view = service(
+        "api",
+        UpAction::Reconnected { despite: None },
+        Some(ReadinessOutcome::Answered),
+    );
+    view.without = vec!["db".into(), "cache".into()];
+    for width in WIDTHS {
+        let out = text(std::slice::from_ref(&view), width);
+        assert!(out.contains("api (without db, cache)"), "{width}: {out}");
+        assert_fits(&out, width);
+    }
+    let first = text(std::slice::from_ref(&view), 100);
+    let first = first.lines().next().unwrap_or_default();
+    assert!(first.contains("reconnected"), "{first}");
+    assert!(!first.contains("restarted"), "{first}");
+    let plain = text(
+        &[service(
+            "api",
+            UpAction::Joined,
+            Some(ReadinessOutcome::Answered),
+        )],
+        100,
+    );
+    assert!(!plain.contains("without"), "{plain}");
+}
+
+#[test]
+fn the_without_part_is_dim_and_the_name_is_not() {
+    let mut view = service("api", UpAction::Started, Some(ReadinessOutcome::Answered));
+    view.without = vec!["db".into()];
+    let line = service_name(&view);
+    let colored = Look {
+        rich: true,
+        color: true,
+        width: 80,
+    };
+    let out = line.render(&colored);
+    let dim = "\x1b[2m";
+    assert!(out.contains(&format!("{dim} (without db)")), "{out:?}");
+    assert!(!out.contains(&format!("{dim}api")), "{out:?}");
+}
+
+#[test]
+fn a_reconnect_despite_a_mismatch_says_reconnected_and_the_groups_in_a_warning_row() {
+    let view = service(
+        "api",
+        UpAction::Reconnected {
+            despite: Some(vec!["deps".into()]),
+        },
+        Some(ReadinessOutcome::Answered),
+    );
+    let out = text(std::slice::from_ref(&view), 100);
+    let rows: Vec<&str> = out.lines().collect();
+    assert!(
+        rows[0].contains("reconnected") && rows[0].starts_with("  ! api"),
+        "{out}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("! reconnected despite mismatch (deps)")),
+        "{out}"
+    );
+    assert!(!out.contains("joined"), "{out}");
+}

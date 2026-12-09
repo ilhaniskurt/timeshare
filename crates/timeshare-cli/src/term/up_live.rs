@@ -133,7 +133,12 @@ impl Board {
 
     /// Whether `service` shows a hold.
     fn held(&self, service: &str) -> bool {
-        locked(&self.state).row(service).waiting_for.is_some()
+        let state = locked(&self.state);
+        state
+            .rows
+            .iter()
+            .find(|r| r.service == service)
+            .is_some_and(|r| r.waiting_for.is_some())
     }
 
     /// The hold of `service` is over: its instance launched.

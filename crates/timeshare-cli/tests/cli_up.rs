@@ -756,7 +756,12 @@ fn up_no_deps_without_a_name_is_a_usage_error() -> TestResult {
     let out = world.run("sess-ab12", &["up", "--no-deps"])?;
 
     assert_eq!(out.status.code(), Some(2), "{}", support::show(&out));
-    assert!(support::show(&out).contains("--no-deps"));
+    let shown = support::show(&out);
+    assert!(
+        shown.contains("--no-deps needs the name of a service"),
+        "{shown}"
+    );
+    assert!(!shown.contains("unexpected argument"), "{shown}");
     assert_eq!(world.instances()?, Vec::new());
     Ok(())
 }
@@ -765,12 +770,16 @@ fn up_no_deps_without_a_name_is_a_usage_error() -> TestResult {
 fn up_start_order_for_an_unknown_service_is_a_usage_error() -> TestResult {
     let world = World::new()?;
 
-    let unknown = world.run("sess-ab12", &["up", "api", "--start-order", "nope=1"])?;
-    let malformed = world.run("sess-ab12", &["up", "api", "--start-order", "api"])?;
-
-    for out in [unknown, malformed] {
-        assert_eq!(out.status.code(), Some(2), "{}", support::show(&out));
-        assert!(support::show(&out).contains("--start-order"));
+    for (value, message) in [
+        ("nope=1", "which is not a service of this run"),
+        ("api", "a --start-order value is SERVICE=N"),
+    ] {
+        let out = world.run("sess-ab12", &["up", "api", "--start-order", value])?;
+        let shown = support::show(&out);
+        assert_eq!(out.status.code(), Some(2), "{shown}");
+        assert!(shown.contains("--start-order"), "{shown}");
+        assert!(shown.contains(message), "{shown}");
+        assert!(!shown.contains("unexpected argument"), "{shown}");
     }
     assert_eq!(world.instances()?, Vec::new());
     Ok(())
