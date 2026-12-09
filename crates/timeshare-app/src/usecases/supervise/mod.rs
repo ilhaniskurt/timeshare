@@ -80,6 +80,8 @@ pub struct Supervisor<'a> {
     stopped: Option<StoppedFact>,
     /// The stored instance has a hold, so no child exists yet.
     held: bool,
+    /// The log lines of the release are written.
+    release_noted: bool,
     /// When the hold ended, for the cold start of a launch that follows it.
     released_at: Option<Timestamp>,
 }
@@ -159,6 +161,7 @@ impl<'a> Supervisor<'a> {
             exit_usage: None,
             stopped: None,
             held: false,
+            release_noted: false,
             released_at: None,
         };
         let (_guard, mut inst) = sup.lock_own()?.ok_or_else(gone)?;
@@ -731,10 +734,14 @@ impl<'a> Supervisor<'a> {
         let Some((guard, mut inst)) = self.lock_own()? else {
             return Ok(self.abandon());
         };
-        if !matches!(
-            inst.state,
-            InstanceState::Starting | InstanceState::Ready | InstanceState::Crashed
-        ) {
+        // A held instance may be Restarting: it has no child, and its linger still counts.
+        let held_restart = inst.state == InstanceState::Restarting && inst.hold.is_some();
+        if !held_restart
+            && !matches!(
+                inst.state,
+                InstanceState::Starting | InstanceState::Ready | InstanceState::Crashed
+            )
+        {
             return Ok(Next::Continue);
         }
         let holders = holders(self.deps, &inst, now);
@@ -818,22 +825,23 @@ impl<'a> Supervisor<'a> {
         if !open.is_empty() && !limit {
             return Ok(Next::Continue);
         }
-        let line = if !open.is_empty() {
-            let secs = now.since(inst.started_at).as_secs();
-            Some(format!(
-                "started after waiting {secs} s for {}",
-                open.join(", ")
-            ))
-        } else if !failed.is_empty() {
-            Some(format!(
-                "started after {} failed to become ready",
-                failed.join(", ")
-            ))
-        } else {
-            None
-        };
-        if let Some(line) = line {
-            self.note(&line);
+        // A release that failed before it stored anything is tried again; its lines
+        // are written once.
+        if !self.release_noted {
+            self.release_noted = true;
+            if !failed.is_empty() {
+                self.note(&format!(
+                    "started after {} failed to become ready",
+                    failed.join(", ")
+                ));
+            }
+            if !open.is_empty() {
+                let secs = now.since(inst.started_at).as_secs();
+                self.note(&format!(
+                    "started after waiting {secs} s for {}",
+                    open.join(", ")
+                ));
+            }
         }
         self.released_at = Some(now);
         inst.hold = None;

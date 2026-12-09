@@ -12,7 +12,7 @@ use timeshare_app::ports::logs::LogSink;
 use timeshare_app::ports::port_probe::ListenerInfo;
 use timeshare_app::ports::process::ExitInfo;
 use timeshare_app::ports::readiness::ProbeOnce;
-use timeshare_app::ports::store::{StateStore, SupervisorRequest};
+use timeshare_app::ports::store::{StateStore, StoreError, SupervisorRequest};
 use timeshare_app::testing::{TestResult, World};
 use timeshare_app::usecases::supervise::{Next, Supervisor};
 use timeshare_domain::event::EventKind;
@@ -599,5 +599,108 @@ fn a_child_exit_while_held_changes_nothing() -> TestResult {
     assert_eq!(now.state, InstanceState::Starting);
     assert_eq!(now.hold, worker.hold);
     assert_eq!(world.event_kinds(&worker.id).len(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_and_an_open_blocker_at_the_limit_are_both_named() -> TestResult {
+    let world = world(&[svc("api"), svc("db"), svc("worker")], &[]);
+    let api = building(&world, "api", 600)?;
+    let db = building(&world, "db", 700)?;
+    let worker = held(&world, "worker", &[&api, &db], Duration::from_secs(60))?;
+    let until = world.stored(&worker.id)?.hold.ok_or("no hold")?.until;
+    checked(&world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &worker.id)?;
+    settle_blocker(
+        &world,
+        &db,
+        InstanceState::Starting,
+        Some(ReadinessOutcome::TimedOut),
+    )?;
+
+    world.clock().set(until);
+    assert_eq!(sup.poll_readiness(), Next::Continue);
+
+    assert_eq!(world.spawner().launches().len(), 1);
+    assert_eq!(
+        started_after_lines(&world, &worker),
+        [
+            "[timeshare] started after db failed to become ready",
+            "[timeshare] started after waiting 60 s for api",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn linger_end_while_held_and_restarting_stops_it() -> TestResult {
+    let world = two_services();
+    let api = building(&world, "api", 600)?;
+    let worker = held(&world, "worker", &[&api], Duration::from_hours(2))?;
+    let mut restarting = world.stored(&worker.id)?;
+    restarting.apply(InstanceEvent::RestartRequested, world.deps().clock.now())?;
+    world.store().put_instance(&restarting)?;
+    checked(&world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &worker.id)?;
+
+    world.clock().advance(TICK);
+    assert_eq!(sup.on_tick(), Next::Continue);
+    let since = deps.clock.now();
+    let lingering = world.stored(&worker.id)?;
+    assert_eq!(lingering.linger_since, Some(since));
+    assert_eq!(lingering.state, InstanceState::Restarting);
+
+    world.clock().set(since.plus(LINGER));
+    assert_eq!(sup.on_tick(), Next::Exit);
+
+    assert!(world.store().instance(&worker.id)?.is_none());
+    assert_eq!(
+        world.event_kinds(&worker.id).last(),
+        Some(&EventKind::Stopped {
+            reason: StopReason::LingerEnded
+        })
+    );
+    assert_eq!(world.spawner().launches().len(), 0);
+    no_signal(&world);
+    Ok(())
+}
+
+#[test]
+fn a_launch_failure_at_the_release_crashes_once() -> TestResult {
+    let world = two_services();
+    let api = building(&world, "api", 600)?;
+    let worker = held(&world, "worker", &[&api], Duration::from_secs(60))?;
+    checked(&world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &worker.id)?;
+    world
+        .logs()
+        .fail_next_rotation(StoreError::Io("disk".into()));
+    ready(&world, &api)?;
+
+    assert_eq!(sup.poll_readiness(), Next::Continue);
+
+    assert_eq!(world.spawner().launches().len(), 0);
+    let now = world.stored(&worker.id)?;
+    assert_eq!(now.state, InstanceState::Crashed);
+    assert_eq!(now.hold, None);
+    assert_eq!(
+        world.event_kinds(&worker.id).last(),
+        Some(&EventKind::Crashed { code: None })
+    );
+
+    assert_eq!(sup.poll_readiness(), Next::Continue);
+    assert_eq!(world.spawner().launches().len(), 0, "no second attempt");
+    assert_eq!(world.stored(&worker.id)?.state, InstanceState::Crashed);
+    assert_eq!(
+        world
+            .event_kinds(&worker.id)
+            .iter()
+            .filter(|k| matches!(k, EventKind::Crashed { .. }))
+            .count(),
+        1
+    );
     Ok(())
 }
