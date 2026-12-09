@@ -12,8 +12,10 @@ use timeshare_app::usecases::project_view::{
 use timeshare_domain::capability::Grant;
 use timeshare_domain::dev_run::{DevRunEnd, DevRunFailure, DevRunLine, DevRunStep};
 use timeshare_domain::ids::CapabilityName;
-use timeshare_domain::instance::InstanceState;
+use timeshare_domain::ids::InstanceId;
+use timeshare_domain::instance::{Blocker, Hold, InstanceState};
 use timeshare_domain::session::{HolderKind, Liveness};
+use timeshare_domain::time::Timestamp;
 
 fn lines(lines: &[&str]) -> FakeLog {
     FakeLog {
@@ -84,6 +86,25 @@ fn the_state_word_has_the_color_of_the_state() -> TestResult {
         .map(|p| (p.0, p.1))
         .ok_or("no state value")?;
     assert_eq!(shot.style_at(value, y).fg, Some(Color::Green));
+    Ok(())
+}
+
+#[test]
+fn the_state_of_a_held_instance_says_what_it_waits_for() -> TestResult {
+    let mut v = spec_view();
+    let row = &mut v.worktrees[0].instances[0];
+    row.instance.state = InstanceState::Restarting;
+    row.instance.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: row.instance.generation.clone(),
+            service: svc("api"),
+        }],
+        until: Timestamp(9),
+    });
+    let model = opened(v, (100, 32), &FakeLog::numbered(5));
+    let shot = render(&model, 100, 32)?;
+    assert!(shot.has("restarting (waiting for api)"), "{}", shot.text());
     Ok(())
 }
 
@@ -567,6 +588,26 @@ fn a_failed_run_with_no_instance_shows_the_failure_alone() -> TestResult {
     assert_eq!(shot.count("running instances differ"), 1, "{}", shot.text());
     assert!(shot.has("timeshare up web --here"), "{}", shot.text());
     assert!(!shot.has("holders"), "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn a_readiness_failure_that_released_a_dependency_shows_each_line_once() -> TestResult {
+    let end = failed_end(&AppError::Readiness {
+        service: svc("web"),
+        outcome: timeshare_domain::instance::ReadinessOutcome::TimedOut,
+        log_tail: Vec::new(),
+        released: vec![timeshare_app::error::Released {
+            service: svc("api"),
+            instance: InstanceId("demo.api.1.0".into()),
+            stops_at: None,
+        }],
+    });
+    let mut model = planned_then_failed(end, (124, 32));
+    press(&mut model, KeyCode::Char('1'));
+    let shot = render(&model, 124, 32)?;
+    assert_eq!(shot.count("web did not become ready"), 1, "{}", shot.text());
+    assert_eq!(shot.count("api stays up"), 1, "{}", shot.text());
     Ok(())
 }
 

@@ -10,9 +10,10 @@ use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::take::Take;
 use timeshare_app::usecases::update::UpdateOptions;
 use timeshare_domain::env_file::parse_env_arg;
-use timeshare_domain::ids::{InstanceId, VariantName};
+use timeshare_domain::ids::{InstanceId, ServiceName, VariantName};
 use timeshare_domain::install::UpdateScope;
 use timeshare_domain::resolution::Mode;
+use timeshare_domain::start_order::parse_start_order_arg;
 use timeshare_domain::telemetry::Since;
 
 /// The log lines `logs` prints when the caller gives no number.
@@ -329,9 +330,31 @@ pub(crate) struct UpArgs {
     /// Another call for the same service and variant must give the same pairs, or none.
     #[arg(long, value_name = "KEY=VALUE")]
     pub env: Vec<String>,
+    /// Start order of a service of this run: SERVICE=N (repeatable; a later value for the
+    /// same service wins). A lower N starts first, and a service with no N starts before
+    /// the ones that have one. It replaces `start_order` of timeshare.toml for this call.
+    #[arg(long, value_name = "SERVICE=N", value_parser = start_order_value)]
+    pub start_order: Vec<String>,
+    /// Run only the services you name: their dependencies are not started or waited for,
+    /// and a missing dependency gets a null address. Needs a service name.
+    #[arg(long, conflicts_with = "shared_deps")]
+    pub no_deps: bool,
+}
+
+/// The value parser of `--start-order`: a malformed value is a clap error that names the flag.
+fn start_order_value(text: &str) -> Result<String, String> {
+    parse_start_order_arg(text).map(|_| text.to_owned())
 }
 
 impl UpArgs {
+    /// The orders of the `--start-order` flags; a later value for a service wins.
+    pub(crate) fn start_order(&self) -> Result<BTreeMap<ServiceName, u16>, AppError> {
+        self.start_order
+            .iter()
+            .map(|arg| parse_start_order_arg(arg).map_err(AppError::Usage))
+            .collect()
+    }
+
     /// The variant the flag names. A name that cannot be a variant name is a usage error.
     pub(crate) fn variant(&self) -> Result<Option<VariantName>, AppError> {
         Ok(self
@@ -791,6 +814,47 @@ mod tests {
         }
         let secret = expect_err(up(&["web", "--env", "NOEQUALS-s3cret"])?.env())?;
         assert!(!secret.to_string().contains("s3cret"), "{secret}");
+        Ok(())
+    }
+
+    #[test]
+    fn up_takes_start_order_values_and_no_deps() -> TestResult {
+        let parse = |argv: &[&str]| {
+            let full: Vec<&str> = ["timeshare", "up"].iter().chain(argv).copied().collect();
+            Cli::try_parse_from(full)
+        };
+        let up = |argv: &[&str]| -> TestResult<UpArgs> {
+            match parse(argv)?.command {
+                Command::User(UserCommand::Up(up)) => Ok(up),
+                Command::User(_) | Command::Edge(_) => Err("not up".into()),
+            }
+        };
+        assert_eq!(up(&["web"])?.start_order()?, BTreeMap::new());
+        let given = up(&[
+            "--start-order",
+            "web=0",
+            "--start-order",
+            "api=3",
+            "--start-order",
+            "web=7",
+        ])?;
+        assert_eq!(
+            given.start_order()?,
+            BTreeMap::from([
+                (ServiceName("web".into()), 7),
+                (ServiceName("api".into()), 3)
+            ]),
+            "a later value for the same service wins"
+        );
+        for bad in ["web", "web=", "web=-1", "web=65536", "=1", "web=1=2"] {
+            let err = expect_err(parse(&["--start-order", bad]))?;
+            assert_eq!(err.exit_code(), 2, "{bad}");
+            assert!(err.to_string().contains("--start-order"), "{bad}: {err}");
+        }
+        assert!(!up(&["web"])?.no_deps);
+        assert!(up(&["web", "--no-deps"])?.no_deps);
+        let both = expect_err(parse(&["web", "--no-deps", "--shared-deps"]))?;
+        assert_eq!(both.kind(), clap::error::ErrorKind::ArgumentConflict);
         Ok(())
     }
 }

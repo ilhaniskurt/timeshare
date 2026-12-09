@@ -749,6 +749,33 @@ fn a_bad_or_unknown_variant_is_a_usage_error_and_starts_nothing() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn up_no_deps_without_a_name_is_a_usage_error() -> TestResult {
+    let world = World::new()?;
+
+    let out = world.run("sess-ab12", &["up", "--no-deps"])?;
+
+    assert_eq!(out.status.code(), Some(2), "{}", support::show(&out));
+    assert!(support::show(&out).contains("--no-deps"));
+    assert_eq!(world.instances()?, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn up_start_order_for_an_unknown_service_is_a_usage_error() -> TestResult {
+    let world = World::new()?;
+
+    let unknown = world.run("sess-ab12", &["up", "api", "--start-order", "nope=1"])?;
+    let malformed = world.run("sess-ab12", &["up", "api", "--start-order", "api"])?;
+
+    for out in [unknown, malformed] {
+        assert_eq!(out.status.code(), Some(2), "{}", support::show(&out));
+        assert!(support::show(&out).contains("--start-order"));
+    }
+    assert_eq!(world.instances()?, Vec::new());
+    Ok(())
+}
+
 const SECRET: &str = "s3cret-value";
 
 /// A world whose instances started by an agent linger for one second, so that `leave --all`

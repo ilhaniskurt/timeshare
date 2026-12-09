@@ -128,7 +128,7 @@ fn up_with_deps_reconnects_a_service_that_runs_without_them() -> TestResult {
         actions,
         [
             (name("api"), UpAction::Started),
-            (name("web"), UpAction::Reconnected)
+            (name("web"), UpAction::Reconnected { despite: None })
         ]
     );
     assert_eq!(

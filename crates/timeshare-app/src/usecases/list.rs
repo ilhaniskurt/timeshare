@@ -18,8 +18,9 @@ use timeshare_domain::fingerprint::{
     Comparison, Fingerprint, ReloadMode, stale_groups, with_config,
 };
 use timeshare_domain::ids::{CapabilityName, InstanceKey, ProjectId};
-use timeshare_domain::instance::{Instance, InstanceState};
+use timeshare_domain::instance::{Hold, Instance, InstanceState};
 use timeshare_domain::session::{HolderKind, Liveness, Session, SessionKey};
+use timeshare_domain::start_order::{name_without, waiting_word};
 use timeshare_domain::time::{Timestamp, duration_text};
 
 /// The most lines `context_block` returns.
@@ -535,7 +536,8 @@ pub fn context_block(r: &ListReport) -> Option<String> {
 
 fn instance_line(v: &InstanceView) -> String {
     let inst = &v.instance;
-    let svc = &inst.key.service.0;
+    let without: Vec<&str> = inst.missing_deps.iter().map(|s| s.0.as_str()).collect();
+    let svc = &name_without(&inst.key.service.0, &without);
     let url = &inst.url;
     match inst.state {
         InstanceState::Crashed => {
@@ -553,7 +555,14 @@ fn instance_line(v: &InstanceView) -> String {
         }
         InstanceState::Starting | InstanceState::Ready | InstanceState::Restarting => {}
     }
-    let mut parts = vec![inst.state.as_str().to_owned()];
+    let waits_for: Vec<String> = inst
+        .hold
+        .as_ref()
+        .map_or_default(Hold::services)
+        .into_iter()
+        .map(|s| s.0)
+        .collect();
+    let mut parts = vec![waiting_word(inst.state.as_str(), &waits_for)];
     if let (true, Some(branch)) = (inst.worktree, &inst.branch) {
         parts.push(format!("worktree {branch}"));
     }

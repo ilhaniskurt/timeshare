@@ -32,8 +32,8 @@ use timeshare_app::usecases::leave::{Target, leave};
 use timeshare_domain::dev_run::{
     DevRunEnd, DevRunFailure, DevRunId, DevRunLine, DevRunRecord, DevRunStep, DevRunVerb,
 };
-use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName, SessionId};
-use timeshare_domain::instance::{InstanceEvent, ReadinessOutcome};
+use timeshare_domain::ids::{InstanceId, InstanceKey, ProjectId, ServiceName, SessionId};
+use timeshare_domain::instance::{InstanceEvent, InstanceState, ReadinessOutcome};
 use timeshare_domain::process::ProcessIdentity;
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
@@ -681,6 +681,105 @@ fn execute_without_an_identity_does_nothing_else() -> TestResult {
     assert_eq!(record.history, Vec::new());
     assert!(matches!(record.end, Some((_, DevRunEnd::Failed(_)))));
     assert_eq!(world.store().instances()?, Vec::new());
+    Ok(())
+}
+
+/// A dev run store that plays the supervisor of `worker` once the run has recorded that the
+/// worker waits: it launches the held instance, and its child answers. The run polls the
+/// cancel mark between its waits, so this happens inside the run.
+struct ReleaseWhenWaiting {
+    inner: Arc<dyn DevRunStore>,
+    deps: Deps,
+    worker: InstanceId,
+    log: CallbackLog,
+}
+
+impl ReleaseWhenWaiting {
+    fn release(&self) -> TestResult {
+        let _lock = self.deps.lock.project(&project())?;
+        let mut inst = self
+            .deps
+            .store
+            .instance(&self.worker)?
+            .ok_or("the worker is not stored")?;
+        if inst.hold.take().is_some() {
+            inst.child = Some(identity(900));
+            let now = self.deps.clock.now();
+            inst.apply(InstanceEvent::Readiness(ReadinessOutcome::Answered), now)?;
+            self.deps.store.put_instance(&inst)?;
+        }
+        Ok(())
+    }
+}
+
+impl DevRunStore for ReleaseWhenWaiting {
+    fn put(&self, r: &DevRunRecord) -> Result<(), StoreError> {
+        self.inner.put(r)
+    }
+    fn get(&self, p: &ProjectId, id: &DevRunId) -> Result<Option<DevRunRecord>, StoreError> {
+        self.inner.get(p, id)
+    }
+    fn list(&self, p: &ProjectId) -> Result<Vec<DevRunRecord>, StoreError> {
+        self.inner.list(p)
+    }
+    fn list_all(&self) -> Result<Vec<DevRunRecord>, StoreError> {
+        self.inner.list_all()
+    }
+    fn request_cancel(&self, p: &ProjectId, id: &DevRunId) -> Result<(), StoreError> {
+        self.inner.request_cancel(p, id)
+    }
+    fn cancel_requested(&self, p: &ProjectId, id: &DevRunId) -> Result<bool, StoreError> {
+        let waiting = self.inner.get(p, id)?.is_some_and(|r| {
+            r.history
+                .iter()
+                .any(|l| matches!(l.step, DevRunStep::Waiting { .. }))
+        });
+        if waiting {
+            self.log.record(|| self.release());
+        }
+        self.inner.cancel_requested(p, id)
+    }
+    fn delete(&self, p: &ProjectId, id: &DevRunId) -> Result<(), StoreError> {
+        self.inner.delete(p, id)
+    }
+}
+
+#[test]
+fn a_dev_run_records_the_waiting_step() -> TestResult {
+    let ordered = |service: &str, order| ServiceConfig {
+        start_order: Some(order),
+        ..svc(service)
+    };
+    let world = human_world(&[ordered("api", 1), ordered("worker", 2)]);
+    with_profile(&world, "late", &["worker"], Mode::Auto)?;
+    let mut api = running(&world, "api", MAIN, 300)?;
+    api.state = InstanceState::Starting;
+    api.readiness = None;
+    api.last_ready_at = None;
+    world.store().put_instance(&api)?;
+    let run = begin(&world, Some("late"))?;
+    let log = CallbackLog::default();
+    let mut deps = world.deps();
+    deps.dev_runs = Arc::new(ReleaseWhenWaiting {
+        inner: Arc::clone(&deps.dev_runs),
+        deps: deps.clone(),
+        worker: InstanceKey::new(project(), name("worker"), MAIN.into(), 0).id(),
+        log: log.clone(),
+    });
+
+    execute_dev_run(&deps, &run.project, &run.id, &failure_of)?;
+
+    log.check()?;
+    let record = stored_run(&world, &run)?;
+    let steps: Vec<DevRunStep> = record.history.iter().map(|l| l.step.clone()).collect();
+    assert!(
+        steps.contains(&DevRunStep::Waiting {
+            waits_for: vec![name("api")]
+        }),
+        "{:?}",
+        step_words(&record)
+    );
+    assert_eq!(record.end.map(|(_, end)| end), Some(DevRunEnd::Succeeded));
     Ok(())
 }
 

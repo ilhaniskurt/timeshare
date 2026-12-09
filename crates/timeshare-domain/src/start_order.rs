@@ -9,6 +9,29 @@ use std::time::Duration;
 /// The port of an instance that never listens (the null port of a held launch).
 pub const NULL_PORT: u16 = 1;
 
+/// `starting (waiting for api, db)`: the state word of a held instance. The word alone when
+/// `waits_for` is empty.
+pub fn waiting_word(word: &str, waits_for: &[impl AsRef<str>]) -> String {
+    if waits_for.is_empty() {
+        return word.to_owned();
+    }
+    format!("{word} (waiting for {})", joined(waits_for))
+}
+
+/// `web (without api)`: the name of an instance that runs without dependencies. The name
+/// alone when `without` is empty.
+pub fn name_without(name: &str, without: &[impl AsRef<str>]) -> String {
+    if without.is_empty() {
+        return name.to_owned();
+    }
+    format!("{name} (without {})", joined(without))
+}
+
+fn joined(names: &[impl AsRef<str>]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    names.join(", ")
+}
+
 /// True when `other` makes a new instance of `key` with `order` wait.
 pub fn blocks(key: &InstanceKey, order: u16, other: &Instance, other_order: Option<u16>) -> bool {
     other.key.project == key.project
@@ -126,6 +149,18 @@ mod tests {
     }
 
     #[test]
+    fn the_words_of_a_hold_and_of_missing_dependencies() {
+        let none: [&str; 0] = [];
+        assert_eq!(waiting_word("starting", &none), "starting");
+        assert_eq!(
+            waiting_word("restarting", &["api", "db"]),
+            "restarting (waiting for api, db)"
+        );
+        assert_eq!(name_without("web", &none), "web");
+        assert_eq!(name_without("web", &["api"]), "web (without api)");
+    }
+
+    #[test]
     fn lower_and_higher_orders_block_equal_does_not() {
         let building = other(InstanceState::Starting);
         assert!(blocks(&me(), 2, &building, Some(1)));
@@ -178,6 +213,20 @@ mod tests {
             generation: inst.generation.clone(),
             service: inst.key.service.clone(),
         }
+    }
+
+    #[test]
+    fn a_hold_names_its_services_once_in_name_order() {
+        let (api, db) = (other(InstanceState::Starting), key("db", "/work/app"));
+        let second = Blocker {
+            service: db.service,
+            ..blocker(&api)
+        };
+        let hold = Hold {
+            waits_for: vec![second, blocker(&api), blocker(&api)],
+            until: Timestamp(5),
+        };
+        assert_eq!(hold.services(), vec![name("api"), name("db")]);
     }
 
     #[test]

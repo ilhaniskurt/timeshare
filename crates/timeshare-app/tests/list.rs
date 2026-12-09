@@ -20,8 +20,8 @@ use timeshare_app::usecases::list::{
 };
 use timeshare_domain::claim::{Claim, Note};
 use timeshare_domain::fingerprint::{Fingerprint, ReloadMode};
-use timeshare_domain::ids::{CapabilityName, ProjectId, SessionId};
-use timeshare_domain::instance::Instance;
+use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, ServiceName, SessionId};
+use timeshare_domain::instance::{Blocker, Hold, Instance, InstanceState};
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
 
@@ -625,6 +625,50 @@ fn the_context_line_of_a_variant_instance_names_the_variant() -> TestResult {
     assert_eq!(
         block_lines(&report)?[1],
         "timeshare: web running at http://localhost:3000 (ready, variant testdb, held by 1 session: s-ab12). Join with: timeshare up web --variant testdb"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_held_instance_line_says_what_it_waits_for() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 1000)?;
+    inst.url = "http://localhost:3000".into();
+    inst.state = InstanceState::Starting;
+    inst.readiness = None;
+    let blocker = |service: &str| Blocker {
+        instance: InstanceId(format!("demo.{service}.1.0")),
+        generation: inst.generation.clone(),
+        service: ServiceName(service.into()),
+    };
+    inst.hold = Some(Hold {
+        waits_for: vec![blocker("api"), blocker("db")],
+        until: Timestamp(9_000_000),
+    });
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(
+        block_lines(&report)?[1],
+        "timeshare: web running at http://localhost:3000 (starting (waiting for api, db), no holders). Join with: timeshare up web"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_instance_without_a_dependency_says_so() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 1000)?;
+    inst.url = "http://localhost:3000".into();
+    inst.missing_deps = vec![ServiceName("api".into())];
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(
+        block_lines(&report)?[1],
+        "timeshare: web (without api) running at http://localhost:3000 (ready, no holders). Join with: timeshare up web"
     );
     Ok(())
 }

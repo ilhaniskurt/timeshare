@@ -48,8 +48,11 @@ pub enum UpAction {
     RestartedCrashed,
     /// Restarted in place by `restart`.
     Restarted,
-    /// Joined, and relaunched to give it the dependencies it ran without.
-    Reconnected,
+    /// Joined, and relaunched to give it the dependencies it ran without. `despite` holds
+    /// the groups that differed, when the join was one despite a mismatch.
+    Reconnected {
+        despite: Option<Vec<String>>,
+    },
 }
 
 /// The outcome for one service.

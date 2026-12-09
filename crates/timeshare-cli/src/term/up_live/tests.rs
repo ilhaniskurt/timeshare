@@ -342,6 +342,98 @@ fn a_dev_run_feeds_the_same_rows() {
 }
 
 #[test]
+fn a_held_row_says_what_it_waits_for_until_it_is_ready() -> TestResult {
+    let board = Board::new();
+    plan(&board);
+    board.committed(&step("api", "http://a"))?;
+    board.committed(&step("web", "http://w"))?;
+    board.waiting(&name("web"), &[name("api"), name("db")])?;
+
+    let rows = texts(&rows_lines(&board.rows(), 2, 80, Instant::now()), 80);
+
+    assert!(
+        rows.iter().any(|r| r == "  ⠹ web     waiting for api, db"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("worker  waits for api, web")),
+        "a planned row still says waits: {rows:?}"
+    );
+    board.ready(&name("web"), ReadinessOutcome::Answered)?;
+    assert_eq!(board.rows()[1].waiting_for, None);
+    let done = texts(&rows_lines(&board.rows(), 2, 80, Instant::now()), 80);
+    assert!(!done.iter().any(|r| r.contains("waiting")), "{done:?}");
+    Ok(())
+}
+
+#[test]
+fn a_held_row_with_no_names_does_not_dangle() -> TestResult {
+    let board = Board::new();
+    board.committed(&step("web", "http://w"))?;
+    board.waiting(&name("web"), &[])?;
+
+    let rows = texts(&rows_lines(&board.rows(), 2, 80, Instant::now()), 80);
+
+    assert!(rows[0].ends_with("web  waiting"), "{rows:?}");
+    Ok(())
+}
+
+#[test]
+fn a_held_row_keeps_the_height_of_a_starting_row_and_ends_when_the_hold_does() -> TestResult {
+    let board = Board::new();
+    board.committed(&step("web", "http://w"))?;
+    board.waiting(&name("web"), &[name("api")])?;
+    let held = rows_lines(&board.rows(), 0, 80, Instant::now());
+    assert_eq!(held.len(), 2);
+    assert!(board.held("web"));
+    board.release("web");
+    assert!(!board.held("web"));
+    let launched = rows_lines(&board.rows(), 0, 80, Instant::now());
+    assert_eq!(launched.len(), 2);
+    assert!(texts(&launched, 80)[0].contains("starting"));
+    Ok(())
+}
+
+#[test]
+fn a_dev_run_line_that_waits_feeds_the_held_row() {
+    let board = Board::new();
+    let now = Instant::now();
+    let line = |step: DevRunStep| DevRunLine {
+        service: name("web"),
+        step,
+    };
+    board.apply(&line(DevRunStep::Planned { waits_for: vec![] }), now);
+    board.apply(
+        &line(DevRunStep::Committed {
+            instance: id("web"),
+            url: "http://w".into(),
+            branch: None,
+            verb: DevRunVerb::Started,
+            started_by: None,
+        }),
+        now,
+    );
+    board.apply(
+        &line(DevRunStep::Waiting {
+            waits_for: vec![name("api")],
+        }),
+        now,
+    );
+    assert_eq!(board.rows()[0].waiting_for, Some(vec!["api".to_owned()]));
+    assert_eq!(board.rows()[0].waits_for, Vec::<String>::new());
+}
+
+#[test]
+fn a_reconnect_is_told_as_reconnected() {
+    assert_eq!(
+        action_word(&UpAction::Reconnected { despite: None }),
+        "reconnected"
+    );
+    assert_eq!(action_word(&UpAction::Restarted), "restarted");
+}
+
+#[test]
 fn times_read_as_tenths_then_minutes() {
     assert_eq!(took_text(Duration::from_millis(4350)), "4.4s");
     assert_eq!(took_text(Duration::from_millis(4349)), "4.3s");

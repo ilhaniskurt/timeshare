@@ -13,7 +13,8 @@ use ratatui::text::{Line, Span};
 use std::time::Duration;
 use timeshare_app::usecases::events::reason_text;
 use timeshare_app::usecases::project_view::{InstanceRow, ProjectView, Relation, TimeLeft};
-use timeshare_domain::instance::InstanceState;
+use timeshare_domain::instance::{Hold, Instance, InstanceState};
+use timeshare_domain::start_order::waiting_word;
 use timeshare_domain::time::duration_text;
 
 /// The room that the rest of a line needs after its prefix; with less, the prefix and the
@@ -108,18 +109,26 @@ pub(crate) fn state_color(state: InstanceState, gone: bool) -> Color {
     }
 }
 
-/// The word for a state: `ready`, `crashed (exit 1)`, `stopped (linger ended)`.
-pub(crate) fn state_word(state: InstanceState, exit_code: Option<i32>) -> String {
-    match state {
-        InstanceState::Crashed => exit_code.map_or_else(
+/// The word for the state of `inst`: `ready`, `crashed (exit 1)`, `stopped (linger ended)`,
+/// `starting (waiting for api)` for an instance that is held.
+pub(crate) fn state_word(inst: &Instance) -> String {
+    match inst.state {
+        InstanceState::Crashed => inst.exit_code.map_or_else(
             || "crashed".to_owned(),
             |code| format!("crashed (exit {code})"),
         ),
         InstanceState::Stopped { reason } => format!("stopped ({})", reason_text(reason)),
-        InstanceState::Starting
-        | InstanceState::Ready
-        | InstanceState::Restarting
-        | InstanceState::Stopping { .. } => state.as_str().to_owned(),
+        InstanceState::Starting | InstanceState::Restarting => {
+            let waits_for: Vec<String> = inst
+                .hold
+                .as_ref()
+                .map_or_default(Hold::services)
+                .into_iter()
+                .map(|s| s.0)
+                .collect();
+            waiting_word(inst.state.as_str(), &waits_for)
+        }
+        InstanceState::Ready | InstanceState::Stopping { .. } => inst.state.as_str().to_owned(),
     }
 }
 

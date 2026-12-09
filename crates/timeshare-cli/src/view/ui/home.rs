@@ -21,8 +21,9 @@ use timeshare_app::usecases::project_view::{
 };
 use timeshare_domain::dev_run::{DevRunFailure, DevRunStep};
 use timeshare_domain::event::{Event, EventKind};
-use timeshare_domain::instance::{InstanceState, ReadinessOutcome};
+use timeshare_domain::instance::{Instance, InstanceState, ReadinessOutcome};
 use timeshare_domain::session::{Activity, HolderKind, Liveness};
+use timeshare_domain::start_order::name_without;
 
 /// How many failed dev runs Home lists.
 const FAILED_SHOWN: usize = 3;
@@ -174,8 +175,7 @@ fn run_row(view: &ProjectView, run: &RunRow) -> Row {
         .map(|service| {
             let step = match latest.get(service) {
                 None => "queued",
-                Some(DevRunStep::Planned { .. }) => "planned",
-                Some(DevRunStep::Waiting { .. }) => "waiting",
+                Some(DevRunStep::Planned { .. } | DevRunStep::Waiting { .. }) => "planned",
                 Some(DevRunStep::Committed { .. }) => "starting",
                 Some(DevRunStep::Ready { .. }) => "ready",
             };
@@ -213,10 +213,17 @@ fn name_of(row: &InstanceRow) -> String {
         0 => service,
         n => format!("{service}#{n}"),
     };
-    match &row.instance.key.variant {
+    let name = match &row.instance.key.variant {
         Some(variant) => format!("{name} ({})", text::clean(&variant.0)),
         None => name,
-    }
+    };
+    let without: Vec<String> = row
+        .instance
+        .missing_deps
+        .iter()
+        .map(|s| text::clean(&s.0))
+        .collect();
+    name_without(&name, &without)
 }
 
 fn header_row(cells: [&str; 5]) -> Row {
@@ -292,7 +299,7 @@ fn instance_row(model: &Model, view: &ProjectView, row: &InstanceRow, digits: us
     } else {
         bold()
     };
-    let state = state_cell(row.instance.state, row.instance.exit_code);
+    let state = state_cell(&row.instance);
     Row::Table {
         lead: vec![
             plain(format!("{number} ")),
@@ -310,17 +317,16 @@ fn instance_row(model: &Model, view: &ProjectView, row: &InstanceRow, digits: us
     }
 }
 
-/// The state in the room of column B: `crashed (137)`, `stopped` without its reason.
-fn state_cell(state: InstanceState, exit_code: Option<i32>) -> String {
-    match state {
-        InstanceState::Crashed => {
-            exit_code.map_or_else(|| "crashed".to_owned(), |code| format!("crashed ({code})"))
-        }
+/// The state in the room of column B: `crashed (137)`, `stopped` without its reason, and
+/// `starting` without what a held instance waits for (the panel of its tab says it).
+fn state_cell(inst: &Instance) -> String {
+    match inst.state {
+        InstanceState::Starting | InstanceState::Restarting => inst.state.as_str().to_owned(),
+        InstanceState::Crashed => inst
+            .exit_code
+            .map_or_else(|| "crashed".to_owned(), |code| format!("crashed ({code})")),
         InstanceState::Stopped { .. } => "stopped".to_owned(),
-        InstanceState::Starting
-        | InstanceState::Ready
-        | InstanceState::Restarting
-        | InstanceState::Stopping { .. } => state_word(state, exit_code),
+        InstanceState::Ready | InstanceState::Stopping { .. } => state_word(inst),
     }
 }
 

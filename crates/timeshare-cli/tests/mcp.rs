@@ -258,6 +258,44 @@ async fn up_has_a_variant_parameter_that_says_when_to_use_it() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn up_has_start_order_and_no_deps_parameters() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    let up = tools.iter().find(|t| t.name == "up").ok_or("no up tool")?;
+    let schema = Value::Object((*up.input_schema).clone());
+    for parameter in ["start_order", "no_deps"] {
+        assert!(
+            schema["properties"][parameter]["description"].is_string(),
+            "{parameter}: {schema}"
+        );
+    }
+    let description = up.description.as_deref().ok_or("up has no description")?;
+    assert!(description.contains("start_order"), "{description}");
+    assert!(description.contains("no_deps"), "{description}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_refuses_no_deps_without_a_name_and_with_shared_deps_and_a_start_order_for_nobody()
+-> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    for args in [
+        json!({"no_deps": true}),
+        json!({"services": ["web"], "no_deps": true, "shared_deps": true}),
+        json!({"services": ["web"], "start_order": {"nope": 1}}),
+    ] {
+        let (is_error, env) = call(&client, "up", args.clone()).await?;
+        assert!(is_error, "{args}: {env}");
+        assert_eq!(env["code"], "usage", "{args}: {env}");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
 const VARIANT_CONFIG: &str = r#"
 [variants.testdb]
 

@@ -13,6 +13,8 @@ use timeshare_app::ports::port_probe::ListenerInfo;
 use timeshare_app::usecases::list::{
     InstanceView, ListReport, ListRequest, context_block, foreign_listener_text, list,
 };
+use timeshare_domain::instance::Hold;
+use timeshare_domain::start_order::{name_without, waiting_word};
 use timeshare_domain::time::duration_text;
 
 /// `ls` as JSON.
@@ -40,6 +42,12 @@ pub(super) struct InstanceLine {
     pub(super) variant: Option<String>,
     pub(super) holders: Vec<HolderView>,
     pub(super) stale: Option<Vec<String>>,
+    /// The services a held instance waits for before it launches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) waiting_for: Vec<String>,
+    /// The dependencies the instance runs without.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) without: Vec<String>,
     pub(super) lingering_left_ms: Option<u64>,
     pub(super) human_time_left_ms: Option<u64>,
     free_slots: BTreeMap<String, u32>,
@@ -71,6 +79,14 @@ impl From<&InstanceView> for InstanceLine {
             variant: i.key.variant.as_ref().map(|v| v.0.clone()),
             holders: v.holders.iter().map(HolderView::from).collect(),
             stale: v.stale.clone(),
+            waiting_for: i
+                .hold
+                .as_ref()
+                .map_or_default(Hold::services)
+                .into_iter()
+                .map(|s| s.0)
+                .collect(),
+            without: i.missing_deps.iter().map(|s| s.0.clone()).collect(),
             lingering_left_ms: v.lingering_left.map(millis),
             human_time_left_ms: v.human_time_left.map(millis),
             free_slots: v
@@ -158,7 +174,12 @@ fn human(v: &ListView) -> String {
 }
 
 fn instance_text(i: &InstanceLine) -> String {
-    let mut parts = vec![format!("{}  {}  {}", i.service, i.state, i.url)];
+    let mut parts = vec![format!(
+        "{}  {}  {}",
+        name_without(&i.service, &i.without),
+        waiting_word(i.state, &i.waiting_for),
+        i.url
+    )];
     if i.holders.is_empty() {
         parts.push("no holders".into());
     } else {
@@ -209,6 +230,8 @@ mod tests {
             variant: None,
             holders: Vec::new(),
             stale: None,
+            waiting_for: Vec::new(),
+            without: Vec::new(),
             lingering_left_ms,
             human_time_left_ms,
             free_slots: BTreeMap::new(),
@@ -245,6 +268,31 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&variant)?["variant"], "testdb");
         assert!(serde_json::to_value(line(None, None))?["variant"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_instance_and_one_without_a_dependency_say_so() -> TestResult {
+        let mut held = line(None, None);
+        held.state = "starting";
+        held.waiting_for = vec!["api".into(), "db".into()];
+        assert_eq!(
+            instance_text(&held),
+            "web  starting (waiting for api, db)  http://localhost:3000  no holders  /w/p"
+        );
+        held.state = "restarting";
+        held.waiting_for = vec!["api".into()];
+        held.without = vec!["db".into()];
+        assert_eq!(
+            instance_text(&held),
+            "web (without db)  restarting (waiting for api)  http://localhost:3000  no holders  /w/p"
+        );
+        let json = serde_json::to_value(&held)?;
+        assert_eq!(json["state"], "restarting");
+        assert_eq!(json["waiting_for"], serde_json::json!(["api"]));
+        assert_eq!(json["without"], serde_json::json!(["db"]));
+        let plain = serde_json::to_value(line(None, None))?;
+        assert!(plain.get("waiting_for").is_none() && plain.get("without").is_none());
         Ok(())
     }
 

@@ -10,7 +10,7 @@
 //! ```
 
 use super::{bold, dim, holders_line, link, marked, plain, text_rows, tone};
-use crate::commands::up::{ServiceView, UpView};
+use crate::commands::up::{ServiceView, UpView, despite_mismatch};
 use crate::term::block::{Block, INDENT};
 use crate::term::look::Look;
 use crate::term::table::{ALWAYS, Column, fit, mark};
@@ -18,6 +18,7 @@ use crate::term::up_live::took_text;
 use crate::term::{Line, Tone};
 use std::collections::BTreeMap;
 use std::time::Duration;
+use timeshare_domain::start_order::name_without;
 
 const KEEP_TOOK: u8 = 3;
 const KEEP_ACTION: u8 = 1;
@@ -79,7 +80,11 @@ pub(crate) fn block_with(services: &[ServiceView], look: &Look, took: &Took) -> 
 /// What was done; a join despite a mismatch is a join here, the warning row says the rest.
 fn action_text(s: &ServiceView) -> String {
     if s.mismatch.is_some() {
-        "joined".to_owned()
+        if s.action == "reconnected" {
+            "reconnected".to_owned()
+        } else {
+            "joined".to_owned()
+        }
     } else {
         s.action.replace('_', " ")
     }
@@ -118,12 +123,16 @@ fn columns(services: &[ServiceView], took: &Took, with_url: bool) -> Vec<Column>
     columns
 }
 
-/// The service in bold, and the variant it runs in after it, dim.
+/// The service in bold, then the variant it runs in and `(without api)`, dim.
 fn service_name(s: &ServiceView) -> Line {
-    let name = bold(&s.service);
-    match &s.variant {
-        Some(variant) => name.text(Tone::Dim, format!(" ({variant})")),
-        None => name,
+    let mut name = bold(&s.service);
+    if let Some(variant) = &s.variant {
+        name = name.text(Tone::Dim, format!(" ({variant})"));
+    }
+    let with = name_without(&s.service, &s.without);
+    match with.strip_prefix(s.service.as_str()) {
+        Some(rest) if !rest.is_empty() => name.text(Tone::Dim, rest),
+        _ => name,
     }
 }
 
@@ -155,7 +164,7 @@ fn status_mark(s: &ServiceView) -> Line {
 fn problems(s: &ServiceView) -> Vec<String> {
     let mut texts = Vec::new();
     if let Some(groups) = &s.mismatch {
-        texts.push(format!("joined despite mismatch ({})", groups.join(", ")));
+        texts.push(despite_mismatch(s, groups));
     }
     if let Some(groups) = &s.stale {
         texts.push(format!("stale: {}", groups.join(", ")));

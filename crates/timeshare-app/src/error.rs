@@ -31,7 +31,8 @@ pub struct Released {
 }
 
 impl Released {
-    fn line(&self) -> String {
+    /// `api stays up until 13:05 unless a session joins it`, or why it stays up.
+    pub fn line(&self) -> String {
         match self.stops_at {
             Some(at) => format!(
                 "{} stays up until {} unless a session joins it",

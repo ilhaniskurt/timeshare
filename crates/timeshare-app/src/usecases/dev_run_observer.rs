@@ -63,7 +63,7 @@ const fn verb_of(action: &UpAction) -> DevRunVerb {
     match action {
         UpAction::Joined | UpAction::JoinedDespiteMismatch { .. } => DevRunVerb::Joined,
         UpAction::Started => DevRunVerb::Started,
-        UpAction::RestartedCrashed | UpAction::Restarted | UpAction::Reconnected => {
+        UpAction::RestartedCrashed | UpAction::Restarted | UpAction::Reconnected { .. } => {
             DevRunVerb::Restarted
         }
     }
@@ -117,9 +117,15 @@ impl UpObserver for RunObserver<'_> {
         }])
     }
 
-    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
-        Ok(())
+    fn waiting(&self, service: &ServiceName, waits_for: &[ServiceName]) -> Result<(), AppError> {
+        self.push(vec![DevRunLine {
+            service: service.clone(),
+            step: DevRunStep::Waiting {
+                waits_for: waits_for.to_vec(),
+            },
+        }])
     }
+
     fn cancelled(&self) -> Result<bool, AppError> {
         let state = self.state.borrow();
         let (project, id) = (&state.record.project, &state.record.id);

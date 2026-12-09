@@ -219,6 +219,15 @@ pub struct Hold {
     pub until: Timestamp,
 }
 
+impl Hold {
+    /// The services of the blockers, deduplicated and in name order.
+    pub fn services(&self) -> Vec<ServiceName> {
+        let services: std::collections::BTreeSet<&ServiceName> =
+            self.waits_for.iter().map(|b| &b.service).collect();
+        services.into_iter().cloned().collect()
+    }
+}
+
 /// Whether the variant of an instance is in the config.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VariantOrigin {

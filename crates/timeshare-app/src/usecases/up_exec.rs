@@ -349,6 +349,17 @@ pub(super) fn free_slots(
     Ok(notify_errors)
 }
 
+/// What a join did: it relaunched the instance (`reconnect`), or joined it, despite a
+/// mismatch in `despite`.
+fn join_action(despite: Option<&[String]>, reconnect: bool) -> UpAction {
+    let despite = despite.map(<[String]>::to_vec);
+    match (reconnect, despite) {
+        (true, despite) => UpAction::Reconnected { despite },
+        (false, Some(groups)) => UpAction::JoinedDespiteMismatch { groups },
+        (false, None) => UpAction::Joined,
+    }
+}
+
 /// Joins, restarts and starts the layer's services. Restart requests go to `requests`.
 fn commit_services(
     ex: &Exec<'_>,
@@ -372,17 +383,11 @@ fn commit_services(
                 ..
             } => {
                 new_claim = join(ex, instance, despite.clone())?;
-                let (action, wait) = if *reconnect {
-                    let wait = reconnect_join(ex, instance, svc, requests)?;
-                    (UpAction::Reconnected, Some(wait))
+                let action = join_action(despite.as_deref(), *reconnect);
+                let wait = if *reconnect {
+                    Some(reconnect_join(ex, instance, svc, requests)?)
                 } else {
-                    let action = match despite {
-                        Some(groups) => UpAction::JoinedDespiteMismatch {
-                            groups: groups.clone(),
-                        },
-                        None => UpAction::Joined,
-                    };
-                    (action, join_wait(ex, instance, svc)?)
+                    join_wait(ex, instance, svc)?
                 };
                 (instance.clone(), action, stale.clone(), wait)
             }
@@ -798,13 +803,6 @@ fn active_hold(inst: &Instance) -> Option<&Hold> {
     })
 }
 
-/// The services a hold waits for, deduplicated and sorted.
-fn blocker_services(hold: &Hold) -> Vec<ServiceName> {
-    let services: BTreeSet<ServiceName> =
-        hold.waits_for.iter().map(|b| b.service.clone()).collect();
-    services.into_iter().collect()
-}
-
 /// [`wait_settled`], then the first failure in layer order as an error.
 pub(super) fn wait_ready(ex: &Exec<'_>, committed: &[Committed]) -> Result<Settled, AppError> {
     let settled = wait_settled(ex, committed)?;
@@ -974,7 +972,7 @@ fn poll_one(
     let hold = active_hold(&inst);
     if let Some(hold) = hold.filter(|h| now < h.until) {
         if !settled.waited_for.contains_key(&c.instance) {
-            let blockers = blocker_services(hold);
+            let blockers = hold.services();
             ex.options.observer.waiting(&c.service, &blockers)?;
             settled.waited_for.insert(c.instance.clone(), blockers);
         }

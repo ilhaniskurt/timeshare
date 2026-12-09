@@ -214,6 +214,16 @@ pub(crate) struct UpParams {
     /// "mismatch"). Not for the services they depend on. The values are stored in the timeshare
     /// state directory in clear text: never pass a secret.
     env: Option<BTreeMap<String, String>>,
+    /// Start order of the services of this call (service name to number 0 to 65535). A lower
+    /// number starts first, and an instance waits for the earlier ones that are still
+    /// building. It replaces `start_order` of timeshare.toml for this call and has no effect
+    /// on a service that `up` joins. A name that is not a service of the call is a usage error.
+    start_order: Option<BTreeMap<String, u16>>,
+    /// Run only the services you name: their dependencies are not started or waited for, and
+    /// a missing dependency gets a null address (port 1). Needs `services`. Not with
+    /// `shared_deps`.
+    #[serde(default)]
+    no_deps: bool,
     /// A note for the other holders (at most 120 characters).
     note: Option<String>,
     #[serde(flatten)]
@@ -445,7 +455,12 @@ starts one for this checkout; when the mismatch is about env pairs that differ f
 instance of that variant, mode \"shared\" does not help: use the same pairs, or another variant \
 name). variant starts or joins an instance with other env, for example \
 a test database, next to the default one (the project's timeshare.toml names the variants; \
-data.services[].variant says which one an instance runs in). A mismatch hint that offers `--shared-deps` maps to \
+data.services[].variant says which one an instance runs in). start_order (service name to \
+number) starts the services of the call in that order: an instance waits for the earlier ones \
+that are still building, and data.services[].waited_for lists what it waited for. no_deps (needs \
+services) runs only the named services: a dependency that is not running gets a null address \
+(port 1), and data.services[].without lists the dependencies an instance runs without; a later \
+up of that service without no_deps relaunches it with them (action \"reconnected\"). A mismatch hint that offers `--shared-deps` maps to \
 shared_deps: true. \
 ls is read-only; up is idempotent and is how you get a URL. Other codes: \
 capacity_refused, take_refused, forbidden, readiness_failed (see logs), busy (try again \
@@ -460,6 +475,11 @@ worktree)."
     ) -> Result<CallToolResult, McpError> {
         let (cwd, explicit_cwd) = p.at.take_explicit();
         self.blocking("up", cwd, move |call| {
+            if p.no_deps && p.shared_deps {
+                return Err(AppError::Usage(
+                    "no_deps and shared_deps cannot be used together".into(),
+                ));
+            }
             let options = up::UpOptions {
                 mode: match p.mode {
                     UpMode::Auto => Mode::Auto,
@@ -471,6 +491,13 @@ worktree)."
                 note: p.note,
                 variant: parse_variant(p.variant.as_deref())?,
                 env: p.env.unwrap_or_default(),
+                start_order: p
+                    .start_order
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(service, order)| (ServiceName(service), order))
+                    .collect(),
+                no_deps: p.no_deps,
             };
             let result = up::view(call.deps, &up::request(call, &p.services, options));
             noting_work_dir(explicit_cwd, call, result)

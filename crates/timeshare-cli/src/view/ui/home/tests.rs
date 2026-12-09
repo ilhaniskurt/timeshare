@@ -10,7 +10,8 @@ use timeshare_app::usecases::dev_run::ProfileView;
 use timeshare_app::usecases::project_view::{ProjectView, Relation, RunState};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunStep};
 use timeshare_domain::event::EventKind;
-use timeshare_domain::instance::{InstanceState, StopReason};
+use timeshare_domain::ids::InstanceId;
+use timeshare_domain::instance::{Blocker, Hold, InstanceState, StopReason};
 use timeshare_domain::resolution::Mode as ResolveMode;
 use timeshare_domain::session::{Activity, HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
@@ -174,6 +175,39 @@ fn a_variant_instance_is_a_row_of_its_own_that_names_the_variant() -> TestResult
 }
 
 #[test]
+fn a_held_instance_keeps_its_state_word_short_and_one_without_a_dependency_says_so() -> TestResult {
+    let mut v = spec_view();
+    let held = &mut v.worktrees[0].instances[0];
+    held.instance.state = InstanceState::Starting;
+    held.instance.url = "http://localhost:5801".into();
+    held.instance.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: held.instance.generation.clone(),
+            service: svc("api"),
+        }],
+        until: Timestamp(9),
+    });
+    let lonely = &mut v.worktrees[0].instances[1];
+    lonely.instance.url = "http://localhost:5802".into();
+    lonely.instance.missing_deps = vec![svc("db")];
+    let lonely_name = lonely.instance.key.service.0.clone();
+    let model = model_of(v, (124, 32));
+    let shot = render(&model, 124, 32)?;
+    let row = shot.row(body_row(&shot, "http://localhost:5801")?);
+    assert!(
+        row.contains("starting") && !row.contains("waiting"),
+        "{row}"
+    );
+    let row = shot.row(body_row(&shot, "http://localhost:5802")?);
+    assert!(
+        row.contains(&format!("{lonely_name} (without db)")),
+        "{row}"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_mark_of_a_row_has_the_color_of_the_state() -> TestResult {
     let mut v = spec_view();
     v.worktrees[0].instances[1].instance.state = InstanceState::Starting;
@@ -331,10 +365,7 @@ fn a_running_launch_says_where_each_service_is() -> TestResult {
     Ok(())
 }
 
-fn ready_step(
-    service: &str,
-    id: &timeshare_domain::ids::InstanceId,
-) -> timeshare_domain::dev_run::DevRunLine {
+fn ready_step(service: &str, id: &InstanceId) -> timeshare_domain::dev_run::DevRunLine {
     timeshare_domain::dev_run::DevRunLine {
         service: svc(service),
         step: DevRunStep::Ready {

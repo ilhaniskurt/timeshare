@@ -1,6 +1,7 @@
 //! The tab of one process: the output (with the failure text of a dev run above it), and the
 //! info panel at the right (110 columns and more) or at the bottom.
 
+use crate::commands::up::recorded_headline;
 use crate::view::ansi::Piece;
 use crate::view::model::{Model, newest_run};
 use crate::view::tabs::Tab;
@@ -121,11 +122,12 @@ fn split_panel(body: Rect, screen_height: u16, has_instance: bool) -> (Panel, Re
 fn detail_lines(failure: &DevRunFailure, with_log: bool) -> Vec<String> {
     // The text starts with the message (which can have several lines), and `up` puts
     // `timeshare: ` before it; a failure that the app wrote itself has no prefix.
-    let head = format!("timeshare: {}", failure.message);
+    let message = recorded_headline(failure);
+    let head = format!("timeshare: {message}");
     let body = failure
         .text
         .strip_prefix(&head)
-        .or_else(|| failure.text.strip_prefix(failure.message.as_str()))
+        .or_else(|| failure.text.strip_prefix(message))
         .unwrap_or(&failure.text);
     let mut out = Vec::new();
     for line in body.lines() {
@@ -152,7 +154,7 @@ pub(crate) fn failure_lines(
     with_log: bool,
 ) -> Vec<Line<'static>> {
     let red = colored(Color::Red).add_modifier(Modifier::BOLD);
-    let message = wrapped(&failure.message, red, limit);
+    let message = wrapped(recorded_headline(failure), red, limit);
     let detail: Vec<Line<'static>> = detail_lines(failure, with_log)
         .iter()
         .flat_map(|line| wrapped(line, Style::default(), limit))
@@ -317,7 +319,7 @@ fn state_pieces(tab: &Tab, row: &InstanceRow) -> Vec<Piece> {
     if tab.gone {
         return vec![piece("stopped", color), piece(" · gone", dim())];
     }
-    vec![piece(state_word(state, row.instance.exit_code), color)]
+    vec![piece(state_word(&row.instance), color)]
 }
 
 fn branch_pieces(row: &InstanceRow) -> Vec<Piece> {
