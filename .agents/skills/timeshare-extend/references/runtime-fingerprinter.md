@@ -26,8 +26,9 @@ A runtime knows how to launch one kind of service (`command`, `dotnet`, `npm` ex
    `UPDATE_SCHEMA=1 cargo test -p timeshare-infra --test config schema_file_matches_generated`.
 5. Tests in the runtime module (`timeshare_domain::testing`), plus an e2e fixture in `fixtures/`
    if the runtime has real-world behaviour worth checking (hot reload, port delivery).
-6. Docs: `README.md` "Config reference", `plugin/skills/init/SKILL.md` (how to detect the runtime
-   in a repo), and maybe an `examples/` config.
+6. Docs: `README.md` "Config reference", the init skill (follow `init-skill.md`: how to detect
+   the runtime in a repo, and a checklist line for an existing file), and maybe an `examples/`
+   config.
 
 ## Fingerprinter
 

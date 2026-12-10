@@ -20,8 +20,9 @@ Never edit a user's project files. timeshare supplies values only through argv f
 4. Tests: `crates/timeshare-infra/tests/config.rs` (valid, invalid, unknown-key message). The
    `examples/*/timeshare.toml` files and `fixtures/timeshare.toml` are loaded by tests; update
    them if the key is required or changes their meaning.
-5. Docs: `README.md` "Config reference". `plugin/skills/init/SKILL.md` if the init skill should
-   write the key. The `timeshare init` template text is in `crates/timeshare-cli/src/commands/init.rs`.
+5. Docs: `README.md` "Config reference". The init skill: follow `init-skill.md` (a rule for a new
+   file and a checklist line for an existing one). The `timeshare init` template text is in
+   `crates/timeshare-cli/src/commands/init.rs`.
 6. Does the key change how a service is launched? Then it must be part of
    `ServiceConfig::launch_hash` (`timeshare-app/src/config.rs`), which decides whether a running
    instance matches the config, and so whether `up` joins or reports a mismatch

@@ -65,7 +65,16 @@ sessions missed the doc and plugin places most often.
 - New error or exit code → `references/exit-code.md`
 - `timeshare.toml` key, user config key or env var → `references/config-key.md`
 - New runtime adapter or fingerprinter → `references/runtime-fingerprinter.md`
+- Anything a `timeshare.toml` can use, or a changed default → also `references/init-skill.md`
 - New field in a stored or widely built struct (`Instance`, `ExitInfo`, ...) → `references/struct-field.md`
+
+## Every feature and the init skill
+
+The `init` plugin skill (`plugin/skills/init/SKILL.md`) writes new files and updates old ones.
+A change that a `timeshare.toml` can use or must react to updates it in the same commit: a
+new or renamed key or section, a new runtime, a changed default (such as the agent `linger`),
+or a new rule for a value (such as `start_order` with `depends_on`). See
+`references/init-skill.md`.
 
 ## Before you design
 
