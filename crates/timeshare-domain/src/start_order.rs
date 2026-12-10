@@ -6,7 +6,7 @@ use crate::time::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-/// The port of an instance that never listens (the null port of a held launch).
+/// The port that a `--no-deps` instance gets for a missing dependency: nothing listens on it.
 pub const NULL_PORT: u16 = 1;
 
 /// `starting (waiting for api, db)`: the state word of a held instance. The word alone when

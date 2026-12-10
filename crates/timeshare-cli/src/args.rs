@@ -331,8 +331,9 @@ pub(crate) struct UpArgs {
     #[arg(long, value_name = "KEY=VALUE")]
     pub env: Vec<String>,
     /// Start order of a service of this run: SERVICE=N (repeatable; a later value for the
-    /// same service wins). A lower N starts first, and a service with no N starts before
-    /// the ones that have one. It replaces `start_order` of timeshare.toml for this call.
+    /// same service wins). A service with an N waits for a service of the checkout
+    /// with another N that still starts. A service with no N never waits and is never waited
+    /// for. It replaces `start_order` of timeshare.toml for this call.
     #[arg(long, value_name = "SERVICE=N", value_parser = start_order_value)]
     pub start_order: Vec<String>,
     /// Run only the services you name: their dependencies are not started or waited for,
