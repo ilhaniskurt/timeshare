@@ -139,15 +139,18 @@ Other sessions, and the user, depend on the instances you see.
     `no_deps: true`; needs a service name) runs only `web`. A dependency that does not run gets
     the null address (port 1), so a call to it fails at once with "connection refused", and
     `ls` and `up` show `web (without api)`. That is expected: backend calls fail until
-    the dependency runs. To connect it, run `timeshare restart web` or a plain
-    `timeshare up web` (it relaunches `web` with the dependencies and says `reconnected`).
+    the dependency runs. To connect it, run a plain `timeshare up web`: it starts the
+    dependencies and relaunches `web` with them (action `reconnected`). `timeshare restart web`
+    keeps `--no-deps`: it connects `web` only to a dependency that already runs, and starts none.
     Use `--no-deps` only when the work needs no backend.
 16. **After a failed `up`, a dependency is released.** When `up` fails with exit 14
-    (`readiness_failed`), the dependencies that it started only for the failed service lose
-    your claim again (`error.released`: `service`, `instance`, `stops_at`; the message has one
-    line each). They keep running and stop by themselves after their linger unless another
-    session holds them, so a new `up` inside that time joins them with no new build. Read the
-    log of the service that failed, fix it, and run `up` again; there is nothing to leave.
+    (`readiness_failed`), the claims that it added on services you did not name (a start or a
+    join), and that no service you named that came up needs, are removed again
+    (`error.released`: `service`, `instance`, `stops_at`; the message has one line each). The
+    instances keep running; one that nobody else holds stops after its linger (`stops_at`;
+    `null` when another session holds it), so a new `up` inside that time joins it with no new
+    build. The service that failed keeps your claim: read its log, fix it and run `up` again,
+    or `leave` it when you give up.
 
 ## Setup and update
 

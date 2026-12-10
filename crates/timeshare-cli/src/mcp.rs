@@ -215,9 +215,10 @@ pub(crate) struct UpParams {
     /// state directory in clear text: never pass a secret.
     env: Option<BTreeMap<String, String>>,
     /// Start order of the services of this call (service name to number 0 to 65535). A lower
-    /// number starts first, and an instance waits for the earlier ones that are still
-    /// building. It replaces `start_order` of timeshare.toml for this call and has no effect
-    /// on a service that `up` joins. A name that is not a service of the call is a usage error.
+    /// number starts first, and an instance waits for any service of the checkout with
+    /// another number that is still building. It replaces `start_order` of timeshare.toml
+    /// for this call and has no effect on a service that `up` joins. A name that is not a
+    /// service of the call is a usage error.
     start_order: Option<BTreeMap<String, u16>>,
     /// Run only the services you name: their dependencies are not started or waited for, and
     /// a missing dependency gets a null address (port 1). Needs `services`. Not with
@@ -456,14 +457,14 @@ instance of that variant, mode \"shared\" does not help: use the same pairs, or 
 name). variant starts or joins an instance with other env, for example \
 a test database, next to the default one (the project's timeshare.toml names the variants; \
 data.services[].variant says which one an instance runs in). start_order (service name to \
-number) starts the services of the call in that order: an instance waits for the earlier ones \
-that are still building, and data.services[].waited_for lists what it waited for. no_deps (needs \
+number) starts the services of the call in that order: an instance waits for any service of the \
+checkout with another number that is still building, and data.services[].waited_for lists what it waited for. no_deps (needs \
 services) runs only the named services: a dependency that is not running gets a null address \
 (port 1), and data.services[].without lists the dependencies an instance runs without; a later \
 up of that service without no_deps relaunches it with them (action \"reconnected\"). A mismatch hint that offers `--shared-deps` maps to \
 shared_deps: true. \
 ls is read-only; up is idempotent and is how you get a URL. Other codes: \
-capacity_refused, take_refused, forbidden, readiness_failed (see logs; error.released lists the dependencies that this up started only for the failed service and gave up again: they keep running and stop by themselves unless a session joins them), busy (try again \
+capacity_refused, take_refused, forbidden, readiness_failed (see logs; error.released lists the claims that this up added on services it did not name, and that no named service that came up needs, and gave up again: the instances keep running, and one that no other session holds stops after its linger, stops_at null when another session holds it; the failed service keeps its claim), busy (try again \
 in a few seconds), state_schema (a state file is from a newer timeshare, or an instance of an older one is still recorded: tell the user), \
 external_failed, unknown_install, needs_yes, source_conflict (the last four come from \
 `timeshare setup` and `timeshare update`, which you run only when the user asks). Pass cwd when you work outside the session's project dir (e.g. a \

@@ -181,13 +181,15 @@ Key notes:
   service with no `start_order` never waits and is never waited for. The instance of a waiting
   service exists at once: `ls` and the viewer show it as `starting (waiting for api)`, and
   another session can join it. It launches when the services it waits for are ready, or have
-  failed (the log of the instance says so). A wait has a time limit: the readiness timeout of
-  each service it waits for, plus 5 seconds. When the limit passes, the instance starts
-  anyway. `restart` does not wait. `depends_on` has precedence: when a service depends on
+  failed (the log of the instance says so). A wait has a time limit. For each service it waits
+  for, the limit is the end of that service's own hold (when it is held too, else now) plus
+  its readiness timeout plus 5 seconds; the hold ends at the latest of these. When the limit
+  passes, the instance starts anyway. `restart` does not wait. `depends_on` has precedence: when a service depends on
   another, directly or through others, and both have a `start_order`, the dependent must not
   have the lower number (equal is valid), or the config is an error (exit 3) that names both
   services. A variant cannot change `start_order`. `timeshare up --start-order SERVICE=N`
-  replaces it for one call.
+  replaces it for one call; a service that is not in the run, a bad number, or an order that
+  contradicts `depends_on` is a usage error (exit 2), not the config error.
 - **`guard`.** Paths of extra scripts (e.g. `scripts/launch-dev.sh`) that the guard hook
   refuses for agents. Each runtime's own launch commands are always guarded.
 - **`inputs`, `input_groups`.** The files whose fingerprint decides whether a running
@@ -356,7 +358,7 @@ agent command while `up.by.human` counts its resolution.
 
 | Command | What it does |
 | --- | --- |
-| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--start-order SERVICE=N]... [--no-deps] [--variant NAME [--env KEY=VALUE]...]` | Join or start services. With no names, every enabled service. `--start-order` (repeatable) sets the `start_order` of a service for this call; a service that must wait for another that still starts is held (`waiting for api`). `--no-deps` (needs a service name; conflicts with `--shared-deps`) runs only the services you name: a dependency that does not run gets the null address (port 1, for example `http://localhost:1`), so a call to it fails at once, and `ls` and `up` show `web (without api)`. A plain `up web` later, or `restart web`, relaunches it with the dependencies (`reconnected`). `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database. `--env` (needs `--variant`) adds env for the services you name; a `--variant` that the config lacks, with `--env`, is an ad hoc variant. The values are kept in the state directory: no secrets |
+| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--start-order SERVICE=N]... [--no-deps] [--variant NAME [--env KEY=VALUE]...]` | Join or start services. With no names, every enabled service. `--start-order` (repeatable) sets the `start_order` of a service for this call; a service that must wait for another that still starts is held (`waiting for api`). `--no-deps` (needs a service name; conflicts with `--shared-deps`) runs only the services you name: a dependency that does not run gets the null address (port 1, for example `http://localhost:1`), so a call to it fails at once, and `ls` and `up` show `web (without api)`. A plain `up web` later starts the dependencies and relaunches `web` with them (`reconnected`). `restart web` keeps `--no-deps`: it connects `web` only to a dependency that already runs (else the null address again) and starts none. `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database. `--env` (needs `--variant`) adds env for the services you name; a `--variant` that the config lacks, with `--env`, is an ad hoc variant. The values are kept in the state directory: no secrets |
 | `timeshare restart <svc> [--variant NAME] [--take CAP [--from INSTANCE]] [--force]` | Restart a service you hold, in place, on the same port (`--force` restarts one you do not hold). `--variant` restarts the instance in that variant |
 | `timeshare ls [--mine] [--all-projects]` | List instances, URLs, holders, notes |
 | `timeshare leave [svc...] [--variant NAME] [--all] [--now]` | Stop holding services (every instance of them, or with `--variant` only those in that variant). `--now` also stops, at once, each instance that this call left and that no live holder uses, so that its port is free (a command that starts its own servers in this checkout, such as a Playwright `webServer` or `make verify`, needs that). An instance that another session holds keeps running; one that this call did not hold is never touched. Prints `left <ids>`, and one `stopping <ids>` line when some instances stop. `--json` has `left`, `stopped`, `kept` (`instance`, the `holders` that keep it up, and a `reason` when the instance did not stop and no live holder is the cause) and `lingering` (`instance`, `port`, `until` in milliseconds since the epoch: the instances that this call left and that wait out their linger, without `--now`). MCP: `now: true` |
@@ -483,9 +485,10 @@ Fields that the start order adds (each is left out when empty):
   for. Its `state` stays `starting`, and the text of `ls` and the viewer says
   `starting (waiting for api)`.
 - `error.released` of a readiness error (exit 14, `code` `readiness_failed`): when an `up`
-  fails, the dependencies that it started only for the failed service lose the claim of this
-  session again. A claim from before the call, a service the call named, and what a named
-  service that came up needs stay. The instances keep running. Each entry has `service`,
+  fails, each claim that this `up` added (a start or a join) on a service that the call did not
+  name, and that no named service that came up needs, is removed again. A claim from before
+  the call, a service the call named, and what a named service that came up needs stay. The
+  instances keep running; one that no other session holds stops after its linger. Each entry has `service`,
   `instance` and `stops_at` (milliseconds since the epoch: when the instance stops if no
   session joins it; `null` while another session holds it). The message has one line for each
   entry: `api stays up until 13:05 UTC unless a session joins it`, or `api stays up: other
