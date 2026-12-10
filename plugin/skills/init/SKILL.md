@@ -1,6 +1,6 @@
 ---
 name: init
-description: 'Use when the user asks to set up, initialise or configure timeshare for a project, to create, regenerate or fill in a timeshare.toml, or to add a service, capability or profile to one. Also use when a `timeshare` command printed "config error: no timeshare.toml" (exit 3) and the user wants timeshare in this repo. Not for starting or joining services: that is the `timeshare` skill.'
+description: 'Use when the user asks to set up, initialise or configure timeshare for a project, to create, regenerate, update or fill in a timeshare.toml (also an older one written before newer keys existed), or to add a service, capability, profile or variant to one. Also use when a `timeshare` command printed "config error: no timeshare.toml" (exit 3) and the user wants timeshare in this repo. Not for starting or joining services: that is the `timeshare` skill.'
 argument-hint: '[instructions, e.g. "api and web only; the payments sandbox allows one listener"]'
 ---
 
@@ -21,10 +21,13 @@ only those services.
   machine-only setting). Do not edit any other project file. timeshare supplies values only
   through argv and env, and it never edits project files.
 - Do not start, stop or join services. Do not run the project's dev commands to test them.
-- If a `timeshare.toml` exists, read it and change only what the user asked for. Show the
-  diff before you write. Never replace the file without the user's OK.
+- If a `timeshare.toml` exists, follow "Existing timeshare.toml" below. Show the diff before
+  you write. Never replace the file without the user's OK.
 
 ## Steps
+
+These steps write a new file. When `timeshare.toml` exists, do steps 1 and 2, then go to
+"Existing timeshare.toml".
 
 1. **Find the root.** Run `git rev-parse --show-toplevel`. The file goes there. `name` is
    the repo directory name in lowercase, unless the user gives one.
@@ -60,6 +63,46 @@ only those services.
 9. **Report**: the services, their runtimes and preferred ports, the capabilities, the
    profiles, any project file that needs a change you did not make (see "Hard-coded URLs"),
    and the next command: `timeshare up <service>`.
+
+## Existing timeshare.toml
+
+The file may be older than the installed `timeshare` and miss keys that newer versions added.
+
+1. Read the file. Run `timeshare doctor`. If it exits 3, its `config:` line names the key
+   that does not load: fix only that key and include the fix in the diff.
+2. If the user named a change ("add the worker", "add a testdb variant"), make only that
+   change. Then tell the user, in one line, that you can check the rest of the file against
+   the current rules.
+3. If the user asked to set up, update, check or regenerate timeshare, check the file:
+   do steps 3 to 5 of "Steps", and compare the result and every rule in this skill with the
+   file. Go through each line of the checklist below.
+4. Keep what the user wrote: values, comments, key order and services you would not have
+   made. Do not add a key with its default value. Do not remove a service, key or comment,
+   and do not change a value the project does not contradict. When the repo contradicts a
+   value (a project path or a port that changed), propose the change with its source.
+5. Show one list of proposals, each with the file and the reason, and the diff. Offer a
+   variant only as a question. Write nothing until the user agrees. Then edit the file in
+   place (do not write a new file over it) and do step 8 of "Steps" (`timeshare doctor`).
+
+Checklist for an existing file (one line for each feature that a file may lack):
+
+- Services: each server that step 3 of "Steps" finds has a service. A service whose
+  `project`, `dir` or `cwd` no longer exists is reported, not removed.
+- `start_order`: services that build into shared output (two dotnet services with a common
+  `ProjectReference`) and have no `start_order`.
+- `linger`: a slow service (a large dotnet solution, an emulator) with no `linger`. An
+  instance that an agent starts now lingers 2 minutes by default, not 10.
+- `depends_on`, `env` templates and hard-coded URLs: a frontend that calls an API through a
+  fixed URL instead of `{services.<name>.url}` (see "Hard-coded URLs").
+- `inputs`: a dotnet service with a `ProjectReference` outside its directory that its
+  `inputs` do not cover.
+- `input_groups`: a migrations directory with no `migrations` group.
+- `guard`: a launch script of the repo that no service lists.
+- npm port delivery: a Vite service without `port_arg = "--port"` and `--strictPort`.
+- `ready`: a health endpoint that `ready` does not use.
+- Capabilities: an integration that allows few users and has no capability.
+- `[variants.<name>]`: a test or scratch database and no variant (ask, do not add).
+- `[profiles.default]`: missing.
 
 ## Service rules
 
