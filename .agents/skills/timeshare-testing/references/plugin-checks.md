@@ -54,6 +54,18 @@ Grader rules for a case whose prompt forbids tools ("Do not run shell commands")
   password from a file, or that showed `Password=<placeholder>`, until the rule said that a
   placeholder and naming the file are allowed.
 
+- Say what a rule that protects a file allows. A rule "does not propose to change
+  `launchSettings.json`" failed answers that only read a port from that file. Say also that a
+  diff that leaves out unchanged lines keeps them, that an offer to make a change once the user
+  says yes is not a change, and that a path in `inputs` is not a service.
+
+`--case` takes one glob, and a second `--case` replaces the first (`init-*`, not
+`init-{a,b}`). A drop after a skill change is a regression only when the old skill, graded by
+the same rules, does better. Run the old skill from a copy:
+`git archive HEAD plugin | tar -x -C <scratch>`, then in `<scratch>/plugin` the same
+`claude plugin eval` with `--trust-plugin`. Before you blame the skill, read the failing and the
+passing answers side by side: if they say the same thing, the grader is at fault.
+
 The judge gives no reason, only `judge votes`. To find the rule that fails, copy the case into a
 scratch eval dir under `plugin/` with one grader file per rule (`graders/rule1.md`, ...; each
 has the header and one rule), run `claude plugin eval . --eval-dir <dir> --ablation none
