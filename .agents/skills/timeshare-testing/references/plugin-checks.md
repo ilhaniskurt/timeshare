@@ -7,10 +7,18 @@ code or an MCP tool that the plugin skill describes.
 1. `claude plugin validate plugin`
 2. `cargo nextest run -p timeshare-cli -E 'binary(plugin_files)'`. It checks that the plugin
    version equals the crate version, that the JSON files parse, and that the shim works.
-3. The evals: `cd plugin && claude plugin eval .`. Each case is `plugin/evals/<case>/prompt.md`
-   plus `graders/rules.md` (an LLM grader with PASS/FAIL rules). Each run calls a model. Run
-   one case several times rather than all cases once when you test a change in a skill. One
+3. The evals: `cd plugin && claude plugin eval . --judge-model sonnet -j 3`. Each case is
+   `plugin/evals/<case>/prompt.md` plus `graders/rules.md` (an LLM grader with PASS/FAIL
+   rules). Each run calls a model; the whole suite costs about $10 and 10 minutes. Run one
+   case several times rather than all cases once when you test a change in a skill. One
    known gap: when the agent only plans and makes no tool call, the skill may not load.
+   Keep `--judge-model sonnet`: the default judge (haiku) failed `background-e2e-end-of-turn`
+   in 2 of 3 runs whose answers met every rule, and sonnet passed the same case 3 of 3. A
+   grader file cannot set its own model (`model:` is an unknown key). Before you change a
+   case's rules because of a failure, read the answer (`aggregate-result.json`, the grader's
+   `evidence`) and check whether it meets the rules.
+   Each case runs with and without the plugin. A new case must fail without it; a case that
+   passes without it tests the hook text (guard denial, start context), not the skill.
    The runner does not fire hooks or start the MCP server (no mock). A case puts the hook
    text (session start, subagent start, a guard denial) into `prompt.md` itself. A subagent
    case starts the prompt with "You are a subagent" and the `SubagentStart` text. Pass
