@@ -80,17 +80,20 @@ enum HookEvent {
     UserPromptSubmit,
     PreToolUse,
     PostToolUse,
+    /// A tool call that failed: an MCP error result, or a Bash exit code other than 0.
+    PostToolUseFailure,
     Stop,
     SessionEnd,
     SubagentStart,
 }
 
 impl HookEvent {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::SessionStart,
         Self::UserPromptSubmit,
         Self::PreToolUse,
         Self::PostToolUse,
+        Self::PostToolUseFailure,
         Self::Stop,
         Self::SessionEnd,
         Self::SubagentStart,
@@ -108,6 +111,7 @@ impl HookEvent {
             Self::UserPromptSubmit => "UserPromptSubmit",
             Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
+            Self::PostToolUseFailure => "PostToolUseFailure",
             Self::Stop => "Stop",
             Self::SessionEnd => "SessionEnd",
             Self::SubagentStart => "SubagentStart",
@@ -222,7 +226,8 @@ fn dispatch(
             None => Ok(None),
         },
         HookEvent::UserPromptSubmit => news(ActivityKind::Active),
-        HookEvent::PostToolUse => {
+        // A failed `up` is still an `up` that the subagent called.
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure => {
             // Counted before the activity, so that a failure there loses nothing.
             if input.in_subagent() && input.is_up_call() {
                 count(Fact::SubagentUp);

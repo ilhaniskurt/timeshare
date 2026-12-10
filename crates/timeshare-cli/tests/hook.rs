@@ -332,6 +332,10 @@ fn every_event(command: &str) -> Vec<(&'static str, Value)> {
             "PostToolUse",
             json!({"tool_name": "Bash", "tool_input": {"command": command}}),
         ),
+        (
+            "PostToolUseFailure",
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "error": "Exit code 1"}),
+        ),
         ("Stop", json!({})),
         ("SessionEnd", json!({"reason": "other"})),
         (
@@ -542,6 +546,29 @@ fn posttooluse_emits_events_once() -> TestResult {
     assert!(context.starts_with("[timeshare] "), "{context}");
     assert!(context.contains("api"), "{context}");
     assert_eq!(post()?, "", "the second call is silent");
+    Ok(())
+}
+
+/// A failed tool call is the first activity after a crash as often as a good one.
+#[test]
+fn a_failed_tool_call_emits_the_events_in_its_own_event() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sess = Sess::new("s-1")?;
+    let key = world.start(&sess)?.key;
+    let sup = KillOnDrop::sleeper()?;
+    let inst = world.put_api(&sup, &[key])?;
+    world.put_event(&inst, EventKind::Crashed { code: Some(1) })?;
+
+    let failed = || {
+        world.hook_here(
+            &sess,
+            "PostToolUseFailure",
+            &json!({"tool_name": "Bash", "tool_input": {"command": "false"}, "error": "Exit code 1"}),
+        )
+    };
+    let context = context_of(&failed()?, "PostToolUseFailure")?;
+    assert!(context.contains("api"), "{context}");
+    assert_eq!(failed()?, "", "the second call is silent");
     Ok(())
 }
 

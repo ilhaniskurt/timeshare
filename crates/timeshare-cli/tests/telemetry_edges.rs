@@ -258,12 +258,23 @@ fn guard_denial_records_shape_and_subagent() -> TestResult {
 
 #[test]
 fn post_tool_use_counts_up_in_a_subagent() -> TestResult {
+    counts_up_in_a_subagent("PostToolUse")
+}
+
+/// A failed `up` (an MCP error result, a Bash exit code other than 0) comes as this event.
+#[test]
+fn post_tool_use_failure_counts_up_in_a_subagent() -> TestResult {
+    counts_up_in_a_subagent("PostToolUseFailure")
+}
+
+#[track_caller]
+fn counts_up_in_a_subagent(event: &str) -> TestResult {
     let world = World::new()?;
     let hook = |cwd: &Path, tool: &str, command: Option<&str>, agent: Option<&str>| {
         let mut input = json!({
             "session_id": "s1",
             "cwd": cwd,
-            "hook_event_name": "PostToolUse",
+            "hook_event_name": event,
             "tool_name": tool,
             "tool_input": command.map_or_else(|| json!({}), |c| json!({"command": c})),
         });

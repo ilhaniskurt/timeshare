@@ -318,7 +318,7 @@ instance shows as "repeat ups" and is left out of the share rate.
 
 The report tells who ran the commands. `Agents` counts the commands of agents (MCP and
 CLI, with the share of each), the sessions that started in a timeshare project, how many
-of them called `up`, the `up` calls made inside subagents, the guard denials by shape (`direct`, `script`, `wrapper`, `dll`, `binary`) and
+of them called `up`, the `up` calls made inside subagents (also those that failed), the guard denials by shape (`direct`, `script`, `wrapper`, `dll`, `binary`) and
 the `up` calls that named a variant (`variants`; one for each call, never the name).
 `You` counts the commands that a person typed in a terminal. Days that were recorded
 before the caller was kept (before 0.1.3) show as one block, `Before 0.1.3`, and only

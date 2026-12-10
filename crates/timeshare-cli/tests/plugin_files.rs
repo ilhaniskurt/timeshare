@@ -82,6 +82,7 @@ fn plugin_files_parse_and_reference_existing_shim() -> TestResult {
         names,
         [
             "PostToolUse",
+            "PostToolUseFailure",
             "PreToolUse",
             "SessionEnd",
             "SessionStart",
