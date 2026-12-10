@@ -125,7 +125,7 @@ impl std::error::Error for TransitionError {}
 /// One running (or recently run) service process group and its bookkeeping.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "a stored record: each flag is one separate fact that old state files already hold"
+    reason = "a stored record: each flag is one separate fact that the state file keeps as a field of its own"
 )]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
@@ -318,6 +318,17 @@ impl Instance {
     /// Whether `session` holds this instance.
     pub fn held_by(&self, session: &SessionKey) -> bool {
         self.holders.iter().any(|c| &c.session == session)
+    }
+
+    /// The hold of an instance that waits for its first launch: only while it is Starting or
+    /// Restarting. In any other state a stored hold is stale and nothing shows it.
+    pub fn active_hold(&self) -> Option<&Hold> {
+        self.hold.as_ref().filter(|_| {
+            matches!(
+                self.state,
+                InstanceState::Starting | InstanceState::Restarting
+            )
+        })
     }
 
     /// Starting or Restarting with no readiness outcome.

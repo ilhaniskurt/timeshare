@@ -808,17 +808,6 @@ pub(super) struct Settled {
     gone: BTreeSet<InstanceId>,
 }
 
-/// The hold of an instance that waits for its first launch: only while it is starting or
-/// restarting.
-fn active_hold(inst: &Instance) -> Option<&Hold> {
-    inst.hold.as_ref().filter(|_| {
-        matches!(
-            inst.state,
-            InstanceState::Starting | InstanceState::Restarting
-        )
-    })
-}
-
 /// [`wait_settled`], then the first failure in layer order as an error.
 pub(super) fn wait_ready(ex: &Exec<'_>, committed: &[Committed]) -> Result<Settled, AppError> {
     let settled = wait_settled(ex, committed)?;
@@ -967,7 +956,7 @@ fn note_joined_hold(ex: &Exec<'_>, c: &Committed, settled: &mut Settled) -> Resu
     let Some(inst) = ex.deps.store.instance(&c.instance)? else {
         return Ok(());
     };
-    if let Some(hold) = active_hold(&inst) {
+    if let Some(hold) = inst.active_hold() {
         let blockers = hold.services();
         ex.options.observer.waiting(&c.service, &blockers)?;
         settled.waited_for.insert(c.instance.clone(), blockers);
@@ -1015,7 +1004,7 @@ fn poll_one(
         };
         return settle(ex, settled, c, outcome);
     }
-    let hold = active_hold(&inst);
+    let hold = inst.active_hold();
     if let Some(hold) = hold.filter(|h| now < h.until) {
         if !settled.waited_for.contains_key(&c.instance) {
             let blockers = hold.services();

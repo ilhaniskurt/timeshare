@@ -175,7 +175,7 @@ fn a_variant_instance_is_a_row_of_its_own_that_names_the_variant() -> TestResult
 }
 
 #[test]
-fn a_held_instance_keeps_its_state_word_short_and_one_without_a_dependency_says_so() -> TestResult {
+fn a_held_instance_says_waiting_and_one_without_a_dependency_says_so() -> TestResult {
     let mut v = spec_view();
     let held = &mut v.worktrees[0].instances[0];
     held.instance.state = InstanceState::Starting;
@@ -196,12 +196,38 @@ fn a_held_instance_keeps_its_state_word_short_and_one_without_a_dependency_says_
     let shot = render(&model, 124, 32)?;
     let row = shot.row(body_row(&shot, "http://localhost:5801")?);
     assert!(
-        row.contains("starting") && !row.contains("waiting"),
+        row.contains("waiting") && !row.contains("starting"),
         "{row}"
     );
     let row = shot.row(body_row(&shot, "http://localhost:5802")?);
     assert!(
         row.contains(&format!("{lonely_name} (without db)")),
+        "{row}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stale_hold_of_a_stopping_instance_shows_plain_stopping() -> TestResult {
+    let mut v = spec_view();
+    let row = &mut v.worktrees[0].instances[0];
+    row.instance.state = InstanceState::Stopping {
+        reason: StopReason::Requested,
+    };
+    row.instance.url = "http://localhost:5801".into();
+    row.instance.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: row.instance.generation.clone(),
+            service: svc("api"),
+        }],
+        until: Timestamp(9),
+    });
+    let model = model_of(v, (124, 32));
+    let shot = render(&model, 124, 32)?;
+    let row = shot.row(body_row(&shot, "http://localhost:5801")?);
+    assert!(
+        row.contains("stopping") && !row.contains("waiting"),
         "{row}"
     );
     Ok(())

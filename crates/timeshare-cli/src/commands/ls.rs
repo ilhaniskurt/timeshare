@@ -80,8 +80,7 @@ impl From<&InstanceView> for InstanceLine {
             holders: v.holders.iter().map(HolderView::from).collect(),
             stale: v.stale.clone(),
             waiting_for: i
-                .hold
-                .as_ref()
+                .active_hold()
                 .map_or_default(Hold::services)
                 .into_iter()
                 .map(|s| s.0)

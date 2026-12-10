@@ -120,8 +120,7 @@ pub(crate) fn state_word(inst: &Instance) -> String {
         InstanceState::Stopped { reason } => format!("stopped ({})", reason_text(reason)),
         InstanceState::Starting | InstanceState::Restarting => {
             let waits_for: Vec<String> = inst
-                .hold
-                .as_ref()
+                .active_hold()
                 .map_or_default(Hold::services)
                 .into_iter()
                 .map(|s| s.0)

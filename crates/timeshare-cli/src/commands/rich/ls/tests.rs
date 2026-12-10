@@ -144,6 +144,34 @@ fn a_held_instance_says_what_it_waits_for_and_one_without_a_dependency_says_so()
 }
 
 #[test]
+fn a_stale_hold_of_an_instance_that_is_not_starting_shows_no_waiting_words() -> TestResult {
+    use timeshare_domain::instance::{Blocker, Hold, StopReason};
+    let stopping = InstanceState::Stopping {
+        reason: StopReason::Requested,
+    };
+    let mut stale = shown("rota-1a2b3c4d", "web", stopping, Vec::new());
+    stale.instance.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: timeshare_domain::ids::InstanceId("api-1".into()),
+            generation: stale.instance.generation.clone(),
+            service: ServiceName("api".into()),
+        }],
+        until: Timestamp(9),
+    });
+    let v = list(vec![stale]);
+
+    let out = text(&v, false, 120);
+
+    assert!(
+        out.contains("stopping") && !out.contains("waiting"),
+        "{out}"
+    );
+    let json = serde_json::to_value(&v)?;
+    assert!(json["instances"][0].get("waiting_for").is_none(), "{json}");
+    Ok(())
+}
+
+#[test]
 fn what_does_not_fit_a_column_is_a_dim_row_under_the_instance() {
     let mut a = shown(
         "rota-1a2b3c4d",

@@ -657,6 +657,30 @@ fn a_held_instance_line_says_what_it_waits_for() -> TestResult {
 }
 
 #[test]
+fn a_stale_hold_of_a_ready_instance_adds_no_waiting_words() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 1000)?;
+    inst.url = "http://localhost:3000".into();
+    inst.state = InstanceState::Ready;
+    inst.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: inst.generation.clone(),
+            service: ServiceName("api".into()),
+        }],
+        until: Timestamp(9_000_000),
+    });
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    let line = block_lines(&report)?[1].clone();
+    assert!(line.contains("(ready, no holders)"), "{line}");
+    assert!(!line.contains("waiting"), "{line}");
+    Ok(())
+}
+
+#[test]
 fn a_held_instance_has_no_uptime_yet() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let mut inst = running(&world, "web", MAIN, 1000)?;

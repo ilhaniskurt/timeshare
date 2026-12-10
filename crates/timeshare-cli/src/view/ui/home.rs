@@ -319,9 +319,12 @@ fn instance_row(model: &Model, view: &ProjectView, row: &InstanceRow, digits: us
 }
 
 /// The state in the room of column B: `crashed (137)`, `stopped` without its reason, and
-/// `starting` without what a held instance waits for (the panel of its tab says it).
+/// `waiting` for a held instance without what it waits for (the panel of its tab says it).
 fn state_cell(inst: &Instance) -> String {
     match inst.state {
+        InstanceState::Starting | InstanceState::Restarting if inst.active_hold().is_some() => {
+            "waiting".to_owned()
+        }
         InstanceState::Starting | InstanceState::Restarting => inst.state.as_str().to_owned(),
         InstanceState::Crashed => inst
             .exit_code

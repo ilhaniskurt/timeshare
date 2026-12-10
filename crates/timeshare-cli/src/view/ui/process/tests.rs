@@ -601,6 +601,7 @@ fn a_readiness_failure_that_released_a_dependency_shows_each_line_once() -> Test
             service: svc("api"),
             instance: InstanceId("demo.api.1.0".into()),
             stops_at: None,
+            failed: false,
         }],
     });
     let mut model = planned_then_failed(end, (124, 32));
