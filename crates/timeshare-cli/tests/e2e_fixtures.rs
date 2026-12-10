@@ -11,12 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use support::{Project, Session, alive, enabled, link_node_modules, try_wait_for};
-use timeshare_app::ports::events::EventLog as _;
 use timeshare_app::testing::TestResult;
 use timeshare_domain::event::{Event, EventKind};
 use timeshare_domain::instance::InstanceState;
 use timeshare_domain::session::SessionKey;
-use timeshare_infra::JsonlEventLog;
 
 /// Long enough for a rebuild by `dotnet watch` on a loaded machine.
 const RELOAD_WAIT: Duration = Duration::from_secs(120);
@@ -398,43 +396,67 @@ fn dev_up_starts_a_dependent_after_its_parent_exits() -> TestResult {
     Ok(())
 }
 
+/// The fixture config with `web` in the layer of `api`: the `depends_on` would put it in a
+/// later layer, and only `--start-order` can hold a service of the same layer.
+#[track_caller]
+fn same_layer_config() -> TestResult<String> {
+    let text = fs::read_to_string(fixtures().join("timeshare.toml"))?;
+    let same_layer = text.replace(
+        "depends_on = [\"api\"]\nenv = { API_URL = \"{services.api.url}\" }",
+        "env = { API_URL = \"http://localhost:1\" }",
+    );
+    assert_ne!(
+        same_layer, text,
+        "the fixture has the web service as expected"
+    );
+    Ok(same_layer)
+}
+
 #[test]
-fn a_start_order_starts_web_after_api_is_ready() -> TestResult {
+fn a_start_order_holds_web_until_api_is_ready() -> TestResult {
     if !enabled() {
         return Ok(());
     }
     let p = project()?;
-    let a = Session::new("sess-a1")?;
+    p.write_config(&same_layer_config()?)?;
+    let (_up, _output) = p.spawn_human(&[
+        "up",
+        "api",
+        "web",
+        "--start-order",
+        "api=1",
+        "--start-order",
+        "web=2",
+    ])?;
 
-    let data = p.json_in(
-        &a,
-        &p.root(),
-        &[
-            "up",
-            "api",
-            "web",
-            "--start-order",
-            "api=1",
-            "--start-order",
-            "web=2",
-        ],
-    )?;
+    // `web` is committed with the hold and has no child until api is ready: the child is
+    // what a launch records.
+    let (mut held, mut api_ready_at_launch) = (false, false);
+    let launched = try_wait_for(RELOAD_WAIT, || {
+        let find = |all: Vec<_>, name: &str| -> Option<_> {
+            all.into_iter()
+                .find(|i: &timeshare_domain::instance::Instance| i.key.service.0 == name)
+        };
+        let Some(web) = find(p.instances()?, "web") else {
+            return Ok(false);
+        };
+        held |= web.child.is_none() && web.hold.is_some();
+        if web.child.is_none() {
+            return Ok(false);
+        }
+        // Read after `web`: api was ready before the launch that `web` shows.
+        let api = find(p.instances()?, "api").ok_or("api is gone")?;
+        api_ready_at_launch = api.state == InstanceState::Ready;
+        Ok(true)
+    })?;
 
-    assert_eq!(service(&data, "api")?["readiness"], "ready");
-    assert_eq!(service(&data, "web")?["readiness"], "ready");
-    // `events` leaves out what the session did itself, such as the start, so read the log.
-    let mut events: Vec<Event> = Vec::new();
-    JsonlEventLog::new(p.state.path().to_path_buf())
-        .visit_after(0, &mut |e| events.push(e.clone()))?;
-    let seq_of = |service: &str, wanted: fn(&EventKind) -> bool| {
-        events
-            .iter()
-            .find(|e| e.service.0 == service && wanted(&e.kind))
-            .map(|e| e.seq)
-            .ok_or_else(|| format!("no such event of {service} in {events:?}"))
-    };
-    let api_ready = seq_of("api", |k| matches!(k, EventKind::Ready { .. }))?;
-    let web_started = seq_of("web", |k| matches!(k, EventKind::Started))?;
-    assert!(api_ready < web_started, "{events:?}");
+    assert!(launched, "web never launched: {:?}", p.instances()?);
+    assert!(held, "web was never seen held");
+    assert!(api_ready_at_launch, "web launched before api was ready");
+    let both_ready = try_wait_for(RELOAD_WAIT, || {
+        let all = p.instances()?;
+        Ok(all.len() == 2 && all.iter().all(|i| i.state == InstanceState::Ready))
+    })?;
+    assert!(both_ready, "{:?}", p.instances()?);
     Ok(())
 }

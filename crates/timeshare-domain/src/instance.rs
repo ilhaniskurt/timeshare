@@ -328,8 +328,10 @@ impl Instance {
         ) && self.readiness.is_none()
     }
 
-    /// How long the instance has run, from `started_at`; none while a hold keeps the child
-    /// back.
+    /// How long the instance has run: from `started_at`, the commit time (a stored child
+    /// carries no launch time, only a start time in ticks since boot); zero while a hold
+    /// keeps the child back. After the hold ends it includes the time held. The stop fact
+    /// of the supervisor counts from the launch instead.
     pub fn uptime(&self, now: Timestamp) -> Duration {
         if self.hold.is_some() {
             return Duration::ZERO;

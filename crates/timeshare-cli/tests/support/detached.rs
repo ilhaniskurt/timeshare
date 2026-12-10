@@ -194,8 +194,9 @@ pub(crate) fn finish(dir: &Path, limit: Duration) -> Option<Output> {
 }
 
 /// A state dir, a git repo with a config, a home and a port range of its own. Dropping it
-/// ends the human claims, force-stops `api` and every service that has an instance, waits for the instance files to go, and kills
-/// what is left of its servers, each only while it is still the process that was seen.
+/// ends the human claims, force-stops `api` and every service that has an instance, waits
+/// for the instance files to go, and kills what is left of its servers, each only while it
+/// is still the process that was seen.
 /// Unless the test is panicking, it asserts that nothing was left.
 pub(crate) struct Detached {
     pub state: TempDir,

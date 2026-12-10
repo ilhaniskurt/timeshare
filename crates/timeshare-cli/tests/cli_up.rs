@@ -37,7 +37,7 @@ const WAIT: Duration = Duration::from_secs(20);
 const RUN_WAIT: Duration = Duration::from_secs(60);
 
 /// A state dir, a git repo with the config, and a port range of its own (see
-/// [`Detached`]; dropping it force-stops `api` and checks that no server is left).
+/// [`Detached`]; dropping it force-stops every service with an instance and checks that no server is left).
 struct World {
     inner: Detached,
 }
@@ -1130,9 +1130,9 @@ fn up_help_says_env_is_stored_in_the_state_directory_and_not_for_secrets() -> Te
 }
 
 /// The `[services.NAME]` table of a service whose `cmd` appends `start NAME <unix-ms>` to
-/// `file`, sleeps `delay` seconds, then either becomes ready (appends `ready NAME <unix-ms>`
+/// `file`, waits (`pause` is a shell command), then either becomes ready (appends `ready NAME <unix-ms>`
 /// and serves HTTP) or, when `fails`, exits 1.
-fn ordered_service(name: &str, file: &Path, order: u16, delay: u32, fails: bool) -> String {
+fn ordered_service(name: &str, file: &Path, order: u16, pause: &str, fails: bool) -> String {
     let stamp = |word: &str| {
         format!(
             r#"echo "{word} {name} $(date +%s%3N)" >> {}"#,
@@ -1147,7 +1147,7 @@ fn ordered_service(name: &str, file: &Path, order: u16, delay: u32, fails: bool)
             stamp("ready")
         )
     };
-    let script = format!("{}; sleep {delay}; {end}", stamp("start"));
+    let script = format!("{}; {pause}; {end}", stamp("start"));
     format!(
         "\n[services.{name}]\nruntime = \"command\"\ncmd = [\"sh\", \"-c\", '{script}', \"http.server\", \"{{port}}\"]\nready = {{ http = \"/\" }}\nstart_order = {order}\nlinger = \"1s\"\n"
     )
@@ -1177,16 +1177,29 @@ fn position(lines: &[(String, String)], kind: &str, service: &str) -> TestResult
         .ok_or_else(|| format!("no `{kind} {service}` line in {lines:?}"))?)
 }
 
+/// The pause of a service: `sleep` for `Some(seconds)`, else wait until the file `go` of
+/// `dir` exists.
+fn pause_of(delay: Option<u32>, dir: &Path) -> String {
+    match delay {
+        Some(seconds) => format!("sleep {seconds}"),
+        None => format!(
+            "until [ -e {} ]; do sleep 0.1; done",
+            dir.join("go").display()
+        ),
+    }
+}
+
 /// A world with `api` (order 1) and `worker` (order 2) that write their lines to the file
-/// that is returned next to the dir that holds it.
+/// that is returned next to the dir that holds it (and holds the `go` file).
 #[track_caller]
-fn ordered_world(delay: u32, api_fails: bool) -> TestResult<(TempDir, PathBuf, World)> {
+fn ordered_world(delay: Option<u32>, api_fails: bool) -> TestResult<(TempDir, PathBuf, World)> {
     let dir = TempDir::new()?;
     let file = dir.path().join("order");
+    let pause = pause_of(delay, dir.path());
     let config = format!(
         "name = \"demo\"\n{}{}",
-        ordered_service("api", &file, 1, delay, api_fails),
-        ordered_service("worker", &file, 2, delay, false)
+        ordered_service("api", &file, 1, &pause, api_fails),
+        ordered_service("worker", &file, 2, &pause, false)
     );
     let world = World::with_config(&config)?;
     Ok((dir, file, world))
@@ -1210,7 +1223,7 @@ fn line_of(ls: &Value, service: &str) -> Option<Value> {
 
 #[test]
 fn the_second_service_starts_after_the_first_is_ready() -> TestResult {
-    let (_dir, file, world) = ordered_world(2, false)?;
+    let (_dir, file, world) = ordered_world(Some(2), false)?;
 
     world.ok("sess-ab12", &["up", "api", "worker"])?;
 
@@ -1230,7 +1243,7 @@ fn the_second_service_starts_after_the_first_is_ready() -> TestResult {
 
 #[test]
 fn a_second_up_waits_for_the_first() -> TestResult {
-    let (_dir, file, world) = ordered_world(4, false)?;
+    let (dir, file, world) = ordered_world(None, false)?;
     let first = world
         .start("sess-ab12", &["up", "api"])
         .ok_or("the first up did not start")?;
@@ -1255,8 +1268,10 @@ fn a_second_up_waits_for_the_first() -> TestResult {
     let waiting = waiting.ok_or("a worker line")?;
     assert_eq!(waiting["waiting_for"], serde_json::json!(["api"]));
     assert_eq!(waiting["state"], "starting");
-    for dir in [&first, &second] {
-        let out = finish(dir).ok_or("an up did not finish")?;
+    // The api waits for this file, so worker was held for as long as the test wished.
+    fs::write(dir.path().join("go"), "")?;
+    for started in [&first, &second] {
+        let out = finish(started).ok_or("an up did not finish")?;
         assert_eq!(out.status.code(), Some(0), "{}", support::show(&out));
     }
 
@@ -1274,7 +1289,7 @@ fn a_second_up_waits_for_the_first() -> TestResult {
 
 #[test]
 fn a_failed_first_service_does_not_block_the_second() -> TestResult {
-    let (_dir, file, world) = ordered_world(1, true)?;
+    let (_dir, file, world) = ordered_world(Some(1), true)?;
 
     let out = world.run("sess-ab12", &["up", "api", "worker"])?;
 
