@@ -11,10 +11,28 @@ code or an MCP tool that the plugin skill describes.
    plus `graders/rules.md` (an LLM grader with PASS/FAIL rules). Each run calls a model. Run
    one case several times rather than all cases once when you test a change in a skill. One
    known gap: when the agent only plans and makes no tool call, the skill may not load.
+   The runner does not fire hooks or start the MCP server (no mock). A case puts the hook
+   text (session start, subagent start, a guard denial) into `prompt.md` itself. A subagent
+   case starts the prompt with "You are a subagent" and the `SubagentStart` text. Pass
+   `--output-dir` (for example under `target/`) so that no `plugin/evals/results/` is left
+   in the checkout.
 4. For a live check, use a scratch project outside the repo and
    `claude -p --plugin-dir <repo>/plugin`. Never run `claude plugin install` or
    `marketplace add` against the user's own Claude config. Use a scratch `HOME` when a test
-   or check must call the real `claude plugin` commands.
+   or check must call the real `claude plugin` commands. So that the check runs the code of
+   the checkout and nothing else:
+   - `cargo build -p timeshare-cli`, then set `TIMESHARE_BIN` to `target/debug/timeshare`
+     (the shim reads it first) and put a `timeshare` symlink to it first on `PATH` (the
+     agent's Bash calls). Otherwise the shim runs `~/.cargo/bin/timeshare`.
+   - `TIMESHARE_STATE_DIR=<scratch>/state`: the check's instances and telemetry stay out of
+     the user's state; `timeshare report` with that env shows the counters of the run.
+   - `--settings '{"enabledPlugins":{"timeshare@timeshare":false}}'`: an installed
+     timeshare plugin would also fire its hooks, with the installed binary.
+   - The scratch project is a git repo with a `timeshare.toml` that copies the service of
+     `fixtures/timeshare.toml` (for Vite: `port_arg = "--port"`, `args = ["--strictPort"]`)
+     and links `node_modules` from `fixtures/vite-min`.
+   - `--output-format stream-json --verbose` shows the subagent's tool calls (lines with
+     `parent_tool_use_id`).
 
 A new eval case: copy an existing case directory. Write the prompt as a user would, and write
 grader rules that a run without the plugin fails.
