@@ -821,3 +821,33 @@ fn a_new_instance_is_held_for_a_crashed_one_that_up_restarts() -> TestResult {
 
     script.log.check()
 }
+
+#[test]
+fn a_joined_held_instance_is_waited_for_without_wait_on_join() -> TestResult {
+    let world = api_and_worker(300, 30);
+    let deps = world.deps();
+    let api = starting(&world, running(&world, "api", MAIN, 100)?)?;
+    let mut held = starting(&world, running(&world, "worker", MAIN, 200)?)?;
+    held.child = None;
+    held.child_pgid = None;
+    held.hold = Some(Hold {
+        waits_for: vec![blocker_of(&api)],
+        until: deps.clock.now().plus(Duration::from_secs(1000)),
+    });
+    hold(&world, &mut held, "session-a", HolderKind::Agent)?;
+    let script = Script::new(1, Vec::new());
+
+    let report = up_with(
+        &deps,
+        &req(MAIN, &["worker"], Mode::Auto),
+        &options(&script, false),
+    )?;
+
+    script.log.check()?;
+    assert_eq!(report.services[0].action, UpAction::Joined);
+    assert_eq!(report.services[0].waited_for, vec![name("api")]);
+    assert_eq!(report.services[0].readiness, None);
+    assert_eq!(script.waiting(), vec![(name("worker"), vec![name("api")])]);
+    assert_eq!(script.polls.load(Ordering::SeqCst), 1, "one turn, no wait");
+    Ok(())
+}

@@ -130,9 +130,11 @@ Other sessions, and the user, depend on the instances you see.
 
 14. **"waiting for X" means do nothing.** When a service has a `start_order`, `up` and `ls`
     can show `worker: waiting for api` or `starting (waiting for api)`. The instance exists
-    and starts by itself when `api` is ready (or has failed, or after a time limit), and `up`
-    waits for it. Do not restart it, stop it or start it another way. `data.services[].waited_for`
-    lists what an instance waited for. `--start-order SERVICE=N` (MCP: `start_order`, an
+    and starts by itself when `api` is ready (or has failed, or after a time limit). `up` waits
+    for an instance that it started or restarted. When it only joined an instance that is held,
+    it returns at once, and the service starts by itself. Do not restart it, stop it or start it
+    another way. `data.services[].waited_for` lists what an instance waited for, or, for a
+    joined one, still waits for. `--start-order SERVICE=N` (MCP: `start_order`, an
     object) changes the order for one call; use it only when the user asks. `restart` does not
     wait, so do not `restart` a service while the one it should follow still starts.
 15. **`--no-deps` for work that needs one service.** `timeshare up web --no-deps` (MCP:

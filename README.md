@@ -476,7 +476,9 @@ On success, `ok` is true, `error` is null and `data` holds the command's result.
 Fields that the start order adds (each is left out when empty):
 
 - `data.services[].waited_for` (`up`, MCP `up`): the services that this instance waited for
-  before it launched, for example `["api"]`. The plain text of `up` says it too, as
+  before it launched, for example `["api"]`. For an instance that `up` joined while it was
+  held, the services that it still waits for: `up` does not wait for a join and the service
+  starts by itself. The plain text of `up` says it too, as
   `worker: waiting for api`.
 - `data.services[].without` (`up`) and `without` on an instance of `ls --json`: the
   dependencies that an instance started with `--no-deps` runs without, for example `["api"]`.

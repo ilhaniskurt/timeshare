@@ -946,6 +946,23 @@ fn release_unneeded(
     err
 }
 
+/// A join that is not waited for still tells the observer, once, that the joined instance
+/// is held, and the report names its blockers: the service starts by itself.
+fn note_joined_hold(ex: &Exec<'_>, c: &Committed, settled: &mut Settled) -> Result<(), AppError> {
+    if c.action != UpAction::Joined || settled.waited_for.contains_key(&c.instance) {
+        return Ok(());
+    }
+    let Some(inst) = ex.deps.store.instance(&c.instance)? else {
+        return Ok(());
+    };
+    if let Some(hold) = active_hold(&inst) {
+        let blockers = hold.services();
+        ex.options.observer.waiting(&c.service, &blockers)?;
+        settled.waited_for.insert(c.instance.clone(), blockers);
+    }
+    Ok(())
+}
+
 /// One turn of the wait for `c`: settles it, or tells the observer that it is held, or
 /// times it out. `begin` and `now` are the start of the wait and the time of this poll.
 fn poll_one(
@@ -954,7 +971,9 @@ fn poll_one(
     (begin, now): (Timestamp, Timestamp),
     settled: &mut Settled,
 ) -> Result<(), AppError> {
-    let Some(wait) = c.wait else { return Ok(()) };
+    let Some(wait) = c.wait else {
+        return note_joined_hold(ex, c, settled);
+    };
     if settled.outcomes.contains_key(&c.instance) {
         return Ok(());
     }
