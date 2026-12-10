@@ -44,3 +44,18 @@ code or an MCP tool that the plugin skill describes.
 
 A new eval case: copy an existing case directory. Write the prompt as a user would, and write
 grader rules that a run without the plugin fails.
+
+Grader rules for a case whose prompt forbids tools ("Do not run shell commands"):
+
+- Say so in the rules header ("The agent was told not to run commands, so it gives the file and
+  a plan"), and write each rule about what the answer says. The judge reads "It checks the file
+  with `timeshare doctor`" as "it ran the command" and fails every answer.
+- Say what a negative rule allows. The judge failed answers that told the user to take a
+  password from a file, or that showed `Password=<placeholder>`, until the rule said that a
+  placeholder and naming the file are allowed.
+
+The judge gives no reason, only `judge votes`. To find the rule that fails, copy the case into a
+scratch eval dir under `plugin/` with one grader file per rule (`graders/rule1.md`, ...; each
+has the header and one rule), run `claude plugin eval . --eval-dir <dir> --ablation none
+--runs 4 --judge-model sonnet --no-publish --output-dir <scratch>`, read the per-grader lines,
+then delete the dir.
