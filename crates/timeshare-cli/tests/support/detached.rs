@@ -194,7 +194,7 @@ pub(crate) fn finish(dir: &Path, limit: Duration) -> Option<Output> {
 }
 
 /// A state dir, a git repo with a config, a home and a port range of its own. Dropping it
-/// ends the human claims, force-stops `api`, waits for the instance files to go, and kills
+/// ends the human claims, force-stops `api` and every service that has an instance, waits for the instance files to go, and kills
 /// what is left of its servers, each only while it is still the process that was seen.
 /// Unless the test is panicking, it asserts that nothing was left.
 pub(crate) struct Detached {
@@ -377,7 +377,14 @@ impl Drop for Detached {
             .collect();
         // An agent cannot stop an instance that a human holds.
         let _ = self.try_run(None, &["dev", "down", "--all"]);
-        let _ = self.try_run(Some("sess-cleanup"), &["stop", "api", "--force"]);
+        let mut services: Vec<String> =
+            self.stored().into_iter().map(|i| i.key.service.0).collect();
+        services.push("api".into());
+        services.sort();
+        services.dedup();
+        for service in &services {
+            let _ = self.try_run(Some("sess-cleanup"), &["stop", service, "--force"]);
+        }
         let gone = wait_for(WAIT, || self.stored().is_empty());
         wait_for(WAIT, || self.servers().is_empty());
         let servers = self.servers();

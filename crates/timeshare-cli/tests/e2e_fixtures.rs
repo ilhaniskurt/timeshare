@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use support::{Project, Session, alive, enabled, link_node_modules, try_wait_for};
+use timeshare_app::ports::events::EventLog as _;
 use timeshare_app::testing::TestResult;
 use timeshare_domain::event::{Event, EventKind};
 use timeshare_domain::instance::InstanceState;
 use timeshare_domain::session::SessionKey;
+use timeshare_infra::JsonlEventLog;
 
 /// Long enough for a rebuild by `dotnet watch` on a loaded machine.
 const RELOAD_WAIT: Duration = Duration::from_secs(120);
@@ -393,5 +395,46 @@ fn dev_up_starts_a_dependent_after_its_parent_exits() -> TestResult {
             inst.holders
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_start_order_starts_web_after_api_is_ready() -> TestResult {
+    if !enabled() {
+        return Ok(());
+    }
+    let p = project()?;
+    let a = Session::new("sess-a1")?;
+
+    let data = p.json_in(
+        &a,
+        &p.root(),
+        &[
+            "up",
+            "api",
+            "web",
+            "--start-order",
+            "api=1",
+            "--start-order",
+            "web=2",
+        ],
+    )?;
+
+    assert_eq!(service(&data, "api")?["readiness"], "ready");
+    assert_eq!(service(&data, "web")?["readiness"], "ready");
+    // `events` leaves out what the session did itself, such as the start, so read the log.
+    let mut events: Vec<Event> = Vec::new();
+    JsonlEventLog::new(p.state.path().to_path_buf())
+        .visit_after(0, &mut |e| events.push(e.clone()))?;
+    let seq_of = |service: &str, wanted: fn(&EventKind) -> bool| {
+        events
+            .iter()
+            .find(|e| e.service.0 == service && wanted(&e.kind))
+            .map(|e| e.seq)
+            .ok_or_else(|| format!("no such event of {service} in {events:?}"))
+    };
+    let api_ready = seq_of("api", |k| matches!(k, EventKind::Ready { .. }))?;
+    let web_started = seq_of("web", |k| matches!(k, EventKind::Started))?;
+    assert!(api_ready < web_started, "{events:?}");
     Ok(())
 }

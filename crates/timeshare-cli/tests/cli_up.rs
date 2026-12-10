@@ -1128,3 +1128,186 @@ fn up_help_says_env_is_stored_in_the_state_directory_and_not_for_secrets() -> Te
     assert!(help.contains("not for secrets"), "{help}");
     Ok(())
 }
+
+/// The `[services.NAME]` table of a service whose `cmd` appends `start NAME <unix-ms>` to
+/// `file`, sleeps `delay` seconds, then either becomes ready (appends `ready NAME <unix-ms>`
+/// and serves HTTP) or, when `fails`, exits 1.
+fn ordered_service(name: &str, file: &Path, order: u16, delay: u32, fails: bool) -> String {
+    let stamp = |word: &str| {
+        format!(
+            r#"echo "{word} {name} $(date +%s%3N)" >> {}"#,
+            file.display()
+        )
+    };
+    let end = if fails {
+        "exit 1".to_owned()
+    } else {
+        format!(
+            r#"{}; exec python3 -I -m http.server "$1" --bind 127.0.0.1"#,
+            stamp("ready")
+        )
+    };
+    let script = format!("{}; sleep {delay}; {end}", stamp("start"));
+    format!(
+        "\n[services.{name}]\nruntime = \"command\"\ncmd = [\"sh\", \"-c\", '{script}', \"http.server\", \"{{port}}\"]\nready = {{ http = \"/\" }}\nstart_order = {order}\nlinger = \"1s\"\n"
+    )
+}
+
+/// The words of the lines of `file`: `(start | ready, service)`, in file order.
+#[track_caller]
+fn order_lines(file: &Path) -> TestResult<Vec<(String, String)>> {
+    let mut lines = Vec::new();
+    for line in fs::read_to_string(file)?.lines() {
+        let mut words = line.split(' ');
+        let (Some(kind), Some(service), Some(at)) = (words.next(), words.next(), words.next())
+        else {
+            return Err(format!("a bad line: {line}").into());
+        };
+        at.parse::<u64>()?;
+        lines.push((kind.to_owned(), service.to_owned()));
+    }
+    Ok(lines)
+}
+
+#[track_caller]
+fn position(lines: &[(String, String)], kind: &str, service: &str) -> TestResult<usize> {
+    Ok(lines
+        .iter()
+        .position(|(k, s)| k == kind && s == service)
+        .ok_or_else(|| format!("no `{kind} {service}` line in {lines:?}"))?)
+}
+
+/// A world with `api` (order 1) and `worker` (order 2) that write their lines to the file
+/// that is returned next to the dir that holds it.
+#[track_caller]
+fn ordered_world(delay: u32, api_fails: bool) -> TestResult<(TempDir, PathBuf, World)> {
+    let dir = TempDir::new()?;
+    let file = dir.path().join("order");
+    let config = format!(
+        "name = \"demo\"\n{}{}",
+        ordered_service("api", &file, 1, delay, api_fails),
+        ordered_service("worker", &file, 2, delay, false)
+    );
+    let world = World::with_config(&config)?;
+    Ok((dir, file, world))
+}
+
+#[track_caller]
+fn json_ls(world: &World) -> TestResult<Value> {
+    Ok(serde_json::from_str(
+        &world.ok("sess-ab12", &["--json", "ls"])?,
+    )?)
+}
+
+/// The `ls --json` line of `service`, when it has an instance.
+fn line_of(ls: &Value, service: &str) -> Option<Value> {
+    ls["data"]["instances"]
+        .as_array()?
+        .iter()
+        .find(|i| i["service"] == service)
+        .cloned()
+}
+
+#[test]
+fn the_second_service_starts_after_the_first_is_ready() -> TestResult {
+    let (_dir, file, world) = ordered_world(2, false)?;
+
+    world.ok("sess-ab12", &["up", "api", "worker"])?;
+
+    let lines = order_lines(&file)?;
+    assert!(
+        position(&lines, "ready", "api")? < position(&lines, "start", "worker")?,
+        "{lines:?}"
+    );
+    let ls = json_ls(&world)?;
+    for service in ["api", "worker"] {
+        let line = line_of(&ls, service).ok_or("an instance")?;
+        assert_eq!(line["state"], "ready", "{ls}");
+        assert!(line.get("waiting_for").is_none(), "{ls}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_up_waits_for_the_first() -> TestResult {
+    let (_dir, file, world) = ordered_world(4, false)?;
+    let first = world
+        .start("sess-ab12", &["up", "api"])
+        .ok_or("the first up did not start")?;
+    assert!(
+        wait_until(|| !world.stored().is_empty()),
+        "the api instance is committed"
+    );
+
+    let second = world
+        .start("sess-cd34", &["up", "worker"])
+        .ok_or("the second up did not start")?;
+
+    let mut waiting = None;
+    assert!(
+        try_wait_until(|| {
+            let ls = json_ls(&world)?;
+            waiting = line_of(&ls, "worker");
+            Ok(waiting.is_some())
+        })?,
+        "worker has an instance"
+    );
+    let waiting = waiting.ok_or("a worker line")?;
+    assert_eq!(waiting["waiting_for"], serde_json::json!(["api"]));
+    assert_eq!(waiting["state"], "starting");
+    for dir in [&first, &second] {
+        let out = finish(dir).ok_or("an up did not finish")?;
+        assert_eq!(out.status.code(), Some(0), "{}", support::show(&out));
+    }
+
+    let lines = order_lines(&file)?;
+    assert!(
+        position(&lines, "ready", "api")? < position(&lines, "start", "worker")?,
+        "{lines:?}"
+    );
+    assert_eq!(
+        line_of(&json_ls(&world)?, "worker").ok_or("a worker line")?["state"],
+        "ready"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_first_service_does_not_block_the_second() -> TestResult {
+    let (_dir, file, world) = ordered_world(1, true)?;
+
+    let out = world.run("sess-ab12", &["up", "api", "worker"])?;
+
+    assert_eq!(out.status.code(), Some(14), "{}", support::show(&out));
+    let lines = order_lines(&file)?;
+    position(&lines, "start", "worker")?;
+    position(&lines, "ready", "worker")?;
+    assert!(
+        !lines.iter().any(|(k, s)| k == "ready" && s == "api"),
+        "{lines:?}"
+    );
+    let log = world.ok("sess-ab12", &["logs", "worker"])?;
+    assert!(
+        log.contains("started after api failed to become ready"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn no_deps_starts_alone_with_the_null_address() -> TestResult {
+    let config = format!(
+        "{CONFIG}\n[services.web]\nruntime = \"command\"\ncmd = [\"sh\", \"-c\", 'echo \"api=$2\"; exec python3 -I -m http.server \"$1\" --bind 127.0.0.1', \"http.server\", \"{{port}}\", \"{{services.api.url}}\"]\ndepends_on = [\"api\"]\nready = {{ http = \"/\" }}\nlinger = \"1s\"\n"
+    );
+    let world = World::with_config(&config)?;
+
+    world.ok("sess-ab12", &["up", "web", "--no-deps"])?;
+
+    let log = world.ok("sess-ab12", &["logs", "web"])?;
+    assert!(log.contains("api=http://localhost:1"), "{log}");
+    let ls = json_ls(&world)?;
+    assert!(line_of(&ls, "api").is_none(), "{ls}");
+    let web = line_of(&ls, "web").ok_or("a web line")?;
+    assert_eq!(web["without"], serde_json::json!(["api"]));
+    Ok(())
+}
