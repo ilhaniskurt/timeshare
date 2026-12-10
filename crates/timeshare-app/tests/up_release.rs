@@ -13,7 +13,7 @@ use timeshare_app::testing::{CallbackLog, FakeSessions, TestResult, World, expec
 use timeshare_app::usecases::up::{UpReport, up};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::ids::{InstanceId, InstanceKey, ServiceName};
-use timeshare_domain::instance::{Instance, InstanceEvent, ReadinessOutcome};
+use timeshare_domain::instance::{Instance, InstanceEvent, InstanceState, ReadinessOutcome};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{HolderKind, SessionKey};
 
@@ -107,6 +107,7 @@ fn a_dependency_added_for_a_failed_service_is_released() -> TestResult {
             service: name("api"),
             instance: id_of("api"),
             stops_at: Some(stops_at),
+            failed: false,
         }]
     );
     assert!(!holds(&world, "api", &caller_key())?);
@@ -228,6 +229,7 @@ fn another_holder_gives_no_stop_time() -> TestResult {
             service: name("api"),
             instance: id_of("api"),
             stops_at: None,
+            failed: false,
         }]
     );
     let stored = world.stored(&id_of("api"))?;
@@ -248,4 +250,81 @@ fn up_with_no_names_releases_nothing() -> TestResult {
     assert_eq!(released, Vec::new());
     assert!(holds(&world, "api", &caller_key())?);
     played.check()
+}
+
+/// The supervisor of each spawned instance of `service` reports its child exiting with 1.
+#[must_use]
+fn crash(world: &World, service: &str) -> CallbackLog {
+    let target = id_of(service);
+    let deps = world.deps();
+    let clock = world.clock().clone();
+    let played = CallbackLog::default();
+    let log = played.clone();
+    world
+        .spawner()
+        .on_spawn_supervisor(Box::new(move |id: &InstanceId| {
+            if *id != target {
+                return;
+            }
+            clock.hold_sleeps();
+            let (deps, clock, id, log) = (deps.clone(), clock.clone(), id.clone(), log.clone());
+            std::thread::spawn(move || {
+                log.record(|| {
+                    let _lock = deps.lock.project(&project())?;
+                    let mut inst = deps
+                        .store
+                        .instance(&id)?
+                        .ok_or("the spawned instance is not stored")?;
+                    let event = InstanceEvent::ChildExited { code: Some(1) };
+                    inst.apply(event, deps.clock.now())?;
+                    deps.store.put_instance(&inst)?;
+                    Ok(())
+                });
+                clock.release_sleeps();
+            });
+        }));
+    played
+}
+
+#[test]
+fn a_dependency_that_crashed_is_released_and_does_not_stay_up() -> TestResult {
+    let world = api_web();
+    let played = crash(&world, "api");
+
+    let result = up(&world.deps(), &req(MAIN, &["web"], Mode::Auto));
+
+    let (_, released) = failure(result)?;
+    assert_eq!(
+        released,
+        vec![Released {
+            service: name("api"),
+            instance: id_of("api"),
+            stops_at: None,
+            failed: true,
+        }]
+    );
+    assert_eq!(released[0].line(), "api released");
+    played.check()
+}
+
+#[test]
+fn a_dependency_that_timed_out_with_a_live_child_stays_up() -> TestResult {
+    let world = api_web();
+    let api = Instance {
+        state: InstanceState::Starting,
+        readiness: Some(ReadinessOutcome::TimedOut),
+        last_ready_at: None,
+        ..running(&world, "api", MAIN, 100)?
+    };
+    world.store().put_instance(&api)?;
+
+    let result = up(&world.deps(), &req(MAIN, &["web"], Mode::Auto));
+
+    let (service, released) = failure(result)?;
+    assert_eq!(service, name("web"));
+    assert_eq!(released.len(), 1);
+    assert!(!released[0].failed);
+    assert!(released[0].stops_at.is_some());
+    assert!(released[0].line().starts_with("api stays up until "));
+    Ok(())
 }

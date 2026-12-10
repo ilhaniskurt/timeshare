@@ -464,7 +464,7 @@ services) runs only the named services: a dependency that is not running gets a 
 up of that service without no_deps relaunches it with them (action \"reconnected\"). A mismatch hint that offers `--shared-deps` maps to \
 shared_deps: true. \
 ls is read-only; up is idempotent and is how you get a URL. Other codes: \
-capacity_refused, take_refused, forbidden, readiness_failed (see logs; error.released lists the claims that this up added on services it did not name, and that no named service that came up needs, and gave up again: the instances keep running, and one that no other session holds stops after its linger, stops_at null when another session holds it; the failed service keeps its claim), busy (try again \
+capacity_refused, take_refused, forbidden, readiness_failed (see logs; error.released lists the claims that this up added on services it did not name, and that no named service that came up needs, and gave up again: the instances keep running, and one that no other session holds stops after its linger, stops_at null when another session holds it, or when the instance failed itself and so is not up; the failed service keeps its claim), busy (try again \
 in a few seconds), state_schema (a state file is from a newer timeshare, or an instance of an older one is still recorded: tell the user), \
 external_failed, unknown_install, needs_yes, source_conflict (the last four come from \
 `timeshare setup` and `timeshare update`, which you run only when the user asks). Pass cwd when you work outside the session's project dir (e.g. a \

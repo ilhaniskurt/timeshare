@@ -549,6 +549,7 @@ mod tests {
             service: ServiceName(service.into()),
             instance: InstanceId(format!("demo.{service}.1.0")),
             stops_at,
+            failed: false,
         };
         let e = AppError::Readiness {
             service: ServiceName("web".into()),

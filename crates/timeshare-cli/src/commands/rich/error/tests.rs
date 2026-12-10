@@ -157,6 +157,7 @@ fn released_failure() -> AppError {
             service: ServiceName("api".into()),
             instance: InstanceId("demo.api.1.0".into()),
             stops_at: None,
+            failed: false,
         }],
     }
 }

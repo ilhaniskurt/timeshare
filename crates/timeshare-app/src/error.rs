@@ -28,11 +28,18 @@ pub struct Released {
     pub instance: InstanceId,
     /// When the instance stops if no session joins it; `None` while another session holds it.
     pub stops_at: Option<Timestamp>,
+    /// The instance failed itself (its child exited): it does not stay up. Not in the JSON.
+    #[serde(skip)]
+    pub failed: bool,
 }
 
 impl Released {
-    /// `api stays up until 13:05 unless a session joins it`, or why it stays up.
+    /// `api stays up until 13:05 unless a session joins it`, why it stays up, or
+    /// `api released` for an instance that failed itself.
     pub fn line(&self) -> String {
+        if self.failed {
+            return format!("{} released", self.service.0);
+        }
         match self.stops_at {
             Some(at) => format!(
                 "{} stays up until {} unless a session joins it",
@@ -698,6 +705,7 @@ mod tests {
             service: ServiceName(service.into()),
             instance: InstanceId(format!("demo.{service}.0")),
             stops_at,
+            failed: false,
         };
         let err = AppError::Readiness {
             service: svc(),
@@ -706,13 +714,18 @@ mod tests {
             released: vec![
                 released("api", Some(Timestamp((13 * 60 + 5) * 60_000))),
                 released("db", None),
+                Released {
+                    failed: true,
+                    ..released("cache", None)
+                },
             ],
         };
         assert_eq!(
             err.to_string(),
             "web did not become ready: timed out\n\
              api stays up until 13:05 UTC unless a session joins it\n\
-             db stays up: other sessions hold it"
+             db stays up: other sessions hold it\n\
+             cache released"
         );
     }
 

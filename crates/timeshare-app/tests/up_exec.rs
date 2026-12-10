@@ -1666,6 +1666,7 @@ fn wait_on_join_fails_when_the_joined_service_crashes() -> TestResult {
                 service: name("api"),
                 instance: api.id.clone(),
                 stops_at: None,
+                failed: true,
             }],
         }
     );
@@ -1976,6 +1977,7 @@ fn a_joined_starting_instance_that_already_timed_out_ends_the_wait_at_once() -> 
                 service: name("api"),
                 instance: api.id,
                 stops_at: None,
+                failed: false,
             }],
         }
     );

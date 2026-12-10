@@ -27,6 +27,7 @@ use timeshare_domain::instance::{
     Blocker, Hold, Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
     VariantOrigin, local_url,
 };
+use timeshare_domain::process::may_signal;
 use timeshare_domain::session::{HolderKind, SessionKey};
 use timeshare_domain::start_order::{blocks, hold_until};
 use timeshare_domain::telemetry::Fact;
@@ -936,11 +937,22 @@ fn release_unneeded(
         if !matches!(drop_claim(ex.deps, caller, &mut inst, now), Ok(true)) {
             continue;
         }
-        let stops_at = (!has_live_holder(ex.deps, &inst, now)).then(|| now.plus(inst.linger));
+        // A dependency that failed itself does not stay up: no stop time, and no claim that
+        // it stays.
+        let child_runs = inst
+            .child
+            .as_ref()
+            .is_some_and(|c| may_signal(ex.deps.identity.probe(c)));
+        let failed = inst.state == InstanceState::Crashed
+            || matches!(inst.readiness, Some(ReadinessOutcome::Exited { .. }))
+            || (inst.readiness == Some(ReadinessOutcome::TimedOut) && !child_runs);
+        let stops_at =
+            (!failed && !has_live_holder(ex.deps, &inst, now)).then(|| now.plus(inst.linger));
         released.push(Released {
             service: service.clone(),
             instance: id.clone(),
             stops_at,
+            failed,
         });
     }
     err

@@ -151,7 +151,8 @@ Other sessions, and the user, depend on the instances you see.
     (`error.released`: `service`, `instance`, `stops_at`; the message has one line each). The
     instances keep running; one that nobody else holds stops after its linger (`stops_at`;
     `null` when another session holds it), so a new `up` inside that time joins it with no new
-    build. The service that failed keeps your claim: read its log, fix it and run `up` again,
+    build. A dependency that failed itself (it crashed or exited) does not stay up: its line
+    is `<service> released`, with `stops_at` `null`. The service that failed keeps your claim: read its log, fix it and run `up` again,
     or `leave` it when you give up.
 
 ## Setup and update

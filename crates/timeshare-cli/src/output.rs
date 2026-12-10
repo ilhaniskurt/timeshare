@@ -301,6 +301,7 @@ mod tests {
             service: ServiceName("api".into()),
             instance: InstanceId("demo.api.0".into()),
             stops_at: Some(Timestamp(5)),
+            failed: true,
         }];
 
         let (env, _) = envelope::<()>(&Err(failed(released)));

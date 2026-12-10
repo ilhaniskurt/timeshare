@@ -492,9 +492,10 @@ Fields that the start order adds (each is left out when empty):
   the call, a service the call named, and what a named service that came up needs stay. The
   instances keep running; one that no other session holds stops after its linger. Each entry has `service`,
   `instance` and `stops_at` (milliseconds since the epoch: when the instance stops if no
-  session joins it; `null` while another session holds it). The message has one line for each
-  entry: `api stays up until 13:05 UTC unless a session joins it`, or `api stays up: other
-  sessions hold it`.
+  session joins it; `null` while another session holds it, or when the instance failed itself).
+  The message has one line for each entry: `api stays up until 13:05 UTC unless a session joins
+  it`, `api stays up: other sessions hold it`, or `api released` for a dependency that failed
+  itself (its child exited or never ran): it does not stay up.
 
 ## Known limits
 
