@@ -44,7 +44,8 @@ These steps write a new file. When `timeshare.toml` exists, do steps 1 and 2, th
    - Existing launch scripts (`scripts/*.sh`, `Makefile` targets, `Procfile`,
      `docker-compose*.yml` app services, `.vscode/launch.json`, README "getting started")
      tell you what the team runs and in which order.
-4. **Fill each service** with the rules below.
+4. **Fill each service** with the rules below, and check the addresses that the project
+   hard-codes (see "Hard-coded addresses").
 5. **Find capabilities.** Look for external resources that allow only a few users at a time:
    a webhook listener, a vendor sandbox with one session per credential, a message queue
    consumer, a single shared test account. Check appsettings, `.env.example` and config
@@ -61,7 +62,7 @@ These steps write a new file. When `timeshare.toml` exists, do steps 1 and 2, th
    `doctor` again until it exits 0 and the `config:` line shows `<name> (<N> services)`.
    Report the warnings it prints (for example a preferred port that is in use).
 9. **Report**: the services, their runtimes and preferred ports, the capabilities, the
-   profiles, any project file that needs a change you did not make (see "Hard-coded URLs"),
+   profiles, any project file that needs a change you did not make (see "Hard-coded addresses"),
    and the next command: `timeshare up <service>`.
 
 ## Existing timeshare.toml
@@ -92,8 +93,9 @@ Checklist for an existing file (one line for each feature that a file may lack):
   `ProjectReference`) and have no `start_order`.
 - `linger`: a slow service (a large dotnet solution, an emulator) with no `linger`. An
   instance that an agent starts now lingers 2 minutes by default, not 10.
-- `depends_on`, `env` templates and hard-coded URLs: a frontend that calls an API through a
-  fixed URL instead of `{services.<name>.url}` (see "Hard-coded URLs").
+- `depends_on`, `env` templates and hard-coded addresses: a frontend that calls an API
+  through a fixed URL instead of `{services.<name>.url}`, or a tool that reaches a service
+  at a fixed address (see "Hard-coded addresses").
 - `inputs`: a dotnet service with a `ProjectReference` outside its directory that its
   `inputs` do not cover.
 - `input_groups`: a migrations directory with no `migrations` group.
@@ -190,14 +192,40 @@ Common keys:
   `other`. Never name a group `other` or `config`: both are reserved (`config` reports a
   difference in the service config itself).
 
-## Hard-coded URLs
+## Hard-coded addresses
 
-timeshare cannot change a value the project hard-codes. If a frontend calls the API through
-a fixed URL (a `vite.config.*` proxy target `http://localhost:5000`, a hard-coded base URL),
-a frontend instance always talks to that port, not to the API instance timeshare gives it.
-Do not edit the project file. Report the file and line, and propose the change: read an env
-var (e.g. `process.env.API_URL ?? 'http://localhost:5000'`), then set that var in the
-service's `env` with `{services.api.url}`. Make the change only if the user asks.
+Search for each place that names a service's port or a `localhost` URL: service config
+(`launchSettings.json`, `appsettings*.json`, `.env*`, `vite.config.*`), scripts
+(`package.json`, `Makefile`, `scripts/`), and the config of tools that a person or an agent
+runs by hand (an API client generator, an e2e config, a seed script). For each one, find
+out who reads it and when:
+
+- **A service that timeshare starts reads it.** The value is a source for `preferred_port`,
+  or the place where `env` must give `{services.<name>.url}`. If the project already reads
+  the value from an env var, set that var in `env`. If the value is fixed, the instance
+  ignores the port that timeshare gives it: report it.
+- **A tool reads it to reach a running service.** The tool talks to the fixed address, not
+  to the instance that `up` returns. Report it, and find out what the tool needs from the
+  service: the live process, or only something that the process makes (a schema, a
+  document, data that the build can also write).
+- **It names an external system** (a database, a vendor sandbox). It is not a service
+  address. Leave it.
+
+Do not edit the project file. For each address that you report, give the file and line and
+think about whether a change makes the project better on its own terms, for a developer
+without timeshare too. Questions that show it:
+
+- Does it still work with two checkouts at the same time, or when the port is taken?
+- Does the tool need a live server, or only an output that the build can write to a file?
+  A tool that reads a file does not need a server, a port or a certificate.
+- Does the project already have a way to set the value (an env var that it reads
+  elsewhere, a variable of the tool, a config layer)? Use that way. Do not add a new one.
+- Does it depend on http against https, or on a certificate that only one machine trusts?
+
+Propose a change only when its answer to one of these questions is a gain for the project
+itself. State that gain. If the only gain is a better fit with timeshare, do not propose
+the change: report the limit and how a session works around it (it gives the tool the URL
+that `up` prints). Make a change only if the user asks.
 
 ## Profiles
 

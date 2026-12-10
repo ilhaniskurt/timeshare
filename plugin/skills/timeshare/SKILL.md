@@ -20,7 +20,8 @@ Other sessions, and the user, depend on the instances you see.
    `dotnet run`, `dotnet watch`, `python -m http.server` or a project launch script for a
    configured service, even when the user names that command. Use `timeshare up <service>`.
    A guard hook denies such commands, also behind a wrapper script (`./with-db.sh dotnet
-   run`), as a built dll (`dotnet Api.dll`) and as the binary of the npm script (`npx vite`).
+   run`), as a built dll (`dotnet Api.dll`), as the binary of the npm script (`npx vite`) and
+   inside `( … )`, `$( … )` or `bash -c`.
    The guard reads command text only: a launch that a script or an alias hides deeper is
    not denied, but the rule still holds. Its message gives three paths. Follow the first one that fits:
    - **Use the running service:** `timeshare up <service>` (MCP tool `up`). It returns the URL.
@@ -35,6 +36,11 @@ Other sessions, and the user, depend on the instances you see.
    backend. Start a backend of your own only for a backend change the running one lacks.
 4. **Read the result.** `up` prints each service, its URL and its holders. Use the URL it
    prints; never assume a port (3000, 5173, 5000) from package.json or launch settings.
+   A tool that reaches the service (a client generator, a script) and has its own address
+   in a config file gets that URL through its flag or variable. Do not start a second server
+   on the port that the config names. If the tool refuses the dev certificate of an https
+   service, download what it needs with `curl -k <url>` to a file and give it the file.
+   If the project's address is fixed with no way to change it, tell the user.
 5. **On a mismatch (exit 10), nothing was started.** The message lists the running
    instances, the groups that differ (e.g. `other`, `migrations`) and the holders' notes.
    - Choose `--here` when your work needs your own code running (you changed files in the
@@ -76,7 +82,9 @@ Other sessions, and the user, depend on the instances you see.
     `--take ... --from` or `--force` an instance that other sessions or a human hold.
     `restart` only an instance you hold. If you need different code, use `up --here`.
     When a refused `--take` prints `--from`/`--force` hints for an instance that others
-    hold, do not run them; ask the user.
+    hold, do not run them; ask the user. Never kill a process found by its port
+    (`kill $(ss … :7078 …)`, `fuser -k 7078/tcp`): the port can belong to an instance that
+    other sessions hold.
 11. **Leave when done.** `timeshare leave <service>` (or `timeshare leave --all`) when you
     no longer need it. Do not leave while a background command still uses it. The instance
     then lingers and keeps its port; `leave` says what lingers (MCP: `data.lingering`, with
