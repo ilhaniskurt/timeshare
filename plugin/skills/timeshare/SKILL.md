@@ -128,6 +128,27 @@ Other sessions, and the user, depend on the instances you see.
       Use another variant name for the other values, or ask the user before you stop the
       instance that others use.
 
+14. **"waiting for X" means do nothing.** When a service has a `start_order`, `up` and `ls`
+    can show `worker: waiting for api` or `starting (waiting for api)`. The instance exists
+    and starts by itself when `api` is ready (or has failed, or after a time limit), and `up`
+    waits for it. Do not restart it, stop it or start it another way. `data.services[].waited_for`
+    lists what an instance waited for. `--start-order SERVICE=N` (MCP: `start_order`, an
+    object) changes the order for one call; use it only when the user asks. `restart` does not
+    wait, so do not `restart` a service while the one it should follow still starts.
+15. **`--no-deps` for work that needs one service.** `timeshare up web --no-deps` (MCP:
+    `no_deps: true`; needs a service name) runs only `web`. A dependency that does not run gets
+    the null address (port 1), so a call to it fails at once with "connection refused", and
+    `ls` and `up` show `web (without api)`. That is expected: backend calls fail until
+    the dependency runs. To connect it, run `timeshare restart web` or a plain
+    `timeshare up web` (it relaunches `web` with the dependencies and says `reconnected`).
+    Use `--no-deps` only when the work needs no backend.
+16. **After a failed `up`, a dependency is released.** When `up` fails with exit 14
+    (`readiness_failed`), the dependencies that it started only for the failed service lose
+    your claim again (`error.released`: `service`, `instance`, `stops_at`; the message has one
+    line each). They keep running and stop by themselves after their linger unless another
+    session holds them, so a new `up` inside that time joins them with no new build. Read the
+    log of the service that failed, fix it, and run `up` again; there is nothing to leave.
+
 ## Setup and update
 
 `timeshare setup cc` installs the Claude Code plugin. `timeshare update` updates the
@@ -181,6 +202,7 @@ timeshare hold --for 30m
 | `timeshare ls [--mine]` | What runs, URLs, holders, notes, stale groups |
 | `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--note T]` | Join or start |
 | `timeshare up svc --variant NAME [--env KEY=VALUE]...` | Start or join the service (and its dependencies) in a variant of `timeshare.toml`: a separate instance with other env. `--env` adds env for the named service only (also in a new ad hoc variant name); never a secret |
+| `timeshare up [svc...] [--start-order SERVICE=N]... [--no-deps]` | `--start-order` sets the order of this call (rule 14); `--no-deps` (needs a service, conflicts with `--shared-deps`) runs only the named services, a missing dependency gets port 1 (rule 15) |
 | `timeshare up svc --take CAP [--from INSTANCE]` | Take a capability (never from an instance others hold; ask the user) |
 | `timeshare note [svc...] [--variant NAME] "text"` / `note --clear [svc...] [--variant NAME]` | Set or clear your note (`--variant` needs a service) |
 | `timeshare hold --for 30m` | Stay live while idle (max 60m) |
@@ -193,12 +215,13 @@ timeshare hold --for 30m
 
 Add `--json` for the envelope:
 `{"ok", "code", "exit_code", "data", "error": {"message", "hint_commands"}}`. On an error,
-`hint_commands` lists the commands that can resolve it.
+`hint_commands` lists the commands that can resolve it. A readiness error (exit 14) can also
+have `error.released` (rule 16).
 
 ## MCP tools
 
 The same operations as tools: `mcp__plugin_timeshare_timeshare__up` (mode `auto`,
-`shared`, `here`; `shared_deps: true` for `--shared-deps`; `variant: "<name>"` for
+`shared`, `here`; `shared_deps: true` for `--shared-deps`; `start_order: {"web": 1}` for `--start-order`; `no_deps: true` for `--no-deps`; `variant: "<name>"` for
 `--variant`; `env: {"KEY": "value"}` for `--env`), `..._leave`, `..._note`,
 `..._hold` (`{"minutes": 30}`, max 60), `..._events`, `..._ls`,
 `..._logs`, `..._restart`, `..._doctor`. `..._leave`, `..._note`, `..._logs` and
@@ -222,7 +245,7 @@ primary checkout, not your change.
 | 11 | `capacity_refused` | `max_instances` reached | Ask the user, or join an existing instance with `timeshare up <svc> --shared` |
 | 12 | `take_refused` | Capability take refused | Run without it or ask the user |
 | 13 | `forbidden` | Not a holder, human-held, needs `--force` | Do not force; rule 10 |
-| 14 | `readiness_failed` | Timed out or exited before ready | `timeshare logs <svc> -n 50` |
+| 14 | `readiness_failed` | Timed out or exited before ready; `error.released` lists the dependencies that this `up` gave up again | `timeshare logs <svc> -n 50`; rule 16 |
 | 15 | `no_identity` | No caller identity | Set `TIMESHARE_SESSION` or use `--session` |
 | 16 | `agent_session` | `dev`, `view`, `stop --linger` or `stop --every` refused in an agent session | Use `up` for `dev up`, `leave` for `dev down`, `stop svc` for one service you hold, and `ls` or `logs` to look; `view` is for the user's own terminal |
 | 17 | `not_found` | Instance or service not found | Check `timeshare ls` and the config |

@@ -70,6 +70,13 @@ Common keys:
   uses it when it is free and picks another port when it is not.
 - `depends_on`: a frontend that calls an API depends on it. Order follows the launch
   scripts or docker-compose `depends_on`.
+- `start_order`: write it when two or more services build into shared output, for example
+  two dotnet services with a common project reference (their builds collide when they start
+  together). A lower number starts first, equal numbers start together. The service that the
+  others reference most gets the lowest number (`api = 1`, `worker = 2`). Do not use
+  `depends_on` only for order: `depends_on` also starts the other service and gives its
+  address. A `depends_on` and a `start_order` must agree: the dependent must not have the
+  lower number. Leave the key out when no services share build output.
 - `env`: pass other services' addresses with templates, e.g.
   `API_URL = "{services.api.url}"`. Use the env name the project already reads. Other
   templates: `{port}`, `{scheme}`, `{url}`, `{services.<name>.port}`, `{checkout}`,

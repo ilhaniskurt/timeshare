@@ -156,6 +156,38 @@ Key notes:
   two defaults in the user config (see "User config and telemetry").
 - **`max_instances`.** The maximum number of running instances of a service on this
   machine.
+- **`start_order`.** An integer from 0 to 65535 that orders the builds of services that
+  start together. A lower number starts first, equal numbers start together. Use it when
+  two services build into the same folder (for example two dotnet services that reference
+  the same projects), so that their builds do not collide:
+
+  ```toml
+  [services.api]
+  runtime = "dotnet"
+  project = "src/Api"
+  start_order = 1
+
+  [services.worker]
+  runtime = "dotnet"
+  project = "src/Worker"
+  start_order = 2
+  ```
+
+  It only orders services that are started anyway: it never adds a service to a run. A
+  service with a number that starts while a service of the same checkout with another number
+  is still starting (not ready yet) waits for it, in both directions, also when the other
+  service came from another `up` or another session. So a late `up api` (1) waits for a
+  `worker` (2) that still starts, and a service that is already ready causes no wait. A
+  service with no `start_order` never waits and is never waited for. The instance of a waiting
+  service exists at once: `ls` and the viewer show it as `starting (waiting for api)`, and
+  another session can join it. It launches when the services it waits for are ready, or have
+  failed (the log of the instance says so). A wait has a time limit: the readiness timeout of
+  each service it waits for, plus 5 seconds. When the limit passes, the instance starts
+  anyway. `restart` does not wait. `depends_on` has precedence: when a service depends on
+  another, directly or through others, and both have a `start_order`, the dependent must not
+  have the lower number (equal is valid), or the config is an error (exit 3) that names both
+  services. A variant cannot change `start_order`. `timeshare up --start-order SERVICE=N`
+  replaces it for one call.
 - **`guard`.** Paths of extra scripts (e.g. `scripts/launch-dev.sh`) that the guard hook
   refuses for agents. Each runtime's own launch commands are always guarded.
 - **`inputs`, `input_groups`.** The files whose fingerprint decides whether a running
@@ -163,7 +195,7 @@ Key notes:
   when another checkout's `timeshare.toml` (or `timeshare.local.toml`) gives the service
   other `env`, `args`, `without`, runtime keys, `ready`, `scheme`, `depends_on` or
   `capabilities`, the mismatch names the group `config`. Keys that only steer timeshare
-  (`linger`, `max_instances`, `guard`, `inputs`, `preferred_port`) do not count. The group
+  (`linger`, `max_instances`, `guard`, `inputs`, `preferred_port`, `start_order`) do not count. The group
   names `other` and `config` are reserved.
 - **Profiles.** `[profiles.<name>]` with `services` and `mode` (`here`, `auto` or
   `shared`) is for the developer commands `timeshare dev up` and `timeshare dev down`.
@@ -324,7 +356,7 @@ agent command while `up.by.human` counts its resolution.
 
 | Command | What it does |
 | --- | --- |
-| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--variant NAME [--env KEY=VALUE]...]` | Join or start services. With no names, every enabled service. `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database. `--env` (needs `--variant`) adds env for the services you name; a `--variant` that the config lacks, with `--env`, is an ad hoc variant. The values are kept in the state directory: no secrets |
+| `timeshare up [svc...] [--auto\|--shared\|--here] [--shared-deps] [--take CAP [--from INSTANCE]] [--force] [--note TEXT] [--start-order SERVICE=N]... [--no-deps] [--variant NAME [--env KEY=VALUE]...]` | Join or start services. With no names, every enabled service. `--start-order` (repeatable) sets the `start_order` of a service for this call; a service that must wait for another that still starts is held (`waiting for api`). `--no-deps` (needs a service name; conflicts with `--shared-deps`) runs only the services you name: a dependency that does not run gets the null address (port 1, for example `http://localhost:1`), so a call to it fails at once, and `ls` and `up` show `web (without api)`. A plain `up web` later, or `restart web`, relaunches it with the dependencies (`reconnected`). `--variant` starts or joins them in a variant of `timeshare.toml`: a separate instance with other env, such as a test database. `--env` (needs `--variant`) adds env for the services you name; a `--variant` that the config lacks, with `--env`, is an ad hoc variant. The values are kept in the state directory: no secrets |
 | `timeshare restart <svc> [--variant NAME] [--take CAP [--from INSTANCE]] [--force]` | Restart a service you hold, in place, on the same port (`--force` restarts one you do not hold). `--variant` restarts the instance in that variant |
 | `timeshare ls [--mine] [--all-projects]` | List instances, URLs, holders, notes |
 | `timeshare leave [svc...] [--variant NAME] [--all] [--now]` | Stop holding services (every instance of them, or with `--variant` only those in that variant). `--now` also stops, at once, each instance that this call left and that no live holder uses, so that its port is free (a command that starts its own servers in this checkout, such as a Playwright `webServer` or `make verify`, needs that). An instance that another session holds keeps running; one that this call did not hold is never touched. Prints `left <ids>`, and one `stopping <ids>` line when some instances stop. `--json` has `left`, `stopped`, `kept` (`instance`, the `holders` that keep it up, and a `reason` when the instance did not stop and no live holder is the cause) and `lingering` (`instance`, `port`, `until` in milliseconds since the epoch: the instances that this call left and that wait out their linger, without `--now`). MCP: `now: true` |
@@ -409,7 +441,7 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 | 11 | `capacity_refused` | `max_instances` refused |
 | 12 | `take_refused` | Capability take refused |
 | 13 | `forbidden` | Forbidden (not a holder, human-held, needs `--force`) |
-| 14 | `readiness_failed` | Readiness failed (timed out or exited) |
+| 14 | `readiness_failed` | Readiness failed (timed out or exited). The message also has one line for each dependency that the failed `up` released again (see "JSON envelope") |
 | 15 | `no_identity` | No caller identity |
 | 16 | `agent_session` | `dev`, `view`, `stop --linger` or `stop --every` refused in an agent session |
 | 17 | `not_found` | Instance or service not found |
@@ -439,6 +471,26 @@ Every command exits with one of these codes. With `--json`, the envelope carries
 
 On success, `ok` is true, `error` is null and `data` holds the command's result.
 
+Fields that the start order adds (each is left out when empty):
+
+- `data.services[].waited_for` (`up`, MCP `up`): the services that this instance waited for
+  before it launched, for example `["api"]`. The plain text of `up` says it too, as
+  `worker: waiting for api`.
+- `data.services[].without` (`up`) and `without` on an instance of `ls --json`: the
+  dependencies that an instance started with `--no-deps` runs without, for example `["api"]`.
+  The plain text shows `web (without api)`.
+- `waiting_for` on an instance of `ls --json`: the services that a held instance still waits
+  for. Its `state` stays `starting`, and the text of `ls` and the viewer says
+  `starting (waiting for api)`.
+- `error.released` of a readiness error (exit 14, `code` `readiness_failed`): when an `up`
+  fails, the dependencies that it started only for the failed service lose the claim of this
+  session again. A claim from before the call, a service the call named, and what a named
+  service that came up needs stay. The instances keep running. Each entry has `service`,
+  `instance` and `stops_at` (milliseconds since the epoch: when the instance stops if no
+  session joins it; `null` while another session holds it). The message has one line for each
+  entry: `api stays up until 13:05 UTC unless a session joins it`, or `api stays up: other
+  sessions hold it`.
+
 ## Known limits
 
 - Worktree sharing needs git. Outside a git checkout timeshare works without git: the
@@ -447,6 +499,11 @@ On success, `ok` is true, `error` is null and `data` holds the command's result.
   git when it is missing. `ls --all-projects`, `hold`, `events`, `sweep`, `init`, `schema`
   and the hooks still work.
 - `dotnet watch` can miss an edit made in the first seconds after `up`.
+- `start_order` orders only the start. After an edit in a shared project, `dotnet watch`
+  rebuilds of two services can still collide. `restart` does not wait for a service that
+  still starts.
+- A browser can report an unsafe port for `localhost:1`, the null address of `up --no-deps`,
+  instead of "connection refused". Both mean that no backend is there.
 - Agents other than Claude Code must set `TIMESHARE_SESSION` (or pass `--session`).
   Session detection from the agent process tree comes in phase 3.
 - A `timeshare` command with the Claude Code env (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`)
