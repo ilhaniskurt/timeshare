@@ -1,5 +1,5 @@
 use crate::ids::ServiceName;
-use crate::shell::split_segments;
+use crate::shell::{COMMAND_KEYWORDS, split_commands};
 use std::path::{Component, Path, PathBuf};
 
 /// One token position in a launch command.
@@ -89,26 +89,34 @@ pub struct GuardHit {
     pub shape: GuardShape,
 }
 
+/// Child scripts deeper than this are not read, so a crafted command cannot exhaust the stack.
+const MAX_NESTING: usize = 16;
+
 /// Finds the first segment of `command` (run from `cwd`) that matches a signature.
 pub fn guard_check(command: &str, cwd: &Path, sigs: &[ServiceSignature]) -> Option<GuardHit> {
-    scan(command, cwd, sigs, true)
+    scan(command, cwd, sigs, true, 0)
 }
 
 /// Whether any segment of `command` is a `timeshare up` call: the program is `timeshare`
 /// (behind the same wrappers that the guard removes) and the first argument that is not a
 /// flag is `up`.
 pub fn is_timeshare_up(command: &str) -> bool {
-    calls_up(command, true)
+    calls_up(command, true, 0)
 }
 
 /// `may_recurse` is false inside a `bash -c` string, as in `scan`.
-fn calls_up(command: &str, may_recurse: bool) -> bool {
-    split_segments(command)
-        .iter()
-        .any(|segment| match unwrap_segment(segment).command {
-            Unwrapped::Inline(script) => may_recurse && calls_up(&script, false),
-            Unwrapped::Run(tokens) => is_up_call(&tokens),
-        })
+fn calls_up(command: &str, may_recurse: bool, nesting: usize) -> bool {
+    split_commands(command).iter().any(|c| {
+        let in_child = nesting < MAX_NESTING
+            && c.child_scripts
+                .iter()
+                .any(|script| calls_up(script, may_recurse, nesting + 1));
+        in_child
+            || match unwrap_segment(&c.words).command {
+                Unwrapped::Inline(script) => may_recurse && calls_up(&script, false, nesting),
+                Unwrapped::Run(tokens) => is_up_call(&tokens),
+            }
+    })
 }
 
 /// The global flags of `timeshare` that take their value as the next argument
@@ -133,23 +141,34 @@ fn is_up_call(tokens: &[String]) -> bool {
     false
 }
 
-/// `may_recurse` is false inside a `bash -c` string, so nesting is followed once.
+/// `may_recurse` is false inside a `bash -c` string, so nesting is followed once. A child
+/// script (a subshell, a substitution) is scanned with a copy of the cwd: its `cd` stays local.
 fn scan(
     command: &str,
     cwd: &Path,
     sigs: &[ServiceSignature],
     may_recurse: bool,
+    nesting: usize,
 ) -> Option<GuardHit> {
     let mut cwd = normalize(cwd);
     let mut dir_stack: Vec<PathBuf> = Vec::new();
-    for segment in split_segments(command) {
+    for command in split_commands(command) {
+        if nesting < MAX_NESTING
+            && let Some(hit) = command
+                .child_scripts
+                .iter()
+                .find_map(|script| scan(script, &cwd, sigs, may_recurse, nesting + 1))
+        {
+            return Some(hit);
+        }
+        let segment = command.words;
         let unwrapped = unwrap_segment(&segment);
         let here = unwrapped
             .dir
             .map_or_else(|| cwd.clone(), |dir| normalize(&cwd.join(dir)));
         match unwrapped.command {
             Unwrapped::Inline(script) => {
-                if may_recurse && let Some(hit) = scan(&script, &here, sigs, false) {
+                if may_recurse && let Some(hit) = scan(&script, &here, sigs, false, nesting) {
                     return Some(hit);
                 }
             }
@@ -231,6 +250,7 @@ fn unwrap_segment(segment: &[String]) -> Segment {
             "setsid" | "time" => skip_while_flag(rest).to_vec(),
             "timeout" => skip_timeout_arguments(rest).to_vec(),
             "bash" | "sh" | "zsh" | "dash" => break shell_invocation(rest),
+            keyword if COMMAND_KEYWORDS.contains(&keyword) => rest.to_vec(),
             _ => break Unwrapped::Run(tokens.split_off(assignments)),
         };
     };
@@ -1254,6 +1274,73 @@ mod tests {
     }
 
     #[test]
+    fn launches_in_groups_keywords_and_substitutions_are_denied() {
+        let cases = [
+            ("subshell", "(npm run dev)"),
+            ("background subshell", "(nohup npm run dev > log 2>&1 &)"),
+            ("subshell with cd", "(cd /repo/web && npm run dev)"),
+            ("nested subshell", "( (npm run dev) )"),
+            ("brace group", "{ npm run dev; }"),
+            ("command substitution", "x=$(npm run dev)"),
+            ("quoted substitution", r#"echo "$(npm run dev)""#),
+            ("backticks", "echo `npm run dev`"),
+            ("process substitution", "cat <(npm run dev)"),
+            ("if", "if npm run dev; then true; fi"),
+            ("then", "if true; then npm run dev; fi"),
+            ("else", "if false; then true; else npm run dev; fi"),
+            ("while do", "while true; do npm run dev; done"),
+            ("for do", "for i in 1; do npm run dev; done"),
+            ("negation", "! npm run dev"),
+            ("keyword before subshell", "if (npm run dev); then true; fi"),
+            ("bash -c in a subshell", "(bash -c 'npm run dev')"),
+        ];
+        for (label, command) in cases {
+            let cwd = if command.contains("/repo/web") {
+                "/repo"
+            } else {
+                "/repo/web"
+            };
+            assert_eq!(
+                service_of(command, cwd).as_deref(),
+                Some("web"),
+                "{label}: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cd_in_a_child_shell_stays_local_and_in_a_brace_group_does_not() {
+        assert_eq!(check("(cd /repo/web) && npm run dev", "/repo"), None);
+        assert_eq!(check("x=$(cd /repo/web) && npm run dev", "/repo"), None);
+        assert_eq!(
+            service_of("{ cd /repo/web; } && npm run dev", "/repo").as_deref(),
+            Some("web")
+        );
+    }
+
+    #[test]
+    fn a_hit_in_a_subshell_reports_the_inner_segment() -> TestResult {
+        let hit = check("(cd web && npm run dev)", "/repo").ok_or("the command is not denied")?;
+        assert_eq!(hit, ("web".to_owned(), "npm run dev".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn groups_without_a_launch_are_allowed() {
+        for command in [
+            "(cd /repo/web && npm ci)",
+            "x=$(git rev-parse HEAD) && echo $x",
+            "if test -f x; then echo yes; fi",
+            "echo '(npm run dev)'",
+            "git commit -m \"$(cat <<'EOF'\nfix: npm run dev\nnpm run dev\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nit's npm run dev\nnpm run dev\nEOF\n)\"",
+            "gh pr create --body \"$(cat <<EOF\n(npm run dev)\n\\`npm run dev\\`\nEOF\n)\"",
+        ] {
+            assert_eq!(check(command, "/repo/web"), None, "{command}");
+        }
+    }
+
+    #[test]
     fn hit_reports_the_matching_segment_with_single_spaces() -> TestResult {
         let hit = check("echo hi;  cd web  &&   npm   run dev", "/repo")
             .ok_or("the command is not denied")?;
@@ -1309,6 +1396,9 @@ mod boundary_tests {
             "timeshare --session=abc up web",
             "bash -c 'timeshare up web'",
             "echo hi; timeshare up web | cat",
+            "(timeshare up web)",
+            "x=$(timeshare up web --json)",
+            "if true; then timeshare up web; fi",
         ] {
             assert!(is_timeshare_up(command), "{command}");
         }
@@ -1447,6 +1537,37 @@ mod boundary_tests {
     }
 
     proptest! {
+        #[test]
+        fn any_nesting_of_groups_keeps_the_verdict(
+            wrappers in prop::collection::vec(
+                prop::sample::select(vec![
+                    ("(", ")"),
+                    ("{ ", "; }"),
+                    ("x=$(", ")"),
+                    ("echo \"$(", ")\""),
+                    ("echo `", "`"),
+                    ("cat <(", ")"),
+                    ("if true; then ", "; fi"),
+                    ("while true; do ", "; done"),
+                    ("! ", ""),
+                ]),
+                0..4,
+            ),
+            inner in prop::sample::select(vec!["npm run dev", "npm run build", "cd web && npm run dev"]),
+            cwd in cwds(),
+        ) {
+            let sigs = web_sig();
+            let mut command = inner.to_owned();
+            for (open, close) in &wrappers {
+                // A backtick pair cannot hold another one unescaped.
+                if *open == "echo `" && command.contains('`') {
+                    continue;
+                }
+                command = format!("{open}{command}{close}");
+            }
+            prop_assert_eq!(hits(&command, cwd, &sigs), hits(inner, cwd, &sigs), "{}", command);
+        }
+
         #[test]
         fn noexec_never_hits(
             before in "[a-np-zA-NP-Z]{0,4}",

@@ -1,12 +1,39 @@
-/// Splits a shell command line into segments of tokens.
+/// One command of a shell line.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ShellCommand {
+    pub words: Vec<String>,
+    /// Scripts that run in a child shell before or instead of the words: a `( )` at the start
+    /// of the command, `$( )`, `<( )`, `>( )` and backticks, outermost only.
+    pub child_scripts: Vec<String>,
+}
+
+/// Words that may come before a command in its segment, as in `if dotnet run; then …`.
+pub const COMMAND_KEYWORDS: &[&str] = &[
+    "!", "{", "if", "then", "elif", "else", "while", "until", "do", "time",
+];
+
+/// Splits a shell command line into commands.
 ///
-/// Segments end at an unquoted `&&`, `||`, `;`, `|`, `&` or newline. Text inside
-/// `$(...)` and backticks is kept whole. Empty segments are dropped.
-pub fn split_segments(command: &str) -> Vec<Vec<String>> {
+/// Commands end at an unquoted `&&`, `||`, `;`, `|`, `&` or newline outside a group. Text
+/// inside `$(...)` and backticks is kept whole in the words. Empty commands are dropped.
+pub fn split_commands(command: &str) -> Vec<ShellCommand> {
     split_raw(command)
-        .iter()
-        .map(|segment| tokenize(segment))
-        .filter(|tokens| !tokens.is_empty())
+        .into_iter()
+        .map(|(segment, child_scripts)| ShellCommand {
+            words: tokenize(&segment),
+            child_scripts,
+        })
+        .filter(|c| !c.words.is_empty() || !c.child_scripts.is_empty())
+        .collect()
+}
+
+/// The words of each command, without the commands that have none.
+#[cfg(test)]
+fn split_segments(command: &str) -> Vec<Vec<String>> {
+    split_commands(command)
+        .into_iter()
+        .map(|c| c.words)
+        .filter(|words| !words.is_empty())
         .collect()
 }
 
@@ -15,22 +42,25 @@ fn tokenize(segment: &str) -> Vec<String> {
         .unwrap_or_else(|_| segment.split_whitespace().map(String::from).collect())
 }
 
-fn split_raw(command: &str) -> Vec<String> {
+fn split_raw(command: &str) -> Vec<(String, Vec<String>)> {
     let chars: Vec<char> = command.chars().collect();
     let mut splitter = Splitter {
         chars: &chars,
         i: 0,
         quote: Quote::None,
         backtick: false,
-        parens: 0,
+        groups: Vec::new(),
+        body_start: 0,
+        subshell_mark: None,
         heredocs: Vec::new(),
         current: String::new(),
+        child_scripts: Vec::new(),
         segments: Vec::new(),
     };
     while let Some(c) = splitter.peek(0) {
         splitter.step(c);
     }
-    splitter.segments.push(splitter.current);
+    splitter.end_segment();
     splitter.segments
 }
 
@@ -46,12 +76,18 @@ struct Splitter<'a> {
     i: usize,
     quote: Quote,
     backtick: bool,
-    /// Depth of open `$(`.
-    parens: usize,
+    /// The quote state outside each open `$(`, `<(`, `>(` or `(`.
+    groups: Vec<Quote>,
+    /// Where the body of the outermost open group or backtick pair starts.
+    body_start: usize,
+    /// Length of `current` before the outermost group, when that group is a subshell: its
+    /// text is a child script, not words of the command.
+    subshell_mark: Option<usize>,
     /// Delimiter and `<<-` flag of each heredoc whose body starts after the next newline.
     heredocs: Vec<(String, bool)>,
     current: String,
-    segments: Vec<String>,
+    child_scripts: Vec<String>,
+    segments: Vec<(String, Vec<String>)>,
 }
 
 impl Splitter<'_> {
@@ -67,10 +103,24 @@ impl Splitter<'_> {
         self.i = end;
     }
 
+    fn depth(&self) -> usize {
+        self.groups.len() + usize::from(self.backtick)
+    }
+
+    fn end_segment(&mut self) {
+        let segment = std::mem::take(&mut self.current);
+        let scripts = std::mem::take(&mut self.child_scripts);
+        self.segments.push((segment, scripts));
+    }
+
     fn step(&mut self, c: char) {
         match self.quote {
             Quote::None | Quote::Double if c == '\\' => return self.keep(2),
             Quote::None => return self.step_unquoted(c),
+            Quote::Double if c == '`' => return self.toggle_backtick(),
+            Quote::Double if c == '$' && self.peek(1) == Some('(') => {
+                return self.open_group(2, false);
+            }
             Quote::Single if c == '\'' => self.quote = Quote::None,
             Quote::Double if c == '"' => self.quote = Quote::None,
             Quote::Single | Quote::Double => {}
@@ -80,24 +130,76 @@ impl Splitter<'_> {
 
     fn step_unquoted(&mut self, c: char) {
         let next = self.peek(1);
-        let top_level = !self.backtick && self.parens == 0;
         match (c, next) {
             ('\'', _) => self.quote = Quote::Single,
             ('"', _) => self.quote = Quote::Double,
-            ('`', _) => self.backtick = !self.backtick,
-            ('$', Some('(')) => {
-                self.parens += 1;
-                return self.keep(2);
+            ('`', _) => return self.toggle_backtick(),
+            ('$' | '<' | '>', Some('(')) => return self.open_group(2, false),
+            ('(', _) if !self.groups.is_empty() => return self.open_group(1, false),
+            ('(', _) if self.depth() == 0 && self.at_command_start() => {
+                return self.open_group(1, true);
             }
-            (')', _) if self.parens > 0 => self.parens -= 1,
-            ('<', Some('<')) if top_level => return self.take_heredoc(),
+            (')', _) if !self.groups.is_empty() => return self.close_group(),
+            ('<', Some('<')) if self.depth() == 0 => return self.take_heredoc(),
             _ => {
-                if top_level && self.take_operator(c, next) {
+                if self.depth() == 0 && self.take_operator(c, next) {
                     return;
                 }
             }
         }
         self.keep(1);
+    }
+
+    /// Whether the segment so far holds only keywords, so a `(` here opens a subshell.
+    fn at_command_start(&self) -> bool {
+        self.current
+            .split_whitespace()
+            .all(|word| COMMAND_KEYWORDS.contains(&word))
+    }
+
+    fn open_group(&mut self, width: usize, subshell: bool) {
+        if self.depth() == 0 {
+            self.body_start = self.i + width;
+            self.subshell_mark = subshell.then_some(self.current.len());
+        }
+        self.groups.push(self.quote);
+        self.quote = Quote::None;
+        self.keep(width);
+    }
+
+    fn close_group(&mut self) {
+        self.quote = self.groups.pop().unwrap_or(Quote::None);
+        if self.depth() == 0 {
+            self.take_body();
+            if let Some(mark) = self.subshell_mark.take() {
+                self.current.truncate(mark);
+                self.i += 1;
+                return;
+            }
+        }
+        self.keep(1);
+    }
+
+    fn toggle_backtick(&mut self) {
+        if self.backtick {
+            self.backtick = false;
+            if self.depth() == 0 {
+                self.take_body();
+            }
+        } else {
+            if self.depth() == 0 {
+                self.body_start = self.i + 1;
+                self.subshell_mark = None;
+            }
+            self.backtick = true;
+        }
+        self.keep(1);
+    }
+
+    /// Records the text from `body_start` to the current char as a child script.
+    fn take_body(&mut self) {
+        let body = self.chars.get(self.body_start..self.i).unwrap_or_default();
+        self.child_scripts.push(body.iter().collect());
     }
 
     /// At `<<`: keeps a here-string `<<<` as text, or notes the delimiter of a heredoc.
@@ -120,7 +222,7 @@ impl Splitter<'_> {
         let Some(width) = operator_width(c, next).filter(|_| !redirect) else {
             return false;
         };
-        self.segments.push(std::mem::take(&mut self.current));
+        self.end_segment();
         self.i += width;
         if c == '\n' {
             for (word, strip_tabs) in self.heredocs.drain(..) {
@@ -328,6 +430,82 @@ mod tests {
     fn a_stray_close_paren_is_text() {
         assert_eq!(split_segments("a ) && b"), vec![v(&["a", ")"]), v(&["b"])]);
     }
+
+    fn cmd(words: &[&str], scripts: &[&str]) -> ShellCommand {
+        ShellCommand {
+            words: v(words),
+            child_scripts: v(scripts),
+        }
+    }
+
+    #[test]
+    fn child_shells_are_child_scripts() {
+        let cases: &[(&str, &str, Vec<ShellCommand>)] = &[
+            (
+                "subshell",
+                "(a && b) && c",
+                vec![cmd(&[], &["a && b"]), cmd(&["c"], &[])],
+            ),
+            (
+                "subshell with redirects",
+                "(nohup a > log 2>&1 &) ; b",
+                vec![cmd(&[], &["nohup a > log 2>&1 &"]), cmd(&["b"], &[])],
+            ),
+            (
+                "subshell after a keyword",
+                "if (a); then b; fi",
+                vec![
+                    cmd(&["if"], &["a"]),
+                    cmd(&["then", "b"], &[]),
+                    cmd(&["fi"], &[]),
+                ],
+            ),
+            ("nested subshell", "( (a) )", vec![cmd(&[], &[" (a) "])]),
+            (
+                "command substitution",
+                "x=$(a && b) c",
+                vec![cmd(&["x=$(a", "&&", "b)", "c"], &["a && b"])],
+            ),
+            (
+                "outermost substitution only",
+                "echo $(a $(b))",
+                vec![cmd(&["echo", "$(a", "$(b))"], &["a $(b)"])],
+            ),
+            (
+                "substitution in double quotes",
+                r#"echo "$(a "b c")""#,
+                vec![cmd(&["echo", "$(a b", "c)"], &[r#"a "b c""#])],
+            ),
+            (
+                "backticks",
+                "echo `a; b` \"`c`\"",
+                vec![cmd(&["echo", "`a;", "b`", "`c`"], &["a; b", "c"])],
+            ),
+            (
+                "process substitution",
+                "diff <(a) >(b)",
+                vec![cmd(&["diff", "<(a)", ">(b)"], &["a", "b"])],
+            ),
+            (
+                "arithmetic",
+                "echo $((1 + 2))",
+                vec![cmd(&["echo", "$((1", "+", "2))"], &["(1 + 2)"])],
+            ),
+            (
+                "single quotes hide everything",
+                "echo '$(a) `b` (c)'",
+                vec![cmd(&["echo", "$(a) `b` (c)"], &[])],
+            ),
+        ];
+        for (label, command, expected) in cases {
+            assert_eq!(&split_commands(command), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn an_unclosed_group_keeps_its_text_as_words() {
+        assert_eq!(split_commands("echo $(a"), vec![cmd(&["echo", "$(a"], &[])]);
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +546,37 @@ mod properties {
             let segments = split_segments(&command);
             prop_assert_eq!(segments.len(), 2);
             prop_assert_eq!(&segments[1], &vec!["next".to_owned()]);
+        }
+
+        #[test]
+        fn a_subshell_body_is_its_child_script(
+            words in prop::collection::vec("[a-z][a-z0-9]{0,6}", 1..5),
+            ops in prop::collection::vec(prop::sample::select(vec![" && ", " | ", "; ", " & "]), 4),
+            depth in 1usize..5,
+        ) {
+            let mut body = words[0].clone();
+            for (word, op) in words[1..].iter().zip(&ops) {
+                body.push_str(op);
+                body.push_str(word);
+            }
+            let command = format!("{}{body}{} && next", "(".repeat(depth), ")".repeat(depth));
+            let inner = format!("{}{body}{}", "(".repeat(depth - 1), ")".repeat(depth - 1));
+            prop_assert_eq!(
+                split_commands(&command),
+                vec![
+                    ShellCommand { words: Vec::new(), child_scripts: vec![inner] },
+                    ShellCommand { words: vec!["next".to_owned()], child_scripts: Vec::new() },
+                ]
+            );
+        }
+
+        #[test]
+        fn child_scripts_are_shorter_than_the_command(command in r#"[a-z $()`'"\\;&|<>\n\t=-]{0,60}"#) {
+            for c in split_commands(&command) {
+                for script in c.child_scripts {
+                    prop_assert!(script.len() < command.len());
+                }
+            }
         }
 
         #[test]

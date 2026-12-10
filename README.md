@@ -527,7 +527,8 @@ Fields that the start order adds (each is left out when empty):
   service's npm script starts with, in the service's directory: `npx vite` for
   `"dev": "vite"`, `npx next dev` for `"dev": "next dev"` (not `npx next lint`), also as
   `node_modules/.bin/vite`. `vite build`, `vite preview`, `command -v vite` and
-  `./scripts/vite` pass. A script that runs `cross-env`, `dotenv`, a file, a variable or a
+  `./scripts/vite` pass. It reads a launch inside `bash -c '…'`, `( … )`, `{ …; }`,
+  `$( … )`, backticks and `<( … )`, and after a keyword such as `if`, `then`, `do` or `!`. A script that runs `cross-env`, `dotenv`, a file, a variable or a
   watch flag (`tsc -w`) gets no such rule. It never looks inside a script, so a launch
   that a script or alias wraps deeper is not seen. When a rule is in doubt the command is
   allowed.
