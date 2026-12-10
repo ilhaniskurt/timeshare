@@ -78,7 +78,7 @@ pub struct Supervisor<'a> {
     /// A finished stop whose `Stopped` fact waits for the child's reaped exit. Set only
     /// with telemetry on; [`Supervisor::finish`] or the drop records it once.
     stopped: Option<StoppedFact>,
-    /// The stored instance has a hold, so no child exists yet.
+    /// The stored instance has a hold: no child is launched until `try_hold` ends it.
     held: bool,
     /// The log lines of the release are written.
     release_noted: bool,
@@ -672,10 +672,14 @@ impl<'a> Supervisor<'a> {
                 caps_off,
                 ..
             }) if generation == self.generation => {
-                // The request is consumed. The release of the hold launches from
-                // Starting or Restarting alike.
-                if inst.state.is_leaving() || inst.hold.is_some() {
+                if inst.state.is_leaving() {
                     return Ok(Next::Continue);
+                }
+                // A stored hold keeps the new child back: the release launches it.
+                if inst.hold.is_some() && !self.held {
+                    self.held = true;
+                    self.release_noted = false;
+                    self.released_at = None;
                 }
                 // `up` and `restart` may store Restarting before they write the request.
                 if inst.state != InstanceState::Restarting {
@@ -912,6 +916,10 @@ impl<'a> Supervisor<'a> {
         if !emptied {
             self.mark_not_empty()?;
             self.pending = Some(Pending::Relaunch);
+            return Ok(Next::Continue);
+        }
+        // The child is gone; the release of the hold launches the next one.
+        if inst.hold.is_some() {
             return Ok(Next::Continue);
         }
         self.launch(&mut inst)?;

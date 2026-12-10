@@ -78,11 +78,11 @@ fn supervise(
     played
 }
 
-/// Plays the supervisor of `inst`: takes its request under the project lock, restarts the
-/// child and reports it ready. Sleeps are held until then.
+/// Plays the supervisor of `inst`: takes its request under the project lock and reports the
+/// restarted child ready (`up` stored Restarting at its commit). Sleeps are held until then.
 fn restart_on_request(world: &World, inst: &Instance) -> PlayedSupervisor {
     let ready = InstanceEvent::Readiness(ReadinessOutcome::Answered);
-    world.restart_on_request(inst, vec![InstanceEvent::RestartRequested, ready])
+    world.restart_on_request(inst, vec![ready])
 }
 
 #[must_use]

@@ -474,8 +474,8 @@ fn reconnect_join(
     relaunch(ex, &mut inst, svc, None, requests)
 }
 
-/// Stores `inst` with its readiness forgotten, emits `event` and queues a restart request
-/// for its supervisor. Returns the readiness timeout.
+/// Stores `inst` as restarting, emits `event` and queues a restart request for its
+/// supervisor. Returns the readiness timeout.
 fn relaunch(
     ex: &Exec<'_>,
     inst: &mut Instance,
@@ -483,13 +483,29 @@ fn relaunch(
     event: Option<EventKind>,
     requests: &mut Requests,
 ) -> Result<Duration, AppError> {
-    inst.forget_readiness();
+    begin_restart(ex, inst)?;
     ex.deps.store.put_instance(inst)?;
     if let Some(kind) = event {
         emit(ex.deps, inst, Some(ex.actor()), kind)?;
     }
     requests.queue(inst, restart_request(ex, inst, BTreeSet::new()));
     Ok(launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout)
+}
+
+/// Makes `inst` count as building from its commit, as `restart` does, so that later commits
+/// of the same `up` and other sessions see it as a blocker: the state is Restarting with no
+/// readiness (the old outcome must not count as the restart's), and an instance with another
+/// start order than a building one gets its own hold.
+fn begin_restart(ex: &Exec<'_>, inst: &mut Instance) -> Result<(), AppError> {
+    let now = ex.deps.clock.now();
+    if inst.accepts(&InstanceEvent::RestartRequested) {
+        inst.apply(InstanceEvent::RestartRequested, now)?;
+    }
+    inst.forget_readiness();
+    if inst.hold.is_none() {
+        inst.hold = hold_for(ex, &inst.key, now)?;
+    }
+    Ok(())
 }
 
 pub(super) fn restart_request(
@@ -610,8 +626,7 @@ fn restart_crashed(
     let mut inst = load(ex, id)?;
     inst.no_deps = no_deps;
     let added = add_claim(ex, &mut inst, None)?;
-    // The old outcome must not count as the restart's readiness.
-    inst.forget_readiness();
+    begin_restart(ex, &mut inst)?;
     ex.deps.store.put_instance(&inst)?;
     if added {
         emit(ex.deps, &inst, Some(ex.actor()), EventKind::HolderJoined)?;

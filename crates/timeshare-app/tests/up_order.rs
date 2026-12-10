@@ -741,3 +741,83 @@ fn a_joined_held_instance_is_waited_for_with_wait_on_join() -> TestResult {
     assert_eq!(script.waiting(), vec![(name("worker"), vec![name("api")])]);
     Ok(())
 }
+
+/// `service` as it is after its child exited: Crashed, with an outcome.
+#[track_caller]
+fn crashed(world: &World, service: &str, pid: u32) -> TestResult<Instance> {
+    let mut inst = running(world, service, MAIN, pid)?;
+    inst.state = InstanceState::Crashed;
+    inst.readiness = Some(ReadinessOutcome::Exited { code: Some(1) });
+    world.store().put_instance(&inst)?;
+    Ok(inst)
+}
+
+#[test]
+fn two_crashed_instances_that_up_restarts_are_ordered() -> TestResult {
+    let world = api_and_worker(30, 30);
+    let (api, worker) = (
+        crashed(&world, "api", 100)?,
+        crashed(&world, "worker", 200)?,
+    );
+    let deps = world.deps();
+    let script = Script::new(
+        2,
+        vec![
+            Box::new(|| {
+                let held = hold_of(&world, "worker")?.ok_or("worker has no hold")?;
+                assert_eq!(held.waits_for, vec![blocker_of(&api)]);
+                assert_eq!(hold_of(&world, "api")?, None);
+                assert_eq!(world.stored(&api.id)?.state, InstanceState::Restarting);
+                reports(
+                    &deps,
+                    &api.id,
+                    InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                )
+            }),
+            Box::new(|| releases(&deps, &worker.id)),
+        ],
+    );
+
+    let report = up_with(
+        &deps,
+        &req(MAIN, &["api", "worker"], Mode::Auto),
+        &options(&script, false),
+    )?;
+
+    script.log.check()?;
+    assert_eq!(report.services[0].action, UpAction::RestartedCrashed);
+    assert_eq!(report.services[1].action, UpAction::RestartedCrashed);
+    assert_eq!(report.services[1].waited_for, vec![name("api")]);
+    Ok(())
+}
+
+#[test]
+fn a_new_instance_is_held_for_a_crashed_one_that_up_restarts() -> TestResult {
+    let world = api_and_worker(30, 30);
+    let api = crashed(&world, "api", 100)?;
+    let deps = world.deps();
+    let worker = id_of("worker");
+    let script = Script::new(
+        2,
+        vec![
+            Box::new(|| {
+                let held = hold_of(&world, "worker")?.ok_or("worker has no hold")?;
+                assert_eq!(held.waits_for, vec![blocker_of(&api)]);
+                reports(
+                    &deps,
+                    &api.id,
+                    InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                )
+            }),
+            Box::new(|| releases(&deps, &worker)),
+        ],
+    );
+
+    up_with(
+        &deps,
+        &req(MAIN, &["api", "worker"], Mode::Auto),
+        &options(&script, false),
+    )?;
+
+    script.log.check()
+}

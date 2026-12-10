@@ -84,8 +84,7 @@ impl UpObserver for PlayWeb<'_> {
     fn committed(&self, step: &CommittedStep) -> Result<(), AppError> {
         if step.service == self.web.key.service {
             let ready = InstanceEvent::Readiness(ReadinessOutcome::Answered);
-            let events = vec![InstanceEvent::RestartRequested, ready];
-            let played = self.world.restart_on_request(&self.web, events);
+            let played = self.world.restart_on_request(&self.web, vec![ready]);
             *self.played.lock().unwrap_or_else(PoisonError::into_inner) = Some(played);
         }
         Ok(())
@@ -200,10 +199,7 @@ fn up_no_deps_restarts_a_crashed_instance_without_dependencies() -> TestResult {
     let web = crashed_web(&world, false)?;
     let supervisor = world.restart_on_request(
         &web,
-        vec![
-            InstanceEvent::RestartRequested,
-            InstanceEvent::Readiness(ReadinessOutcome::Answered),
-        ],
+        vec![InstanceEvent::Readiness(ReadinessOutcome::Answered)],
     );
 
     let report = up(&world.deps(), &no_deps(&["web"]))?;

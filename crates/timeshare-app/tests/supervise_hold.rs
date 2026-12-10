@@ -704,3 +704,64 @@ fn a_launch_failure_at_the_release_crashes_once() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_running_supervisor_holds_back_the_child_of_a_restart_with_a_hold() -> TestResult {
+    let world = two_services();
+    let api = building(&world, "api", 600)?;
+    let worker = building(&world, "worker", 500)?;
+    checked(&world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &worker.id)?;
+    assert_eq!(
+        world.spawner().launches().len(),
+        1,
+        "no hold yet: it launched"
+    );
+    {
+        // As `up` commits a restart of it: Restarting, a hold, then the request.
+        let _lock = deps.lock.project(&worker.key.project)?;
+        let mut now = world.stored(&worker.id)?;
+        now.state = InstanceState::Restarting;
+        now.readiness = None;
+        now.hold = Some(Hold {
+            waits_for: vec![blocker_of(&api)],
+            until: deps.clock.now().plus(Duration::from_secs(60)),
+        });
+        world.store().put_instance(&now)?;
+        world.store().put_request(
+            &worker.id,
+            &SupervisorRequest::Restart {
+                generation: worker.generation.clone(),
+                caps_off: BTreeSet::new(),
+                by: None,
+                note: None,
+            },
+        )?;
+    }
+
+    assert_eq!(sup.on_request(), Next::Continue);
+
+    assert_eq!(world.spawner().launches().len(), 1, "the child stays back");
+    assert!(world.stored(&worker.id)?.hold.is_some());
+    assert_eq!(
+        world.processes().terminated().len(),
+        1,
+        "the old child ended"
+    );
+    assert!(
+        sup.next_deadline() <= Duration::from_millis(250),
+        "the hold is polled again"
+    );
+    assert_eq!(sup.poll_readiness(), Next::Continue);
+    assert_eq!(world.spawner().launches().len(), 1, "api is still building");
+
+    ready(&world, &api)?;
+    assert_eq!(sup.poll_readiness(), Next::Continue);
+
+    assert_eq!(world.spawner().launches().len(), 2);
+    assert_eq!(world.stored(&worker.id)?.hold, None);
+    assert_eq!(sup.poll_readiness(), Next::Continue);
+    assert_eq!(world.spawner().launches().len(), 2, "launched once");
+    Ok(())
+}
