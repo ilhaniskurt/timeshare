@@ -200,9 +200,27 @@ pub(crate) fn guarded(
     cwd: &Path,
     cmd: &str,
 ) -> bool {
+    guarded_with(
+        adapter,
+        svc,
+        &timeshare_app::runtime::GuardFacts::default(),
+        cwd,
+        cmd,
+    )
+}
+
+/// Like [`guarded`], with the facts that the project's files give.
+#[cfg(test)]
+pub(crate) fn guarded_with(
+    adapter: &dyn timeshare_app::runtime::RuntimeAdapter,
+    svc: &ServiceConfig,
+    facts: &timeshare_app::runtime::GuardFacts,
+    cwd: &Path,
+    cmd: &str,
+) -> bool {
     use timeshare_domain::guard::{ServiceSignature, guard_check};
     let sigs: Vec<ServiceSignature> = adapter
-        .launch_signatures(svc, root())
+        .launch_signatures(svc, root(), facts)
         .into_iter()
         .map(|sig| ServiceSignature {
             service: svc.name.clone(),

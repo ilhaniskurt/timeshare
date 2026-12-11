@@ -6,7 +6,7 @@ use crate::error::AppError;
 use crate::ports::config::LoadedConfig;
 use crate::ports::session::CallerHint;
 use crate::usecases::caller::{
-    check_services, emit, load_project, pick_instance, project_instance, touch_session,
+    check_services, emit, load_project, named, pick_instance, project_instance, touch_session,
 };
 use crate::usecases::claims_view::busy_unsettled;
 use crate::usecases::launch::launch_plan;
@@ -20,13 +20,13 @@ use crate::usecases::up_exec::{
 };
 use crate::usecases::up_observer::{Silent, UpObserver, UpOptions};
 use crate::usecases::up_plan::{PlannedTake, record_refusal};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use timeshare_domain::capability::{
     Grant, TakePlan, TakeRequest, VictimAction, auto_grant, plan_take,
 };
 use timeshare_domain::event::EventKind;
-use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, ServiceName, VariantName};
 use timeshare_domain::instance::{Instance, InstanceEvent};
 use timeshare_domain::session::SessionKey;
 
@@ -49,6 +49,8 @@ pub struct RestartRequest {
     pub hint: CallerHint,
     /// Must be the service of `instance` when that is set.
     pub service: ServiceName,
+    /// Restart the instance in this variant. `instance` makes it unused.
+    pub variant: Option<VariantName>,
     pub take: Take,
     /// Restart exactly this instance instead of the one `service` picks. It must be in the
     /// project of `cwd` (else `NotFound`); its own checkout supplies the config, the
@@ -118,11 +120,13 @@ pub fn restart_with(
         project,
         key,
         label: caller.label.clone(),
+        kind: caller.kind,
         note: claim.and_then(|c| c.note.clone()),
         options: &UpOptions {
             observer,
             wait_on_join: false,
         },
+        orders: &BTreeMap::new(),
     };
     observer.planned(&[(service.clone(), Vec::new())])?;
     let committed = commit(&ex, inst.id.clone(), svc, caps)?;
@@ -130,8 +134,8 @@ pub fn restart_with(
     let announced = snapshot(&ex, std::slice::from_ref(&committed))?;
     drop(lock);
     announce_committed(&ex, &announced)?;
-    let outcomes = wait_ready(&ex, std::slice::from_ref(&committed))?;
-    report(&ex, committed, &outcomes)
+    let settled = wait_ready(&ex, std::slice::from_ref(&committed))?;
+    report(&ex, committed, &settled)
 }
 
 /// The config that decides the restart, the project to lock, and the checkout of `cwd`.
@@ -176,9 +180,15 @@ fn restart_target<'a>(
             &req.service,
             &scene.loaded.checkout.root,
             Some(key),
+            req.variant.as_ref(),
         ),
     };
-    found.ok_or_else(|| AppError::NotFound(format!("no instance of {} to restart", req.service.0)))
+    found.ok_or_else(|| {
+        AppError::NotFound(format!(
+            "no instance of {} to restart",
+            named(&req.service, req.variant.as_ref())
+        ))
+    })
 }
 
 /// The capabilities named by `take` (`all` = every capability the service lists).
@@ -216,6 +226,14 @@ fn plan_caps(
     take: &Take,
 ) -> Result<CapPlan, AppError> {
     let cfg = &scene.loaded.config;
+    // An instance in a variant never holds a capability.
+    let in_variant = inst.key.variant.is_some();
+    if in_variant && !wanted.is_empty() {
+        return Err(AppError::Usage(format!(
+            "{} is in a variant, and an instance in a variant never holds a capability",
+            inst.id.0
+        )));
+    }
     let is_on = |cap: &CapabilityName| inst.capabilities.get(cap).is_some_and(|g| g.on);
     let listed: Vec<_> = svc
         .capabilities
@@ -262,7 +280,7 @@ fn plan_caps(
         if is_on(cap) || plan.granted.contains(*cap) {
             continue;
         }
-        if auto_grant(decl, inst.is_primary, &scene.grant_views(cap, &excluded)) {
+        if !in_variant && auto_grant(decl, inst.is_primary, &scene.grant_views(cap, &excluded)) {
             plan.granted.insert((*cap).clone());
         } else {
             plan.caps_off.insert((*cap).clone());
@@ -336,5 +354,6 @@ fn commit(
         action: UpAction::Restarted,
         stale: None,
         wait: Some(launch_plan(ex.deps, &ex.loaded.config, svc)?.ready.timeout),
+        new_claim: false,
     })
 }

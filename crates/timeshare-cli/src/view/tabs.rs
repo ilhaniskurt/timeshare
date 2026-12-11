@@ -72,10 +72,16 @@ impl Live<'_> {
         }
     }
 
+    /// The name of a tab of another place or of an instance in a variant: `web@main`, with
+    /// the ordinal from 1 on and ` (variant)` last.
     fn name(&self) -> String {
-        match self.row.instance.key.ordinal {
+        let name = match self.row.instance.key.ordinal {
             0 => format!("{}@{}", self.service().0, self.label),
             n => format!("{}@{}#{n}", self.service().0, self.label),
+        };
+        match &self.row.instance.key.variant {
+            Some(variant) => format!("{name} ({})", variant.0),
+            None => name,
         }
     }
 }
@@ -189,8 +195,8 @@ impl Tabs {
         }
     }
 
-    /// Takes a view and keeps its rules: no instance has two tabs; a live instance of this
-    /// checkout (ordinal 0) takes the slot of its service, and the instance that it displaces
+    /// Takes a view and keeps its rules: no instance has two tabs; a live default instance of
+    /// this checkout (ordinal 0, no variant) takes the slot of its service, and the instance that it displaces
     /// gets a tab of its own; a slot is filled from a running dev run or, when the viewer
     /// opens, from a held instance of another checkout; no tab moves, except that a new tab
     /// of this checkout goes before `┊` and moves the ones after it.
@@ -224,6 +230,7 @@ impl Tabs {
             l.service() == service
                 && l.row.instance.key.checkout == view.here
                 && l.row.instance.key.ordinal == 0
+                && l.row.instance.key.variant.is_none()
         });
         match (self.index_of(&id), here) {
             (Some(i), Some(h)) if self.list[i].instance.as_ref() != Some(h.id()) => {
@@ -486,6 +493,7 @@ fn held_foreign<'a, 'v>(
         .filter(|l| {
             l.service() == service
                 && l.row.instance.key.checkout != view.here
+                && l.row.instance.key.variant.is_none()
                 && l.row.relation != Relation::ViewOnly
         })
         .min_by_key(|l| {
@@ -513,7 +521,7 @@ fn from_runs<'a, 'v>(
         DevRunStep::Committed { instance, .. } | DevRunStep::Ready { instance, .. } => live
             .iter()
             .find(|l| l.id() == instance && l.service() == service),
-        DevRunStep::Planned { .. } => None,
+        DevRunStep::Planned { .. } | DevRunStep::Waiting { .. } => None,
     }
 }
 

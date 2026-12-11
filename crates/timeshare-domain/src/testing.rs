@@ -3,7 +3,7 @@
 use crate::dev_run::{DevRunId, DevRunRecord};
 use crate::fingerprint::{Fingerprint, ReloadMode};
 use crate::ids::{Generation, InstanceKey, ProjectId, ServiceName, SessionId};
-use crate::instance::{Instance, InstanceState, local_url};
+use crate::instance::{Instance, InstanceState, VariantOrigin, local_url};
 use crate::session::{Activity, HolderKind, Session, SessionKey};
 use crate::time::Timestamp;
 use std::collections::BTreeMap;
@@ -48,9 +48,10 @@ pub fn expect_err<T: fmt::Debug, E>(result: Result<T, E>) -> TestResult<E> {
 }
 
 /// A Ready, watching instance on port 20000 that started at `now`: no processes, no
-/// holders, no capabilities. A test overrides the fields it asserts with struct update
+/// holders, no capabilities. It is primary unless its key has a variant. A test overrides the fields it asserts with struct update
 /// syntax.
 pub fn instance(key: InstanceKey, now: Timestamp) -> Instance {
+    let is_primary = key.variant.is_none();
     Instance {
         id: key.id(),
         key,
@@ -61,7 +62,7 @@ pub fn instance(key: InstanceKey, now: Timestamp) -> Instance {
         url: local_url("http", 20000),
         branch: None,
         worktree: false,
-        is_primary: true,
+        is_primary,
         head_at_start: None,
         dirty_at_start: false,
         fingerprint_at_start: Fingerprint {
@@ -88,6 +89,11 @@ pub fn instance(key: InstanceKey, now: Timestamp) -> Instance {
         starter_label: None,
         cold_ms: None,
         cold_cpu_ms: None,
+        env_overrides: BTreeMap::new(),
+        variant_origin: VariantOrigin::Config,
+        hold: None,
+        no_deps: false,
+        missing_deps: Vec::new(),
     }
 }
 
@@ -110,6 +116,7 @@ pub fn session(key: SessionKey, now: Timestamp) -> Session {
         last_command_at: now,
         cwd: None,
         work_dir: None,
+        called_up: false,
     }
 }
 

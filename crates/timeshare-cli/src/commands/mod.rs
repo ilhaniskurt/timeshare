@@ -143,25 +143,26 @@ impl Ctx {
     }
 }
 
-/// With telemetry on, counts one run of command `name` on `channel` at `now`, with the
-/// code of the error it gave. A telemetry error never changes the command's result.
-pub(crate) fn record_command(
-    telemetry: Option<&Telemetry>,
-    now: Timestamp,
-    name: &str,
-    channel: Channel,
-    error: Option<&'static str>,
-) {
+/// With telemetry on, counts the run `fact` (see [`command_fact`]) at `now`. A telemetry
+/// error never changes the command's result.
+pub(crate) fn record_command(telemetry: Option<&Telemetry>, now: Timestamp, fact: &Fact) {
     if let Some(t) = telemetry {
-        t.record(now, None, &command_fact(name, channel, error));
+        t.record(now, None, fact);
     }
 }
 
-/// The fact of one run of command `name` on `channel`, with the code of the error it gave.
-pub(crate) fn command_fact(name: &str, channel: Channel, error: Option<&'static str>) -> Fact {
+/// The fact of one run of command `name` by `caller` on `channel`, with the code of the error
+/// it gave.
+pub(crate) fn command_fact(
+    name: &str,
+    channel: Channel,
+    caller: HolderKind,
+    error: Option<&'static str>,
+) -> Fact {
     Fact::Command {
         name: name.to_owned(),
         channel,
+        caller,
         error: error.map(str::to_owned),
     }
 }
@@ -177,6 +178,16 @@ pub(crate) fn is_agent(deps: &Deps, hint: &CallerHint) -> bool {
             .is_ok_and(|caller| caller.kind != HolderKind::Human)
 }
 
+/// The kind of the caller, as [`is_agent`] decides it: it picks the output style and is the
+/// caller of the command in its telemetry.
+fn caller_kind(deps: &Deps, hint: &CallerHint) -> HolderKind {
+    if is_agent(deps, hint) {
+        HolderKind::Agent
+    } else {
+        HolderKind::Human
+    }
+}
+
 /// Runs `command`.
 pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode {
     let name = command.name();
@@ -190,26 +201,42 @@ pub(crate) fn run(command: UserCommand, global: &Global, deps: Deps) -> ExitCode
         deps.telemetry.clone()
     };
     let now = deps.clock.now();
-    let done = run_command(command, global, deps);
-    record_command(telemetry.as_ref(), now, name, Channel::Cli, done.error);
+    let caller = caller_kind(&deps, &global.hint());
+    let done = run_command(command, global, deps, caller);
+    let fact = command_fact(name, Channel::Cli, caller, done.error);
+    record_command(telemetry.as_ref(), now, &fact);
     done.code
 }
 
 /// Runs `command` and returns what it did.
-fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
+/// The hidden `__supervise`: runs the supervisor of instance `id`.
+fn supervise(ctx: &Ctx, id: &str) -> Done {
+    match InstanceId::parse(id) {
+        Ok(id) => Done {
+            code: crate::supervise::run(&ctx.deps, &id),
+            error: None,
+        },
+        Err(e) => ctx.emit_error(e.into()),
+    }
+}
+
+/// The answer when the current directory cannot be read.
+fn no_cwd(global: &Global, screen: &Screen, e: &std::io::Error) -> Done {
+    let err = AppError::Internal(format!("cannot read the current directory: {e}"));
+    emit_with(
+        global.json,
+        &Err::<(), _>(err),
+        |()| String::new(),
+        |e| error_for(&screen.err, e, error_text),
+    )
+}
+
+fn run_command(command: UserCommand, global: &Global, deps: Deps, caller: HolderKind) -> Done {
     let hint = global.hint();
-    let screen = Screen::detect(global.json, || is_agent(&deps, &hint));
+    let screen = Screen::detect(global.json, || caller == HolderKind::Agent);
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
-        Err(e) => {
-            let err = AppError::Internal(format!("cannot read the current directory: {e}"));
-            return emit_with(
-                global.json,
-                &Err::<(), _>(err),
-                |()| String::new(),
-                |e| error_for(&screen.err, e, error_text),
-            );
-        }
+        Err(e) => return no_cwd(global, &screen, &e),
     };
     let ctx = Ctx {
         deps,
@@ -220,30 +247,43 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
     };
     match command {
         UserCommand::Up(args) => up::run(&ctx, args),
-        UserCommand::Restart { service, take } => restart::run(&ctx, &service, &take),
+        UserCommand::Restart {
+            service,
+            take,
+            variant,
+        } => restart::run(&ctx, &service, &take, &variant),
         UserCommand::Dev(args) => dev::run(&ctx, args),
-        UserCommand::Supervise { id } => match InstanceId::parse(&id) {
-            Ok(id) => Done {
-                code: crate::supervise::run(&ctx.deps, &id),
-                error: None,
-            },
-            Err(e) => ctx.emit_error(e.into()),
-        },
+        UserCommand::Supervise { id } => supervise(&ctx, &id),
         UserCommand::DevRun { project, id } => dev_run::run(&ctx, &project, &id),
         UserCommand::Ls {
             mine,
             all_projects,
             context,
         } => ls::run(&ctx, mine, all_projects, context),
-        UserCommand::Leave { services, all } => leave::run(&ctx, &services, all),
+        UserCommand::Leave {
+            services,
+            all,
+            now,
+            variant,
+        } => leave::run(&ctx, &services, all, now, &variant),
         UserCommand::Hold { duration } => hold::run(&ctx, duration),
-        UserCommand::Note { words, clear } => note::run(&ctx, words, clear),
+        UserCommand::Note {
+            words,
+            clear,
+            variant,
+        } => note::run(&ctx, words, clear, &variant),
         UserCommand::Logs {
             service,
             lines,
             follow,
             raw,
-        } => logs::run(&ctx, &service, lines, follow, raw),
+            variant,
+        } => logs::run(
+            &ctx,
+            &service,
+            &logs::Print { lines, follow, raw },
+            &variant,
+        ),
         UserCommand::Stop {
             service,
             force,
@@ -251,9 +291,10 @@ fn run_command(command: UserCommand, global: &Global, deps: Deps) -> Done {
             every,
             owned,
             yes,
+            variant,
         } => {
             let bulk = stop::pick(linger, every).map(|pick| stop::Bulk { pick, owned, yes });
-            stop::run(&ctx, service.as_deref(), force, bulk.as_ref())
+            stop::run(&ctx, service.as_deref(), force, bulk.as_ref(), &variant)
         }
         UserCommand::Sweep { quiet } => sweep::run(&ctx, quiet),
         UserCommand::Doctor => doctor::run(&ctx),

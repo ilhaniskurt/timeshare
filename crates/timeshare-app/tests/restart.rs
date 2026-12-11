@@ -4,29 +4,36 @@
 mod common;
 
 use common::{
-    MAIN, WT, as_human, grant, hold, human_claims, identity, name, pay, project, running,
-    running_elsewhere, svc, world,
+    MAIN, WT, answer, as_human, grant, hold, human_claims, identity, name, pay, project,
+    req as up_request, running, running_elsewhere, running_variant, svc, world,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use timeshare_app::config::{ReadyOverride, ServiceConfig};
 use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::config::ConfigError;
+use timeshare_app::ports::logs::LogSink;
+use timeshare_app::ports::process::ExitInfo;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{
     CallbackLog, FakeSessions, PlayedSupervisor, TestResult, World, expect_err,
 };
 use timeshare_app::usecases::restart::{RestartRequest, restart, restart_with};
-use timeshare_app::usecases::up::{ServiceReport, UpAction};
+use timeshare_app::usecases::supervise::Supervisor;
+use timeshare_app::usecases::up::{ServiceReport, UpAction, up};
 use timeshare_app::usecases::up_observer::{CommittedStep, UpObserver};
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::claim::Note;
 use timeshare_domain::event::EventKind;
-use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName, VariantName};
 use timeshare_domain::instance::{
-    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
+    Blocker, Hold, Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
 };
+use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::{HolderKind, SessionKey};
 
 const CALLER: &str = "sess-test";
@@ -35,7 +42,7 @@ fn caller_key() -> SessionKey {
     FakeSessions::default_caller().key()
 }
 
-fn with_pay(name: &str) -> timeshare_app::config::ServiceConfig {
+fn with_pay(name: &str) -> ServiceConfig {
     let mut s = svc(name);
     s.capabilities = vec![pay()];
     s
@@ -47,6 +54,7 @@ fn request(cwd: &str, service: &str, take: &[&str]) -> RestartRequest {
         cwd: cwd.into(),
         hint: CallerHint::default(),
         service: name(service),
+        variant: None,
         take: common::take(take),
         instance: None,
     }
@@ -92,6 +100,34 @@ fn taken(supervisor: PlayedSupervisor) -> TestResult<SupervisorRequest> {
         return Err(format!("the request was taken in state {:?}", taken.state).into());
     }
     Ok(taken.request)
+}
+
+#[test]
+fn a_restart_by_an_agent_keeps_the_linger_of_the_human_who_started_it() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let played = answer(&world);
+    up(&world.deps(), &up_request(MAIN, &["web"], Mode::Here))?;
+    world
+        .sessions()
+        .set_caller(Ok(FakeSessions::default_caller()));
+    let id = world
+        .store()
+        .instances()?
+        .first()
+        .ok_or("no instance")?
+        .id
+        .clone();
+    let mut inst = world.stored(&id)?;
+    assert_eq!(inst.linger, Duration::from_mins(10));
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+    let supervisor = restart_on_request(&world, &inst);
+
+    run(&world, MAIN, "web", &[], false)?;
+
+    taken(supervisor)?;
+    assert_eq!(world.stored(&id)?.linger, Duration::from_mins(10));
+    played.check()
 }
 
 #[test]
@@ -911,6 +947,9 @@ impl UpObserver for Told {
         self.push(format!("ready {} {}", service.0, outcome.word()));
         Ok(())
     }
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         Ok(false)
     }
@@ -953,6 +992,9 @@ fn restart_with_an_observer_that_fails_ends_the_restart_with_its_error() -> Test
         fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
             Ok(())
         }
+        fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
+            Ok(())
+        }
         fn cancelled(&self) -> Result<bool, AppError> {
             Ok(false)
         }
@@ -970,5 +1012,242 @@ fn restart_with_an_observer_that_fails_ends_the_restart_with_its_error() -> Test
     assert_eq!(err, AppError::Cancelled);
     assert_eq!(world.store().take_request(&inst.id)?, None);
     assert_eq!(world.stored(&inst.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+#[test]
+fn restart_of_a_variant_instance_grants_no_capability() -> TestResult {
+    let world = world(&[with_pay("web")], &[("pay", 2)]);
+    let mut inst = running_variant(&world, "web", MAIN, 100, "testdb")?;
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+    let supervisor = restart_on_request(&world, &inst);
+
+    let report = run(&world, MAIN, "web", &[], false)?;
+
+    let SupervisorRequest::Restart { caps_off, .. } = taken(supervisor)? else {
+        return Err("expected a restart request".into());
+    };
+    assert_eq!(caps_off, BTreeSet::from([pay()]));
+    assert_eq!(report.instance, inst.id);
+    assert!(report.capabilities.values().all(|on| !on));
+    assert!(world.stored(&inst.id)?.capabilities.values().all(|g| !g.on));
+    Ok(())
+}
+
+#[test]
+fn restart_take_of_a_variant_instance_is_a_usage_error() -> TestResult {
+    let world = world(&[with_pay("web")], &[("pay", 2)]);
+    let mut inst = running_variant(&world, "web", MAIN, 100, "testdb")?;
+    hold(&world, &mut inst, CALLER, HolderKind::Agent)?;
+
+    let err = expect_err(run(&world, MAIN, "web", &["pay"], false))?;
+
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+    assert_eq!(world.store().take_request(&inst.id)?, None);
+    assert_eq!(world.stored(&inst.id)?, inst);
+    Ok(())
+}
+
+fn in_variant(cwd: &str, service: &str, variant: &str) -> RestartRequest {
+    RestartRequest {
+        variant: Some(VariantName(variant.into())),
+        ..request(cwd, service, &[])
+    }
+}
+
+#[test]
+fn restart_with_variant_restarts_that_instance() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut default = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut default, CALLER, HolderKind::Agent)?;
+    let mut in_testdb = running_variant(&world, "web", MAIN, 200, "testdb")?;
+    hold(&world, &mut in_testdb, CALLER, HolderKind::Agent)?;
+    let supervisor = restart_on_request(&world, &in_testdb);
+
+    let report = restart(&world.deps(), &in_variant(MAIN, "web", "testdb"))?;
+
+    taken(supervisor)?;
+    assert_eq!(report.instance, in_testdb.id);
+    assert_eq!(report.variant, Some(VariantName("testdb".into())));
+    assert_eq!(world.stored(&default.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+#[test]
+fn restart_with_a_variant_that_no_instance_has_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut default = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut default, CALLER, HolderKind::Agent)?;
+
+    let err = expect_err(restart(&world.deps(), &in_variant(MAIN, "web", "testdb")))?;
+
+    assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    assert_eq!(world.stored(&default.id)?, default);
+    Ok(())
+}
+
+#[test]
+fn restart_without_flag_takes_the_default_before_a_held_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut in_testdb = running_variant(&world, "web", MAIN, 200, "testdb")?;
+    hold(&world, &mut in_testdb, CALLER, HolderKind::Agent)?;
+    let mut default = running(&world, "web", MAIN, 100)?;
+    hold(&world, &mut default, CALLER, HolderKind::Agent)?;
+    let supervisor = restart_on_request(&world, &default);
+
+    let report = run(&world, MAIN, "web", &[], false)?;
+
+    taken(supervisor)?;
+    assert_eq!(report.instance, default.id);
+    assert_eq!(world.stored(&in_testdb.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+/// Plays the real supervisor of a held instance while `restart` waits: at the first check
+/// for a cancel it takes the restart request and 200 s pass; at the second, the blocker is
+/// ready and the supervisor launches.
+struct ReleasesHeld<'a> {
+    sup: Mutex<Supervisor<'a>>,
+    world: &'a World,
+    blocker: &'a Instance,
+    held: &'a Instance,
+    polls: AtomicUsize,
+    state_at_request: Mutex<Option<InstanceState>>,
+    waiting: Mutex<Vec<(ServiceName, Vec<ServiceName>)>>,
+    log: CallbackLog,
+}
+
+impl ReleasesHeld<'_> {
+    fn play(&self, poll: usize) -> TestResult {
+        let deps = self.world.deps();
+        let mut sup = self.sup.lock().map_err(|_| "the supervisor is poisoned")?;
+        match poll {
+            0 => {
+                let state = self.world.stored(&self.held.id)?.state;
+                *self.state_at_request.lock().map_err(|_| "poisoned")? = Some(state);
+                sup.on_request();
+                self.world.clock().advance(Duration::from_secs(200));
+            }
+            1 => {
+                {
+                    let _lock = deps.lock.project(&self.held.key.project)?;
+                    let mut api = self.world.stored(&self.blocker.id)?;
+                    api.apply(
+                        InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                        deps.clock.now(),
+                    )?;
+                    self.world.store().put_instance(&api)?;
+                }
+                sup.poll_readiness();
+                let _lock = deps.lock.project(&self.held.key.project)?;
+                let mut worker = self.world.stored(&self.held.id)?;
+                worker.apply(
+                    InstanceEvent::Readiness(ReadinessOutcome::Answered),
+                    deps.clock.now(),
+                )?;
+                self.world.store().put_instance(&worker)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl UpObserver for ReleasesHeld<'_> {
+    fn planned(&self, _: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn committed(&self, _: &CommittedStep) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn waiting(&self, service: &ServiceName, waits_for: &[ServiceName]) -> Result<(), AppError> {
+        self.waiting
+            .lock()
+            .map_err(|_| AppError::Internal("poisoned".into()))?
+            .push((service.clone(), waits_for.to_vec()));
+        Ok(())
+    }
+    fn cancelled(&self) -> Result<bool, AppError> {
+        let poll = self.polls.fetch_add(1, Ordering::SeqCst);
+        self.log.record(|| self.play(poll));
+        Ok(false)
+    }
+}
+
+#[test]
+fn restart_of_a_held_instance_waits_for_the_release() -> TestResult {
+    let ready_in_30 = ReadyOverride {
+        http: None,
+        tcp: false,
+        timeout_s: Some(30),
+        insecure_tls: None,
+    };
+    let worker_config = ServiceConfig {
+        ready: Some(ready_in_30),
+        ..svc("worker")
+    };
+    let world = world(&[svc("api"), worker_config], &[]);
+    let api = Instance {
+        state: InstanceState::Starting,
+        readiness: None,
+        last_ready_at: None,
+        ..running(&world, "api", MAIN, 600)?
+    };
+    world.store().put_instance(&api)?;
+    let mut worker = running(&world, "worker", MAIN, 500)?;
+    world.exit_child(
+        501,
+        ExitInfo {
+            code: Some(0),
+            signal: None,
+            usage: None,
+        },
+    );
+    worker.state = InstanceState::Starting;
+    worker.child = None;
+    worker.child_pgid = None;
+    worker.last_ready_at = None;
+    worker.log_path = world.logs().path(&worker.id);
+    worker.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: api.id.clone(),
+            generation: api.generation.clone(),
+            service: api.key.service.clone(),
+        }],
+        until: world.deps().clock.now().plus(Duration::from_secs(1000)),
+    });
+    hold(&world, &mut worker, CALLER, HolderKind::Agent)?;
+    world.store().require_project_lock(world.lock());
+    let deps = world.deps();
+    let driver = ReleasesHeld {
+        sup: Mutex::new(Supervisor::boot(&deps, &worker.id)?),
+        world: &world,
+        blocker: &api,
+        held: &worker,
+        polls: AtomicUsize::new(0),
+        state_at_request: Mutex::default(),
+        waiting: Mutex::default(),
+        log: CallbackLog::default(),
+    };
+
+    let report = restart_with(&deps, &request(MAIN, "worker", &[]), &driver)?;
+
+    driver.log.check()?;
+    let state = driver
+        .state_at_request
+        .lock()
+        .map_err(|_| "poisoned")?
+        .take();
+    assert_eq!(state, Some(InstanceState::Restarting));
+    assert_eq!(report.action, UpAction::Restarted);
+    assert_eq!(report.waited_for, vec![name("api")]);
+    assert_eq!(report.readiness, Some(ReadinessOutcome::Answered));
+    assert_eq!(world.spawner().launches().len(), 1);
+    assert_eq!(world.stored(&worker.id)?.hold, None);
+    let told = driver.waiting.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(told, vec![(name("worker"), vec![name("api")])]);
     Ok(())
 }

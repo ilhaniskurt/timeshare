@@ -305,6 +305,55 @@ fn capability_off_env_reaches_dotnet() -> TestResult {
     Ok(())
 }
 
+/// One service of one checkout runs twice: the default instance and the instance in the
+/// variant `testdb`. Both answer on their own ports, and only the variant has its env.
+#[test]
+fn a_variant_instance_runs_beside_the_default_one_with_other_env() -> TestResult {
+    if !enabled() {
+        return Ok(());
+    }
+    let p = project()?;
+    let a = Session::new("sess-a1")?;
+    let default = p.json_in(&a, &p.root(), &["up", "api"])?;
+    let default = service(&default, "api")?;
+    assert_eq!(default["action"], "started");
+    assert!(default["variant"].is_null(), "{default}");
+
+    let in_testdb = p.json_in(&a, &p.root(), &["up", "api", "--variant", "testdb"])?;
+    let in_testdb = service(&in_testdb, "api")?;
+    assert_eq!(
+        in_testdb["action"], "started",
+        "it does not join the default one"
+    );
+    assert_eq!(in_testdb["readiness"], "ready");
+    assert_eq!(in_testdb["variant"], "testdb");
+    assert_ne!(in_testdb["instance"], default["instance"]);
+    assert_ne!(in_testdb["port"], default["port"]);
+
+    let (plain_url, variant_url) = (url(default)?, url(in_testdb)?);
+    assert_ne!(plain_url, variant_url);
+    assert_eq!(get(&format!("{plain_url}/env/Demo__Database"))?.0, 404);
+    assert_eq!(
+        get(&format!("{variant_url}/env/Demo__Database"))?,
+        (200, "testdb".into())
+    );
+    // The default instance still answers and keeps its own env.
+    assert_eq!(get(&plain_url)?, (200, "hello from aspnet-min".into()));
+
+    let rows = p.ls(&a)?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().any(|r| r["variant"].is_null()), "{rows:?}");
+    assert!(rows.iter().any(|r| r["variant"] == "testdb"), "{rows:?}");
+
+    // The variant lingers out; `Project` stops the default one.
+    p.ok_in(&a, &p.root(), &["leave", "api"])?;
+    assert!(
+        try_wait_for(RELOAD_WAIT, || Ok(p.ls(&a)?.len() <= 1))?,
+        "the variant instance stops after its linger"
+    );
+    Ok(())
+}
+
 /// The starter of `dev up` owns the run: the caller can go away.
 #[test]
 fn dev_up_starts_a_dependent_after_its_parent_exits() -> TestResult {
@@ -344,5 +393,70 @@ fn dev_up_starts_a_dependent_after_its_parent_exits() -> TestResult {
             inst.holders
         );
     }
+    Ok(())
+}
+
+/// The fixture config with `web` in the layer of `api`: the `depends_on` would put it in a
+/// later layer, and only `--start-order` can hold a service of the same layer.
+#[track_caller]
+fn same_layer_config() -> TestResult<String> {
+    let text = fs::read_to_string(fixtures().join("timeshare.toml"))?;
+    let same_layer = text.replace(
+        "depends_on = [\"api\"]\nenv = { API_URL = \"{services.api.url}\" }",
+        "env = { API_URL = \"http://localhost:1\" }",
+    );
+    assert_ne!(
+        same_layer, text,
+        "the fixture has the web service as expected"
+    );
+    Ok(same_layer)
+}
+
+#[test]
+fn a_start_order_holds_web_until_api_is_ready() -> TestResult {
+    if !enabled() {
+        return Ok(());
+    }
+    let p = project()?;
+    p.write_config(&same_layer_config()?)?;
+    let (_up, _output) = p.spawn_human(&[
+        "up",
+        "api",
+        "web",
+        "--start-order",
+        "api=1",
+        "--start-order",
+        "web=2",
+    ])?;
+
+    // `web` is committed with the hold and has no child until api is ready: the child is
+    // what a launch records.
+    let (mut held, mut api_ready_at_launch) = (false, false);
+    let launched = try_wait_for(RELOAD_WAIT, || {
+        let find = |all: Vec<_>, name: &str| -> Option<_> {
+            all.into_iter()
+                .find(|i: &timeshare_domain::instance::Instance| i.key.service.0 == name)
+        };
+        let Some(web) = find(p.instances()?, "web") else {
+            return Ok(false);
+        };
+        held |= web.child.is_none() && web.hold.is_some();
+        if web.child.is_none() {
+            return Ok(false);
+        }
+        // Read after `web`: api was ready before the launch that `web` shows.
+        let api = find(p.instances()?, "api").ok_or("api is gone")?;
+        api_ready_at_launch = api.state == InstanceState::Ready;
+        Ok(true)
+    })?;
+
+    assert!(launched, "web never launched: {:?}", p.instances()?);
+    assert!(held, "web was never seen held");
+    assert!(api_ready_at_launch, "web launched before api was ready");
+    let both_ready = try_wait_for(RELOAD_WAIT, || {
+        let all = p.instances()?;
+        Ok(all.len() == 2 && all.iter().all(|i| i.state == InstanceState::Ready))
+    })?;
+    assert!(both_ready, "{:?}", p.instances()?);
     Ok(())
 }

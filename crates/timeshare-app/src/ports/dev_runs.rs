@@ -12,10 +12,10 @@ pub trait DevRunStore: Send + Sync {
     /// Replaces the record. Like every write of the stores, it never replaces a file that a
     /// newer build wrote: that is `StoreError::Schema`.
     fn put(&self, r: &DevRunRecord) -> Result<(), StoreError>;
-    /// A record that cannot be read, or that has another schema, is an error.
+    /// A record that cannot be read, or whose schema is above ours, is an error.
     fn get(&self, p: &ProjectId, id: &DevRunId) -> Result<Option<DevRunRecord>, StoreError>;
     /// The readable records of `p`, oldest first (`created_at`, then id). A record that
-    /// cannot be read, has another schema, or does not match its path (its project or id
+    /// cannot be read, has a schema above ours, or does not match its path (its project or id
     /// differs from where it is stored) is skipped: one bad record never hides the others.
     fn list(&self, p: &ProjectId) -> Result<Vec<DevRunRecord>, StoreError>;
     /// Like `list`, for every project.

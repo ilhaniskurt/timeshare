@@ -9,6 +9,7 @@ use crate::ports::session::{CallerHint, CallerIdentity};
 use crate::usecases::TAG;
 use crate::usecases::caller::touch_session;
 use crate::usecases::claims_view::{HolderLine, holder_lines, orphan_warning};
+use crate::usecases::launch::service_in;
 use crate::usecases::up_plan::{input_spec, project_of};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -16,9 +17,10 @@ use std::time::Duration;
 use timeshare_domain::fingerprint::{
     Comparison, Fingerprint, ReloadMode, stale_groups, with_config,
 };
-use timeshare_domain::ids::{CapabilityName, ProjectId};
-use timeshare_domain::instance::{Instance, InstanceState};
+use timeshare_domain::ids::{CapabilityName, InstanceKey, ProjectId};
+use timeshare_domain::instance::{Hold, Instance, InstanceState};
 use timeshare_domain::session::{HolderKind, Liveness, Session, SessionKey};
+use timeshare_domain::start_order::{name_without, waiting_word};
 use timeshare_domain::time::{Timestamp, duration_text};
 
 /// The most lines `context_block` returns.
@@ -83,23 +85,32 @@ pub struct ListReport {
 ///
 /// Outside a project, and without `all_projects`, the report is empty.
 pub fn list(deps: &Deps, req: &ListRequest) -> Result<ListReport, AppError> {
+    list_with_config(deps, req).map(|(report, _)| report)
+}
+
+/// Like [`list`], and also the config of the cwd's project, when there is one. The
+/// `SessionStart` hook needs both and must not load the config (and ask git) twice.
+pub fn list_with_config(
+    deps: &Deps,
+    req: &ListRequest,
+) -> Result<(ListReport, Option<ProjectConfig>), AppError> {
     let caller = deps.sessions.resolve(&req.hint);
     let caller = if req.mine { Some(caller?) } else { caller.ok() };
-    let report = build_report(deps, req, caller.as_ref())?;
+    let (report, config) = build_report(deps, req, caller.as_ref())?;
     if req.mine
         && let Some(c) = &caller
     {
         let now = deps.clock.now();
         touch_session(deps, c, now)?;
     }
-    Ok(report)
+    Ok((report, config))
 }
 
 fn build_report(
     deps: &Deps,
     req: &ListRequest,
     caller: Option<&CallerIdentity>,
-) -> Result<ListReport, AppError> {
+) -> Result<(ListReport, Option<ProjectConfig>), AppError> {
     let now = deps.clock.now();
     let key = caller.map(CallerIdentity::key);
     let key = key.as_ref();
@@ -114,7 +125,7 @@ fn build_report(
     };
     let project = loaded.as_ref().map(project_of);
     if project.is_none() && !req.all_projects {
-        return Ok(ListReport::default());
+        return Ok((ListReport::default(), None));
     }
     let cfg = loaded.as_ref().map(|l| &l.config);
 
@@ -152,6 +163,7 @@ fn build_report(
             i.key.service.0.clone(),
             i.key.checkout.clone(),
             i.key.ordinal,
+            i.key.variant.clone(),
         )
     });
 
@@ -161,6 +173,7 @@ fn build_report(
         warnings.extend(orphan_warning(inst));
         let (view, warning) = rows.view(inst);
         warnings.extend(warning);
+        warnings.extend(rows.lost_variant(inst));
         instances.push(view);
     }
 
@@ -170,11 +183,12 @@ fn build_report(
         foreign = probed.foreign;
         warnings.extend(probed.same_name);
     }
-    Ok(ListReport {
+    let report = ListReport {
         instances,
         foreign,
         warnings,
-    })
+    };
+    Ok((report, loaded.map(|l| l.config)))
 }
 
 /// What `ls` and the viewer learn by probing ports and other projects' checkouts.
@@ -218,6 +232,26 @@ impl Rows<'_> {
         self.key.is_some_and(|k| inst.held_by(k))
     }
 
+    /// A warning for an instance of the caller's checkout whose variant the config no longer
+    /// has: the supervisor cannot relaunch it.
+    fn lost_variant(&self, inst: &Instance) -> Option<String> {
+        let variant = inst
+            .key
+            .variant
+            .as_ref()
+            .filter(|_| !inst.variant_origin.is_adhoc())?;
+        let loaded = self.loaded?;
+        let here =
+            Some(&inst.key.project) == self.project && inst.key.checkout == loaded.checkout.root;
+        if !here || loaded.config.variants.contains_key(variant) {
+            return None;
+        }
+        Some(format!(
+            "{} runs in variant '{}', which timeshare.toml no longer has: a relaunch of it fails",
+            inst.key.service.0, variant.0
+        ))
+    }
+
     /// The row of `inst`, and a warning when its checkout cannot be fingerprinted.
     fn view(&self, inst: &Instance) -> (InstanceView, Option<String>) {
         let Self { deps, now, .. } = *self;
@@ -241,7 +275,21 @@ impl Rows<'_> {
         let here = self
             .loaded
             .filter(|l| own && inst.key.checkout == l.checkout.root);
-        let stale = match here.and_then(|l| l.config.services.get(&inst.key.service)) {
+        // A variant instance runs the service as its variant changes it. A config that
+        // lost the variant says nothing about the instance.
+        let applied = here
+            .and_then(|l| {
+                let svc = l.config.services.get(&inst.key.service)?;
+                service_in(
+                    &l.config,
+                    svc,
+                    inst.key.variant.as_ref(),
+                    inst.variant_origin.is_adhoc(),
+                )
+                .ok()
+            })
+            .map(|(svc, _)| svc);
+        let stale = match applied {
             Some(svc) => {
                 let running = inst.config_hash.as_deref();
                 with_config(Comparison::Match, stale, running, &svc.launch_hash(), true).1
@@ -272,7 +320,7 @@ impl Rows<'_> {
             } else {
                 BTreeMap::new()
             },
-            uptime: now.since(inst.started_at),
+            uptime: inst.uptime(now),
             instance: inst.clone(),
         };
         (view, warning)
@@ -388,7 +436,77 @@ pub fn foreign_listener_text(port: u16, info: &ListenerInfo) -> String {
     format!("port {port} is in use by {who}, not by timeshare")
 }
 
-/// The `SessionStart` text, or `None` when there is nothing to say. It has at most 15 lines.
+/// Who reads the `SessionStart` intro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audience {
+    /// The main agent of a session. It also gets the line about its subagents.
+    Main,
+    Subagent,
+}
+
+/// The static part of the `SessionStart` text: what timeshare is for this project and how
+/// to use it. It is never cut. `None` when the project has no enabled service.
+pub fn intro_block(config: &ProjectConfig, audience: Audience) -> Option<String> {
+    let services: Vec<&str> = config
+        .services
+        .values()
+        .filter(|s| s.enabled)
+        .map(|s| s.name.0.as_str())
+        .collect();
+    if services.is_empty() {
+        return None;
+    }
+    let mut lines = vec![services_line(&services), use_line()];
+    let names: Vec<&str> = config.variants.keys().map(|v| v.0.as_str()).collect();
+    lines.push(variants_line(&names));
+    lines.push(finish_line());
+    if audience == Audience::Main {
+        lines.push(subagent_line());
+    }
+    Some(lines.join("\n"))
+}
+
+fn services_line(services: &[&str]) -> String {
+    format!(
+        "{TAG} This project's dev servers run through timeshare. Services: {}.",
+        services.join(", ")
+    )
+}
+
+fn use_line() -> String {
+    format!(
+        "{TAG} To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly."
+    )
+}
+
+fn variants_line(names: &[&str]) -> String {
+    if names.is_empty() {
+        return format!(
+            "{TAG} For a separate instance with other settings (for example a test database): `up <service> --variant NAME --env KEY=VALUE` makes one."
+        );
+    }
+    format!(
+        "{TAG} For a separate instance with other settings (for example a test database): `up <service>` with variant. Variants: {}.",
+        names.join(", ")
+    )
+}
+
+fn finish_line() -> String {
+    format!(
+        "{TAG} When you have finished: `leave`. To free the port immediately: `leave` with now."
+    )
+}
+
+fn subagent_line() -> String {
+    format!("{TAG} Tell each subagent that needs a server to use timeshare.")
+}
+
+fn block_head() -> String {
+    format!("{TAG} Shared dev servers for this project:")
+}
+
+/// The instance block of the `SessionStart` text (the intro is `intro_block`), or `None` when
+/// there is nothing to say. It has at most 15 lines.
 /// Warnings and foreign listeners come first, so that a cut drops instance lines first.
 pub fn context_block(r: &ListReport) -> Option<String> {
     let mut entries: Vec<String> = r
@@ -411,38 +529,75 @@ pub fn context_block(r: &ListReport) -> Option<String> {
         entries.truncate(room - 1);
         entries.push(format!("{TAG} … {hidden} more (timeshare ls)"));
     }
-    let mut lines = vec![format!("{TAG} Shared dev servers for this project:")];
+    let mut lines = vec![block_head()];
     lines.extend(entries);
     Some(lines.join("\n"))
 }
 
 fn instance_line(v: &InstanceView) -> String {
     let inst = &v.instance;
-    let svc = &inst.key.service.0;
+    let without: Vec<&str> = inst.missing_deps.iter().map(|s| s.0.as_str()).collect();
+    let svc = &name_without(&inst.key.service.0, &without);
     let url = &inst.url;
     match inst.state {
         InstanceState::Crashed => {
             return format!(
-                "timeshare: {svc} crashed (was at {url}). Restart with: timeshare up {svc}"
+                "timeshare: {svc} crashed (was at {url}{}). Restart with: {}",
+                variant_note(v),
+                up_command(v)
             );
         }
         InstanceState::Stopping { .. } | InstanceState::Stopped { .. } => {
-            return format!("timeshare: {svc} is stopping (was at {url})");
+            return format!(
+                "timeshare: {svc} is stopping (was at {url}{})",
+                variant_note(v)
+            );
         }
         InstanceState::Starting | InstanceState::Ready | InstanceState::Restarting => {}
     }
-    let mut parts = vec![inst.state.as_str().to_owned()];
+    let waits_for: Vec<String> = inst
+        .active_hold()
+        .map_or_default(Hold::services)
+        .into_iter()
+        .map(|s| s.0)
+        .collect();
+    let mut parts = vec![waiting_word(inst.state.as_str(), &waits_for)];
     if let (true, Some(branch)) = (inst.worktree, &inst.branch) {
         parts.push(format!("worktree {branch}"));
+    }
+    if let Some(variant) = &inst.key.variant {
+        parts.push(format!("variant {}", variant.0));
     }
     parts.push(holders_text(v));
     if let Some(groups) = &v.stale {
         parts.push(format!("stale: {}", groups.join(", ")));
     }
     format!(
-        "timeshare: {svc} running at {url} ({}). Join with: timeshare up {svc}",
-        parts.join(", ")
+        "timeshare: {svc} running at {url} ({}). Join with: {}",
+        parts.join(", "),
+        up_command(v)
     )
+}
+
+/// `, variant testdb` for an instance in a variant, else nothing.
+fn variant_note(v: &InstanceView) -> String {
+    v.instance
+        .key
+        .variant
+        .as_ref()
+        .map_or_default(|variant| format!(", variant {}", variant.0))
+}
+
+fn up_command(v: &InstanceView) -> String {
+    up_command_of(&v.instance.key)
+}
+
+/// The `up` command that reaches the instance of `key`: `--variant NAME` for a variant.
+pub(crate) fn up_command_of(key: &InstanceKey) -> String {
+    match &key.variant {
+        Some(variant) => format!("timeshare up {} --variant {}", key.service.0, variant.0),
+        None => format!("timeshare up {}", key.service.0),
+    }
 }
 
 fn holders_text(v: &InstanceView) -> String {

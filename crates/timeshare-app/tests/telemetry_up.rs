@@ -3,17 +3,23 @@
 
 mod common;
 
-use common::{MAIN, WT, grant, hold, project, req, running, running_elsewhere, svc, take, world};
+use common::{
+    MAIN, WT, as_human, grant, hold, human_key, project, req, running, running_elsewhere, svc,
+    take, world,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use timeshare_app::error::AppError;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity};
 use timeshare_app::ports::store::StateStore;
 use timeshare_app::ports::telemetry::Usage;
 use timeshare_app::testing::{CallbackLog, FakeSessions, TestResult, World, expect_err};
 use timeshare_app::usecases::restart::{RestartRequest, restart};
-use timeshare_app::usecases::up::up;
+use timeshare_app::usecases::up::{UpRequest, up};
 use timeshare_domain::fingerprint::Fingerprint;
-use timeshare_domain::ids::{CapabilityName, InstanceId, InstanceKey, ServiceName, SessionId};
+use timeshare_domain::ids::{
+    CapabilityName, InstanceId, InstanceKey, ServiceName, SessionId, VariantName,
+};
 use timeshare_domain::instance::{InstanceEvent, ReadinessOutcome};
 use timeshare_domain::resolution::Mode;
 use timeshare_domain::session::HolderKind;
@@ -95,6 +101,66 @@ fn start_ready_web(world: &World) -> TestResult<InstanceId> {
         },
     );
     Ok(id)
+}
+
+/// Counters that no project owns (they are recorded globally).
+fn global(world: &World) -> Tally {
+    world.telemetry().global
+}
+
+#[test]
+fn first_up_of_an_agent_session_counts_once() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+
+    start_ready_web(&world)?;
+    assert_eq!(global(&world).get("sessions.agent.up"), 1);
+    assert!(
+        world
+            .store()
+            .session(&agent("a").key())?
+            .ok_or("no session")?
+            .called_up
+    );
+
+    // A repeat `up` counts nothing more.
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+    assert_eq!(global(&world).get("sessions.agent.up"), 1);
+    assert_eq!(demo(&world).get("sessions.agent.up"), 0);
+
+    // Another agent session counts for itself.
+    world.sessions().set_caller(Ok(agent("b")));
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+    assert_eq!(global(&world).get("sessions.agent.up"), 2);
+    Ok(())
+}
+
+#[test]
+fn up_by_a_human_does_not_count_a_session() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let played = answer(&world);
+    as_human(&world);
+
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Auto))?;
+
+    played.check()?;
+    assert_eq!(global(&world).get("sessions.agent.up"), 0);
+    assert_eq!(demo(&world).get("up.by.human"), 1);
+    let human = world.store().session(&human_key())?.ok_or("no session")?;
+    assert!(!human.called_up);
+    Ok(())
+}
+
+#[test]
+fn an_up_that_fails_before_the_session_write_does_not_count() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    world.sessions().set_caller(Ok(agent("a")));
+
+    let err = expect_err(up(&world.deps(), &req(MAIN, &["nope"], Mode::Auto)))?;
+
+    assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    assert_eq!(global(&world).get("sessions.agent.up"), 0);
+    assert_eq!(world.store().session(&agent("a").key())?, None);
+    Ok(())
 }
 
 #[test]
@@ -330,6 +396,7 @@ fn restart_take_refusal_records_refused() -> TestResult {
         cwd: WT.into(),
         hint: CallerHint::default(),
         service: ServiceName("web".into()),
+        variant: None,
         take,
         instance: None,
     };
@@ -338,4 +405,64 @@ fn restart_take_refusal_records_refused() -> TestResult {
     assert_eq!(demo(&world).get("take.refused"), 1);
     assert_eq!(demo(&world).get("take.granted"), 0);
     Ok(())
+}
+
+#[test]
+fn up_with_variant_counts_once_per_call() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![ServiceName("api".into())];
+    let world = world(&[svc("api"), web], &[]).with_telemetry();
+    let declared = common::with_variant(&world, "testdb", None, &[]);
+    assert!(declared.is_ok(), "{declared:?}");
+    let played = answer(&world);
+    let request = |variant: Option<&str>| UpRequest {
+        variant: variant.map(|v| VariantName(v.into())),
+        ..req(MAIN, &["web"], Mode::Auto)
+    };
+
+    // One call that starts two services in the variant counts 1.
+    up(&world.deps(), &request(Some("testdb")))?;
+    assert_eq!(global(&world).get("up.variant"), 1);
+    assert_eq!(demo(&world).get("up.variant"), 1);
+
+    // A call that only joins counts too; a call without a variant counts nothing.
+    up(&world.deps(), &request(Some("testdb")))?;
+    up(&world.deps(), &request(None))?;
+    assert_eq!(global(&world).get("up.variant"), 2);
+    played.check()
+}
+
+#[test]
+fn an_up_with_an_unknown_variant_does_not_count() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let request = UpRequest {
+        variant: Some(VariantName("nope".into())),
+        ..req(MAIN, &["web"], Mode::Auto)
+    };
+
+    let err = expect_err(up(&world.deps(), &request))?;
+
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+    assert_eq!(global(&world).get("up.variant"), 0);
+    Ok(())
+}
+
+#[test]
+fn an_adhoc_variant_up_counts_once_and_records_no_name_key_or_value() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let played = answer(&world);
+    let request = UpRequest {
+        variant: Some(VariantName("adhoc-load".into())),
+        env: BTreeMap::from([("LoadKey__Enabled".to_owned(), "loadvalue".to_owned())]),
+        ..req(MAIN, &["web"], Mode::Auto)
+    };
+
+    up(&world.deps(), &request)?;
+
+    assert_eq!(global(&world).get("up.variant"), 1);
+    let recorded = format!("{:?}", world.telemetry());
+    for secret in ["adhoc-load", "LoadKey", "loadvalue"] {
+        assert!(!recorded.contains(secret), "{secret}: {recorded}");
+    }
+    played.check()
 }

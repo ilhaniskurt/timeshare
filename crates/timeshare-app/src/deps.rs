@@ -3,6 +3,7 @@
 use crate::ports::clock::Clock;
 use crate::ports::config::ConfigLoader;
 use crate::ports::dev_runs::DevRunStore;
+use crate::ports::env_files::EnvFileSource;
 use crate::ports::events::EventLog;
 use crate::ports::fingerprint::Fingerprinter;
 use crate::ports::git::GitInfo;
@@ -38,6 +39,7 @@ pub struct Deps {
     pub fingerprinter: Arc<dyn Fingerprinter>,
     pub store: Arc<dyn StateStore>,
     pub dev_runs: Arc<dyn DevRunStore>,
+    pub env_files: Arc<dyn EnvFileSource>,
     pub events: Arc<dyn EventLog>,
     pub lock: Arc<dyn Lock>,
     pub spawner: Arc<dyn ProcessSpawner>,
@@ -106,8 +108,11 @@ pub struct Settings {
     pub user_config_path: PathBuf,
     /// Live instances across all projects; `None` is no limit.
     pub max_instances: Option<u32>,
-    /// The linger of a service that sets none.
+    /// The linger of a service that sets none, for an instance that a human started.
     pub default_linger: Duration,
+    /// The linger of an instance that an agent started and that sets none, and of a
+    /// variant instance whose variant sets none.
+    pub agent_linger: Duration,
 }
 
 impl Default for Settings {
@@ -121,6 +126,7 @@ impl Default for Settings {
             user_config_path: PathBuf::new(),
             max_instances: None,
             default_linger: Duration::from_mins(10),
+            agent_linger: Duration::from_mins(2),
         }
     }
 }

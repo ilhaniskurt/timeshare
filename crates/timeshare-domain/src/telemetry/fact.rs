@@ -1,6 +1,7 @@
 use super::metric;
 use super::tally::Tally;
 use crate::capacity::CapacityScope;
+use crate::guard::GuardShape;
 use crate::instance::StopReason;
 use crate::session::HolderKind;
 
@@ -54,6 +55,7 @@ pub enum Fact {
     Command {
         name: String,
         channel: Channel,
+        caller: HolderKind,
         error: Option<String>,
     },
     Resolved {
@@ -90,10 +92,20 @@ pub enum Fact {
     Reaped {
         kind: ReapKind,
     },
-    GuardDenied,
+    GuardDenied {
+        shape: GuardShape,
+        /// The denied command ran in a subagent.
+        subagent: bool,
+    },
     SessionSeen {
         caller: HolderKind,
     },
+    /// An agent session called `up` for the first time.
+    SessionCalledUp,
+    /// A subagent called `up` (MCP tool or `timeshare up` in Bash).
+    SubagentUp,
+    /// An `up` call that names a variant. Never the name, env keys or env values.
+    VariantUp,
 }
 
 fn stop_reason(reason: StopReason) -> &'static str {
@@ -126,14 +138,33 @@ fn up_outcome(outcome: &UpOutcome) -> &'static str {
     }
 }
 
-fn fold_command(t: &mut Tally, name: &str, channel: Channel, error: Option<&str>) {
-    let prefix = match channel {
-        Channel::Cli => metric::CMD_CLI_PREFIX,
-        Channel::Mcp => metric::CMD_MCP_PREFIX,
+fn fold_command(
+    t: &mut Tally,
+    name: &str,
+    channel: Channel,
+    caller: HolderKind,
+    error: Option<&str>,
+) {
+    // An MCP call is always an agent's: there is no human MCP counter.
+    let prefix = match (channel, caller) {
+        (Channel::Cli, HolderKind::Agent) => metric::CMD_AGENT_CLI_PREFIX,
+        (Channel::Cli, HolderKind::Human) => metric::CMD_HUMAN_CLI_PREFIX,
+        (Channel::Mcp, _) => metric::CMD_AGENT_MCP_PREFIX,
     };
     t.add(&format!("{prefix}{name}"), 1);
     if let Some(code) = error {
         t.add(&format!("{}{code}", metric::ERR_PREFIX), 1);
+    }
+}
+
+fn fold_guard_denied(t: &mut Tally, shape: GuardShape, subagent: bool) {
+    t.add(metric::GUARD_DENIED, 1);
+    t.add(
+        &format!("{}{}", metric::GUARD_DENIED_SHAPE_PREFIX, shape.name()),
+        1,
+    );
+    if subagent {
+        t.add(metric::GUARD_DENIED_SUBAGENT, 1);
     }
 }
 
@@ -194,8 +225,9 @@ pub fn fold(t: &mut Tally, f: &Fact) {
         Fact::Command {
             name,
             channel,
+            caller,
             error,
-        } => fold_command(t, name, *channel, error.as_deref()),
+        } => fold_command(t, name, *channel, *caller, error.as_deref()),
         Fact::Resolved { caller, outcome } => fold_resolved(t, *caller, outcome),
         Fact::Take { granted } => t.add(
             if *granted {
@@ -239,7 +271,7 @@ pub fn fold(t: &mut Tally, f: &Fact) {
             },
             1,
         ),
-        Fact::GuardDenied => t.add(metric::GUARD_DENIED, 1),
+        Fact::GuardDenied { shape, subagent } => fold_guard_denied(t, *shape, *subagent),
         Fact::SessionSeen { caller } => t.add(
             match caller {
                 HolderKind::Agent => metric::SESSIONS_AGENT,
@@ -247,6 +279,9 @@ pub fn fold(t: &mut Tally, f: &Fact) {
             },
             1,
         ),
+        Fact::SessionCalledUp => t.add(metric::SESSIONS_AGENT_UP, 1),
+        Fact::SubagentUp => t.add(metric::UP_CALLS_SUBAGENT, 1),
+        Fact::VariantUp => t.add(metric::UP_VARIANT, 1),
     }
 }
 
@@ -269,15 +304,27 @@ mod tests {
         let t = folded(&Fact::Command {
             name: "up".into(),
             channel: Channel::Cli,
+            caller: HolderKind::Agent,
             error: None,
         });
-        assert_eq!(counters(&t), [("cmd.cli.up", 1)]);
+        assert_eq!(counters(&t), [("cmd.agent.cli.up", 1)]);
         let t = folded(&Fact::Command {
             name: "down".into(),
             channel: Channel::Mcp,
+            caller: HolderKind::Agent,
             error: Some("no_config".into()),
         });
-        assert_eq!(counters(&t), [("cmd.mcp.down", 1), ("err.no_config", 1)]);
+        assert_eq!(
+            counters(&t),
+            [("cmd.agent.mcp.down", 1), ("err.no_config", 1)]
+        );
+        let t = folded(&Fact::Command {
+            name: "view".into(),
+            channel: Channel::Cli,
+            caller: HolderKind::Human,
+            error: None,
+        });
+        assert_eq!(counters(&t), [("cmd.human.cli.view", 1)]);
     }
 
     #[test]
@@ -460,12 +507,58 @@ mod tests {
     }
 
     #[test]
+    fn fold_guard_denied_counts_the_shape_and_the_subagent() {
+        let t = folded(&Fact::GuardDenied {
+            shape: GuardShape::Script,
+            subagent: true,
+        });
+        assert_eq!(
+            counters(&t),
+            [
+                ("guard.denied", 1),
+                ("guard.denied.script", 1),
+                ("guard.denied.subagent", 1)
+            ]
+        );
+        for (shape, name) in [
+            (GuardShape::Direct, "guard.denied.direct"),
+            (GuardShape::Script, "guard.denied.script"),
+            (GuardShape::Wrapper, "guard.denied.wrapper"),
+            (GuardShape::Dll, "guard.denied.dll"),
+            (GuardShape::Binary, "guard.denied.binary"),
+        ] {
+            let t = folded(&Fact::GuardDenied {
+                shape,
+                subagent: false,
+            });
+            assert_eq!(t.get("guard.denied"), 1, "{name}");
+            assert_eq!(t.get(name), 1, "{name}");
+            assert_eq!(t.counters.len(), 2, "{name}");
+        }
+    }
+
+    #[test]
     fn fold_misc() {
         assert_eq!(
             counters(&folded(&Fact::PortReassigned)),
             [("port.reassigned", 1)]
         );
-        assert_eq!(counters(&folded(&Fact::GuardDenied)), [("guard.denied", 1)]);
+        assert_eq!(
+            counters(&folded(&Fact::GuardDenied {
+                shape: GuardShape::Direct,
+                subagent: false
+            })),
+            [("guard.denied", 1), ("guard.denied.direct", 1)]
+        );
+        assert_eq!(
+            counters(&folded(&Fact::SessionCalledUp)),
+            [("sessions.agent.up", 1)]
+        );
+        assert_eq!(
+            counters(&folded(&Fact::SubagentUp)),
+            [("up.calls.subagent", 1)]
+        );
+        assert_eq!(counters(&folded(&Fact::VariantUp)), [("up.variant", 1)]);
         assert_eq!(
             counters(&folded(&Fact::Reaped {
                 kind: ReapKind::Dead

@@ -1,6 +1,6 @@
 //! Launch rendering and port choice, shared by Up, Restart and Supervise.
 
-use crate::config::{ProjectConfig, ServiceConfig, Toggle};
+use crate::config::{ProjectConfig, ServiceConfig, Toggle, VariantService};
 use crate::deps::Deps;
 use crate::error::AppError;
 use crate::ports::lock::LockGuard;
@@ -8,17 +8,23 @@ use crate::ports::process::ResolvedLaunch;
 use crate::runtime::{LaunchPlan, ReadyCheck, RuntimeAdapter};
 use crate::usecases::config_error;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
-use timeshare_domain::ids::{ProjectId, ServiceName};
+use timeshare_domain::env_file::parse_env_file;
+use timeshare_domain::ids::{ProjectId, ServiceName, VariantName};
 use timeshare_domain::instance::Instance;
 use timeshare_domain::ports::{PortRequest, choose_port};
 use timeshare_domain::telemetry::Fact;
 use timeshare_domain::template::{TemplateVars, render};
 use timeshare_domain::time::Timestamp;
 
-/// Renders the launch of `inst`: the runtime plan with `svc.args` appended, `svc.env`
-/// merged over the plan's env, and the `without.<cap>` env and args of every capability
-/// the instance does not hold. `peers` gives `{services.<name>.…}` (port, url).
+/// Renders the launch of `inst`: the runtime plan with `svc.args` appended, and the env of
+/// the plan, then `svc.env`, then the pairs of the variant's env file, then the variant's
+/// `env`, then the `--env` pairs of the instance (`Instance.env_overrides`, no templates),
+/// then the `without.<cap>` env of every capability the instance does not hold. For
+/// an instance in a variant, the variant's `args` go after `svc.args`, and the env file is
+/// read now, so a relaunch sees its current content. Its values are not templates.
+/// `peers` gives `{services.<name>.…}` (port, url).
 pub fn render_launch(
     deps: &Deps,
     cfg: &ProjectConfig,
@@ -27,6 +33,12 @@ pub fn render_launch(
     peers: &BTreeMap<ServiceName, (u16, String)>,
 ) -> Result<(ResolvedLaunch, LaunchPlan), AppError> {
     let plan = launch_plan(deps, cfg, svc)?;
+    let variant = inst.key.variant.as_ref();
+    let (applied, settings) = service_in(cfg, svc, variant, inst.variant_origin.is_adhoc())?;
+    let file_env = match variant {
+        Some(v) if !inst.variant_origin.is_adhoc() => env_file_pairs(deps, cfg, v, &svc.name)?,
+        _ => BTreeMap::new(),
+    };
     let vars = TemplateVars {
         port: Some(inst.port),
         scheme: inst.scheme.clone(),
@@ -41,22 +53,28 @@ pub fn render_launch(
         .map(|(_, toggle)| toggle)
         .collect();
     let fill = |s: &String| render(s, &vars).map_err(|e| config_error(e.to_string()));
+    let fill_map = |env: &BTreeMap<String, String>| {
+        env.iter()
+            .map(|(k, v)| Ok((k.clone(), fill(v)?)))
+            .collect::<Result<BTreeMap<_, _>, AppError>>()
+    };
     let argv = plan
         .argv
         .iter()
-        .chain(&svc.args)
+        .chain(&applied.args)
         .chain(off.iter().flat_map(|t| &t.args))
         .map(fill)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut env = plan.env.clone();
-    env.extend(svc.env.clone());
-    for toggle in off {
-        env.extend(toggle.env.clone());
+    let mut env = fill_map(&plan.env)?;
+    env.extend(fill_map(&svc.env)?);
+    env.extend(file_env);
+    if let Some(settings) = settings {
+        env.extend(fill_map(&settings.env)?);
     }
-    let env = env
-        .iter()
-        .map(|(k, v)| Ok((k.clone(), fill(v)?)))
-        .collect::<Result<BTreeMap<_, _>, AppError>>()?;
+    env.extend(inst.env_overrides.clone());
+    for toggle in off {
+        env.extend(fill_map(&toggle.env)?);
+    }
     let launch = ResolvedLaunch {
         argv,
         cwd: plan.cwd.clone(),
@@ -64,6 +82,78 @@ pub fn render_launch(
         stdin: plan.stdin,
     };
     Ok((launch, plan))
+}
+
+/// `svc` as it runs in `variant` (`ServiceConfig::in_variant`), and the settings that the
+/// variant has for it. No variant gives `svc` as it is. An `adhoc` variant (made by
+/// `--env`, not in the config) has no settings, also when the config has a variant of that
+/// name now. Any other variant that the config does not have is a config error: the config
+/// changed since the instance started.
+pub(crate) fn service_in<'c>(
+    cfg: &'c ProjectConfig,
+    svc: &ServiceConfig,
+    variant: Option<&VariantName>,
+    adhoc: bool,
+) -> Result<(ServiceConfig, Option<&'c VariantService>), AppError> {
+    let Some(name) = variant else {
+        return Ok((svc.clone(), None));
+    };
+    if adhoc {
+        return Ok((svc.in_variant(None), None));
+    }
+    let settings = cfg
+        .variants
+        .get(name)
+        .ok_or_else(|| config_error(format!("variant '{}' is not in timeshare.toml", name.0)))?
+        .services
+        .get(&svc.name);
+    Ok((svc.in_variant(settings), settings))
+}
+
+/// The pairs of the env file that `variant` gives for `service`, read through the port.
+/// No env file is no pairs. A file that is missing or does not parse is a config error that
+/// names the path and, for a bad line, its number and kind, never its text.
+pub(crate) fn env_file_pairs(
+    deps: &Deps,
+    cfg: &ProjectConfig,
+    variant: &VariantName,
+    service: &ServiceName,
+) -> Result<BTreeMap<String, String>, AppError> {
+    let settings = cfg
+        .variants
+        .get(variant)
+        .ok_or_else(|| config_error(format!("variant '{}' is not in timeshare.toml", variant.0)))?;
+    let Some(written) = settings
+        .services
+        .get(service)
+        .and_then(|s| s.env_file.as_deref())
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let home = deps.env_files.home();
+    if written.starts_with("~") && home.is_none() {
+        return Err(config_error(format!(
+            "env file {} of variant '{}' is in the home directory, and there is none",
+            written.display(),
+            variant.0
+        )));
+    }
+    let path = settings
+        .env_file_path(
+            service,
+            &cfg.root,
+            home.as_deref().unwrap_or_else(|| Path::new("/")),
+        )
+        .unwrap_or_else(|| written.to_path_buf());
+    let in_variant = |why: &dyn std::fmt::Display| {
+        config_error(format!(
+            "env file {} of variant '{}': {why}",
+            path.display(),
+            variant.0
+        ))
+    };
+    let text = deps.env_files.read(&path).map_err(|e| in_variant(&e))?;
+    parse_env_file(&text).map_err(|e| in_variant(&e))
 }
 
 /// The runtime's still-templated plan for `svc`, with `svc.ready` applied.

@@ -231,7 +231,10 @@ fn hook_session_start_then_up_then_session_end() -> TestResult {
     let a = Session::new("sess-a1")?;
     let root = p.root();
     let start = p.hook(&a, "SessionStart", &root, &json!({"source": "startup"}))?;
-    assert_eq!(start, "", "nothing runs yet");
+    assert!(
+        start.contains("Services: api") && !start.contains("Shared dev servers"),
+        "the intro and no instance line, as nothing runs yet: {start}"
+    );
     let registered = p.sessions()?;
     assert_eq!(registered.len(), 1);
     assert_eq!(registered[0].session_id.0, "sess-a1");
@@ -477,10 +480,15 @@ fn guard_hook_denies_cmd_launch() -> TestResult {
             &json!({"tool_name": "Bash", "tool_input": {"command": command}}),
         )
     };
-    assert_eq!(
-        deny("python3 -I -m http.server 8000 --bind 127.0.0.1")?,
-        "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"api is managed by timeshare. Use: timeshare up api\"}}\n"
-    );
+    let answer: Value =
+        serde_json::from_str(&deny("python3 -I -m http.server 8000 --bind 127.0.0.1")?)?;
+    let hook = &answer["hookSpecificOutput"];
+    assert_eq!(hook["permissionDecision"], "deny");
+    let reason = hook["permissionDecisionReason"]
+        .as_str()
+        .ok_or("the reason is not a string")?;
+    assert!(reason.starts_with("api is a dev service"), "{reason}");
+    assert!(reason.contains("`timeshare up api`"), "{reason}");
     assert_eq!(deny("python3 -I -m pytest")?, "");
     assert_eq!(p.instances()?, Vec::<Instance>::new());
     Ok(())

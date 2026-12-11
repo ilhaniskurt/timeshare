@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{MAIN, WT, hold, identity, name, project, running, svc, world};
+use common::{MAIN, WT, hold, identity, name, project, running, running_variant, svc, world};
 use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::process::SignalError;
@@ -12,11 +12,14 @@ use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{FakeSessions, TestResult, World, expect_err};
 use timeshare_app::usecases::hold::hold as hold_for;
 use timeshare_app::usecases::leave::{Target, leave};
-use timeshare_app::usecases::note::note;
-use timeshare_app::usecases::stop::stop;
+use timeshare_app::usecases::note::{NoteRequest, note};
+use timeshare_app::usecases::stop::{StopRequest, stop};
+use timeshare_domain::claim::Claim;
 use timeshare_domain::event::EventKind;
-use timeshare_domain::ids::{Generation, InstanceId, ProjectId, SessionId};
-use timeshare_domain::instance::{Instance, InstanceState, StopReason};
+use timeshare_domain::ids::{
+    Generation, InstanceId, ProjectId, ServiceName, SessionId, VariantName,
+};
+use timeshare_domain::instance::{Instance, InstanceState, StopReason, VariantOrigin};
 use timeshare_domain::session::{HolderKind, SessionKey};
 
 fn caller_key() -> SessionKey {
@@ -36,6 +39,31 @@ fn held_by_caller_and(world: &World, other: Option<(&str, HolderKind)>) -> TestR
         hold(world, &mut inst, id, kind)?;
     }
     Ok(inst)
+}
+
+fn stop_req(cwd: &str, service: &str, variant: Option<&VariantName>, force: bool) -> StopRequest {
+    StopRequest {
+        cwd: cwd.into(),
+        hint: hint(),
+        service: name(service),
+        variant: variant.cloned(),
+        force,
+    }
+}
+
+fn note_req(
+    cwd: &str,
+    services: &[ServiceName],
+    variant: Option<&VariantName>,
+    text: Option<&str>,
+) -> NoteRequest {
+    NoteRequest {
+        cwd: cwd.into(),
+        hint: hint(),
+        services: services.to_vec(),
+        variant: variant.cloned(),
+        text: text.map(str::to_owned),
+    }
 }
 
 fn holder_ids(inst: &Instance) -> Vec<SessionKey> {
@@ -122,7 +150,10 @@ fn leave_removes_claim_only() -> TestResult {
         &world.deps(),
         MAIN.as_ref(),
         &hint(),
-        Target::Services(vec![name("web")]),
+        Target::Services {
+            names: vec![name("web")],
+            variant: None,
+        },
     )?;
 
     assert_eq!(left, vec![inst.id.clone()]);
@@ -153,14 +184,8 @@ fn leave_all_spans_projects() -> TestResult {
     let mut want = vec![inst.id.clone(), other.id.clone()];
     want.sort();
     assert_eq!(left, want);
-    assert_eq!(
-        world.stored(&inst.id)?.holders,
-        Vec::<timeshare_domain::claim::Claim>::new()
-    );
-    assert_eq!(
-        world.stored(&other.id)?.holders,
-        Vec::<timeshare_domain::claim::Claim>::new()
-    );
+    assert_eq!(world.stored(&inst.id)?.holders, Vec::<Claim>::new());
+    assert_eq!(world.stored(&other.id)?.holders, Vec::<Claim>::new());
     assert_eq!(world.lock().project_count(&project()), 1);
     assert_eq!(world.lock().project_count(&other.key.project), 1);
     assert_eq!(world.event_kinds(&other.id), vec![EventKind::HolderLeft]);
@@ -174,7 +199,10 @@ fn leave_without_claim_is_ok_empty() -> TestResult {
     let mut inst = running(&world, "web", MAIN, 1000)?;
     hold(&world, &mut inst, "other", HolderKind::Agent)?;
 
-    let services = Target::Services(vec![name("web")]);
+    let services = Target::Services {
+        names: vec![name("web")],
+        variant: None,
+    };
     let left = leave(&world.deps(), MAIN.as_ref(), &hint(), services)?;
 
     assert_eq!(left, Vec::<InstanceId>::new());
@@ -188,7 +216,10 @@ fn leave_without_claim_is_ok_empty() -> TestResult {
 #[test]
 fn leave_unknown_service_is_not_found() -> TestResult {
     let world = world(&[svc("web")], &[]);
-    let services = Target::Services(vec![name("nope")]);
+    let services = Target::Services {
+        names: vec![name("nope")],
+        variant: None,
+    };
     let err = expect_err(leave(&world.deps(), MAIN.as_ref(), &hint(), services))?;
     assert_eq!(err.exit_code(), 17);
     Ok(())
@@ -200,7 +231,10 @@ fn leave_works_for_a_service_removed_from_the_config() -> TestResult {
     let world = world(&[svc("api")], &[]);
     let inst = held_by_caller_and(&world, None)?;
 
-    let services = Target::Services(vec![name("web"), name("nope")]);
+    let services = Target::Services {
+        names: vec![name("web"), name("nope")],
+        variant: None,
+    };
     let err = expect_err(leave(&world.deps(), MAIN.as_ref(), &hint(), services))?;
     assert_eq!(
         err.to_string(),
@@ -208,14 +242,14 @@ fn leave_works_for_a_service_removed_from_the_config() -> TestResult {
     );
     assert_eq!(world.stored(&inst.id)?.holders.len(), 1, "nothing left yet");
 
-    let services = Target::Services(vec![name("web")]);
+    let services = Target::Services {
+        names: vec![name("web")],
+        variant: None,
+    };
     let left = leave(&world.deps(), MAIN.as_ref(), &hint(), services)?;
 
     assert_eq!(left, vec![inst.id.clone()]);
-    assert_eq!(
-        world.stored(&inst.id)?.holders,
-        Vec::<timeshare_domain::claim::Claim>::new()
-    );
+    assert_eq!(world.stored(&inst.id)?.holders, Vec::<Claim>::new());
     Ok(())
 }
 
@@ -225,7 +259,10 @@ fn leave_services_spans_checkouts_of_the_project() -> TestResult {
     let mut inst = running(&world, "web", WT, 1000)?;
     hold(&world, &mut inst, "sess-test", HolderKind::Agent)?;
 
-    let services = Target::Services(vec![name("web")]);
+    let services = Target::Services {
+        names: vec![name("web")],
+        variant: None,
+    };
     let left = leave(&world.deps(), MAIN.as_ref(), &hint(), services)?;
 
     assert_eq!(left, vec![inst.id]);
@@ -310,7 +347,7 @@ fn note_sets_and_clears_and_emits_event() -> TestResult {
     world.store().require_project_lock(world.lock());
     let deps = world.deps();
 
-    note(&deps, MAIN.as_ref(), &hint(), &[], Some("  fixing pay "))?;
+    note(&deps, &note_req(MAIN, &[], None, Some("  fixing pay ")))?;
 
     let after = world.stored(&inst.id)?;
     let mine = after.holders.iter().find(|c| c.session == caller_key());
@@ -322,7 +359,7 @@ fn note_sets_and_clears_and_emits_event() -> TestResult {
     let theirs = after.holders.iter().find(|c| c.session == id_key("other"));
     assert!(theirs.ok_or("their claim is missing")?.note.is_none());
 
-    note(&deps, MAIN.as_ref(), &hint(), &[name("web")], None)?;
+    note(&deps, &note_req(MAIN, &[name("web")], None, None))?;
 
     let after = world.stored(&inst.id)?;
     assert!(after.holders.iter().all(|c| c.note.is_none()));
@@ -349,13 +386,7 @@ fn note_over_120_rejected() -> TestResult {
     let inst = held_by_caller_and(&world, None)?;
 
     let long = "x".repeat(121);
-    let err = expect_err(note(
-        &world.deps(),
-        MAIN.as_ref(),
-        &hint(),
-        &[],
-        Some(&long),
-    ))?;
+    let err = expect_err(note(&world.deps(), &note_req(MAIN, &[], None, Some(&long))))?;
 
     assert_eq!(
         err,
@@ -369,7 +400,7 @@ fn note_over_120_rejected() -> TestResult {
             .all(|c| c.note.is_none())
     );
     assert_eq!(world.event_kinds(&inst.id), Vec::<EventKind>::new());
-    let empty = note(&world.deps(), MAIN.as_ref(), &hint(), &[], Some("  "));
+    let empty = note(&world.deps(), &note_req(MAIN, &[], None, Some("  ")));
     assert_eq!(expect_err(empty)?.exit_code(), 2);
     Ok(())
 }
@@ -380,7 +411,7 @@ fn note_without_claim_is_not_found() -> TestResult {
     let mut inst = running(&world, "web", MAIN, 1000)?;
     hold(&world, &mut inst, "other", HolderKind::Agent)?;
 
-    let err = expect_err(note(&world.deps(), MAIN.as_ref(), &hint(), &[], Some("hi")))?;
+    let err = expect_err(note(&world.deps(), &note_req(MAIN, &[], None, Some("hi"))))?;
 
     assert_eq!(err, AppError::NotFound("no claim to annotate".into()));
     Ok(())
@@ -396,10 +427,7 @@ fn note_named_services_only() -> TestResult {
 
     note(
         &world.deps(),
-        MAIN.as_ref(),
-        &hint(),
-        &[name("api")],
-        Some("mine"),
+        &note_req(MAIN, &[name("api")], None, Some("mine")),
     )?;
 
     assert!(world.stored(&web.id)?.holders[0].note.is_none());
@@ -413,12 +441,12 @@ fn stop_last_holder_stops_without_linger() -> TestResult {
     let inst = held_by_caller_and(&world, None)?;
     world.store().require_project_lock(world.lock());
 
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
 
     assert_eq!(report.stopped, vec![inst.id.clone()]);
     assert!(report.kept.is_empty() && report.warnings.is_empty());
     let after = world.stored(&inst.id)?;
-    assert_eq!(after.holders, Vec::<timeshare_domain::claim::Claim>::new());
+    assert_eq!(after.holders, Vec::<Claim>::new());
     assert_eq!(
         after.state,
         InstanceState::Stopping {
@@ -443,7 +471,7 @@ fn stop_with_other_holders_only_leaves() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let inst = held_by_caller_and(&world, Some(("other", HolderKind::Agent)))?;
 
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
 
     assert_eq!(report.stopped, Vec::<InstanceId>::new());
     assert_eq!(report.kept.len(), 1);
@@ -477,7 +505,7 @@ fn stop_ignores_parked_and_released_holders() -> TestResult {
     me.last_command_at = world.deps().clock.now();
     world.store().put_session(&me)?;
 
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
 
     assert_eq!(report.stopped, vec![inst.id]);
     Ok(())
@@ -489,7 +517,7 @@ fn stop_resolves_checkout_ordinal_zero_when_caller_holds_nothing() -> TestResult
     let main = running(&world, "web", MAIN, 1000)?;
     let wt = running(&world, "web", WT, 2000)?;
 
-    let report = stop(&world.deps(), WT.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(WT, "web", None, false))?;
 
     assert_eq!(report.stopped, vec![wt.id]);
     assert_eq!(world.stored(&main.id)?.state, InstanceState::Ready);
@@ -503,7 +531,7 @@ fn stop_prefers_the_instance_the_caller_holds() -> TestResult {
     hold(&world, &mut main, "sess-test", HolderKind::Agent)?;
     let wt = running(&world, "web", WT, 2000)?;
 
-    let report = stop(&world.deps(), WT.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(WT, "web", None, false))?;
 
     assert_eq!(report.stopped, vec![main.id]);
     assert_eq!(world.stored(&wt.id)?.state, InstanceState::Ready);
@@ -516,7 +544,7 @@ fn stop_works_for_a_service_removed_from_the_config() -> TestResult {
     let world = world(&[svc("api")], &[]);
     let inst = held_by_caller_and(&world, None)?;
 
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
 
     assert_eq!(report.stopped, vec![inst.id.clone()]);
     assert_eq!(
@@ -525,13 +553,7 @@ fn stop_works_for_a_service_removed_from_the_config() -> TestResult {
             reason: StopReason::Requested
         }
     );
-    let err = expect_err(stop(
-        &world.deps(),
-        MAIN.as_ref(),
-        &hint(),
-        &name("nope"),
-        false,
-    ))?;
+    let err = expect_err(stop(&world.deps(), &stop_req(MAIN, "nope", None, false)))?;
     assert_eq!(
         err.to_string(),
         AppError::NotFound("service 'nope'".into()).to_string()
@@ -542,21 +564,9 @@ fn stop_works_for_a_service_removed_from_the_config() -> TestResult {
 #[test]
 fn stop_without_instance_is_not_found() -> TestResult {
     let world = world(&[svc("web")], &[]);
-    let err = expect_err(stop(
-        &world.deps(),
-        MAIN.as_ref(),
-        &hint(),
-        &name("web"),
-        false,
-    ))?;
+    let err = expect_err(stop(&world.deps(), &stop_req(MAIN, "web", None, false)))?;
     assert_eq!(err.exit_code(), 17);
-    let err = expect_err(stop(
-        &world.deps(),
-        MAIN.as_ref(),
-        &hint(),
-        &name("nope"),
-        false,
-    ))?;
+    let err = expect_err(stop(&world.deps(), &stop_req(MAIN, "nope", None, false)))?;
     assert_eq!(err.exit_code(), 17);
     Ok(())
 }
@@ -570,7 +580,7 @@ fn stop_with_dead_supervisor_is_reaped() -> TestResult {
     // The group is proven empty; a group with members would stay pending.
     world.processes().empty_group(1001);
 
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
 
     assert_eq!(report.stopped, vec![inst.id.clone()]);
     assert!(world.store().instance(&inst.id)?.is_none());
@@ -596,13 +606,7 @@ fn stop_on_dead_supervisor_with_live_group_is_busy() -> TestResult {
     expected.orphan_since = Some(first);
 
     for _ in 0..2 {
-        let err = expect_err(stop(
-            &world.deps(),
-            MAIN.as_ref(),
-            &hint(),
-            &name("web"),
-            false,
-        ))?;
+        let err = expect_err(stop(&world.deps(), &stop_req(MAIN, "web", None, false)))?;
 
         assert_eq!(err, busy);
         assert_eq!(err.exit_code(), 18);
@@ -626,13 +630,7 @@ fn stop_busy_text_leaves_out_this_checkout_for_another_checkout() -> TestResult 
     world.processes().keep_group(1001);
 
     // The caller's claim picks the instance in MAIN, though the command runs in WT.
-    let err = expect_err(stop(
-        &world.deps(),
-        WT.as_ref(),
-        &hint(),
-        &name("web"),
-        false,
-    ))?;
+    let err = expect_err(stop(&world.deps(), &stop_req(WT, "web", None, false)))?;
 
     assert_eq!(
         err,
@@ -649,13 +647,7 @@ fn agent_force_stop_refused_for_human_held() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let inst = held_by_caller_and(&world, Some(("human", HolderKind::Human)))?;
 
-    let err = expect_err(stop(
-        &world.deps(),
-        MAIN.as_ref(),
-        &hint(),
-        &name("web"),
-        true,
-    ))?;
+    let err = expect_err(stop(&world.deps(), &stop_req(MAIN, "web", None, true)))?;
 
     assert_eq!(
         err,
@@ -675,7 +667,7 @@ fn agent_force_stop_allowed_when_only_agents_hold() -> TestResult {
     let world = world(&[svc("web")], &[]);
     let inst = held_by_caller_and(&world, Some(("other", HolderKind::Agent)))?;
 
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), true)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, true))?;
 
     assert_eq!(report.stopped, vec![inst.id.clone()]);
     assert_eq!(
@@ -698,7 +690,7 @@ fn human_force_stop_allowed() -> TestResult {
     human_caller(&world);
     world.store().require_project_lock(world.lock());
 
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), true)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, true))?;
 
     assert_eq!(report.stopped, vec![inst.id.clone()]);
     let after = world.stored(&inst.id)?;
@@ -732,13 +724,7 @@ fn agent_force_refused_when_holder_session_unreadable() -> TestResult {
     // The session of the other holder cannot be read: it may be a human.
     world.store().make_session_unreadable(id_key("ghost"));
 
-    let err = expect_err(stop(
-        &world.deps(),
-        MAIN.as_ref(),
-        &hint(),
-        &name("web"),
-        true,
-    ))?;
+    let err = expect_err(stop(&world.deps(), &stop_req(MAIN, "web", None, true)))?;
 
     assert_eq!(err.exit_code(), 13);
     let after = world.stored(&inst.id)?;
@@ -746,7 +732,7 @@ fn agent_force_refused_when_holder_session_unreadable() -> TestResult {
     assert_eq!(after.state, InstanceState::Ready);
     assert_eq!(world.store().take_request(&inst.id)?, None);
     // Without force, the unreadable holder still counts as live.
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
     assert_eq!(report.stopped, Vec::<InstanceId>::new());
     assert_eq!(report.kept.len(), 1);
     Ok(())
@@ -774,7 +760,7 @@ fn stop_notify_failure_is_a_warning() -> TestResult {
         .processes()
         .fail_notify_next(SignalError::Io("boom".into()));
 
-    let report = stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), false)?;
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
 
     assert_eq!(report.stopped, vec![inst.id.clone()]);
     assert_eq!(
@@ -822,7 +808,7 @@ fn stop_renews_the_session() -> TestResult {
     world.store().require_project_lock(world.lock());
     world.clock().advance(Duration::from_secs(600));
 
-    stop(&world.deps(), MAIN.as_ref(), &hint(), &name("web"), false)?;
+    stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
 
     let session = world
         .store()
@@ -879,5 +865,270 @@ fn leave_project_id_spans_checkouts_and_unlisted_services() -> TestResult {
     want.sort();
     assert_eq!(left, want);
     assert_eq!(holder_ids(&world.stored(&api.id)?), vec![id_key("other")]);
+    Ok(())
+}
+
+fn testdb() -> VariantName {
+    VariantName("testdb".into())
+}
+
+/// A running `web` in MAIN, in variant `testdb`, held by the default caller.
+#[track_caller]
+fn variant_held_by_caller(world: &World, pid: u32) -> TestResult<Instance> {
+    let mut inst = running_variant(world, "web", MAIN, pid, "testdb")?;
+    hold(world, &mut inst, "sess-test", HolderKind::Agent)?;
+    Ok(inst)
+}
+
+fn stopping(world: &World, inst: &Instance) -> TestResult<bool> {
+    Ok(matches!(
+        world.stored(&inst.id)?.state,
+        InstanceState::Stopping { .. }
+    ))
+}
+
+#[test]
+fn stop_without_flag_takes_the_held_variant_instance() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = running(&world, "web", MAIN, 1000)?;
+    let in_testdb = variant_held_by_caller(&world, 2000)?;
+
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
+
+    assert_eq!(report.stopped, vec![in_testdb.id.clone()]);
+    assert!(stopping(&world, &in_testdb)?);
+    assert_eq!(world.stored(&default.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+#[test]
+fn stop_without_flag_and_no_hold_takes_the_default_slot_not_the_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let in_testdb = running_variant(&world, "web", MAIN, 1000, "testdb")?;
+    let default = running(&world, "web", MAIN, 2000)?;
+
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
+
+    assert_eq!(report.stopped, vec![default.id]);
+    assert_eq!(world.stored(&in_testdb.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+#[test]
+fn stop_without_flag_takes_the_default_before_a_variant_when_the_caller_holds_both() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    // The variant instance is put first, so the store returns it first.
+    let in_testdb = variant_held_by_caller(&world, 1000)?;
+    let default = held_by_caller_and(&world, None)?;
+
+    let report = stop(&world.deps(), &stop_req(MAIN, "web", None, false))?;
+
+    assert_eq!(report.stopped, vec![default.id]);
+    assert_eq!(world.stored(&in_testdb.id)?.state, InstanceState::Ready);
+    Ok(())
+}
+
+#[test]
+fn stop_with_variant_takes_that_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = held_by_caller_and(&world, None)?;
+    let in_testdb = running_variant(&world, "web", MAIN, 2000, "testdb")?;
+
+    let report = stop(
+        &world.deps(),
+        &stop_req(MAIN, "web", Some(&testdb()), false),
+    )?;
+
+    assert_eq!(report.stopped, vec![in_testdb.id]);
+    assert_eq!(
+        world.stored(&default.id)?,
+        default,
+        "the held default instance is left as it is"
+    );
+    Ok(())
+}
+
+#[test]
+fn stop_with_variant_finds_an_instance_whose_variant_is_not_in_the_config() -> TestResult {
+    // The config has no variants at all: the instance is ad hoc.
+    let world = world(&[svc("web")], &[]);
+    let mut adhoc = variant_held_by_caller(&world, 1000)?;
+    adhoc.variant_origin = VariantOrigin::AdHoc;
+    world.store().put_instance(&adhoc)?;
+
+    let report = stop(
+        &world.deps(),
+        &stop_req(MAIN, "web", Some(&testdb()), false),
+    )?;
+
+    assert_eq!(report.stopped, vec![adhoc.id]);
+    Ok(())
+}
+
+#[test]
+fn stop_with_unknown_variant_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = held_by_caller_and(&world, None)?;
+    let in_testdb = variant_held_by_caller(&world, 2000)?;
+
+    let err = expect_err(stop(
+        &world.deps(),
+        &stop_req(MAIN, "web", Some(&VariantName("nope".into())), false),
+    ))?;
+
+    assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+    assert_eq!(err.exit_code(), 17);
+    assert_eq!(world.stored(&default.id)?, default);
+    assert_eq!(world.stored(&in_testdb.id)?, in_testdb);
+    Ok(())
+}
+
+#[test]
+fn leave_without_flag_drops_default_and_variant_claims_of_the_service() -> TestResult {
+    let world = world(&[svc("web"), svc("api")], &[]);
+    let default = held_by_caller_and(&world, None)?;
+    let in_testdb = variant_held_by_caller(&world, 2000)?;
+    let mut api = running(&world, "api", MAIN, 3000)?;
+    hold(&world, &mut api, "sess-test", HolderKind::Agent)?;
+
+    let services = Target::Services {
+        names: vec![name("web")],
+        variant: None,
+    };
+    let mut left = leave(&world.deps(), MAIN.as_ref(), &hint(), services)?;
+
+    left.sort();
+    let mut want = vec![default.id.clone(), in_testdb.id.clone()];
+    want.sort();
+    assert_eq!(left, want);
+    assert_eq!(world.stored(&default.id)?.holders, Vec::<Claim>::new());
+    assert_eq!(world.stored(&in_testdb.id)?.holders, Vec::<Claim>::new());
+    assert_eq!(world.stored(&api.id)?.holders.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn leave_with_variant_drops_only_that_claim() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = held_by_caller_and(&world, None)?;
+    let in_testdb = variant_held_by_caller(&world, 2000)?;
+
+    let services = Target::Services {
+        names: vec![name("web")],
+        variant: Some(testdb()),
+    };
+    let left = leave(&world.deps(), MAIN.as_ref(), &hint(), services)?;
+
+    assert_eq!(left, vec![in_testdb.id.clone()]);
+    assert_eq!(world.stored(&in_testdb.id)?.holders, Vec::<Claim>::new());
+    assert_eq!(world.stored(&default.id)?, default);
+    Ok(())
+}
+
+#[test]
+fn leave_with_unknown_variant_leaves_nothing() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = held_by_caller_and(&world, None)?;
+    let in_testdb = variant_held_by_caller(&world, 2000)?;
+
+    let services = Target::Services {
+        names: vec![name("web")],
+        variant: Some(VariantName("nope".into())),
+    };
+    let left = leave(&world.deps(), MAIN.as_ref(), &hint(), services)?;
+
+    assert_eq!(left, Vec::<InstanceId>::new());
+    assert_eq!(world.stored(&default.id)?, default);
+    assert_eq!(world.stored(&in_testdb.id)?, in_testdb);
+    Ok(())
+}
+
+#[test]
+fn leave_with_variant_works_for_an_ad_hoc_variant_that_the_config_lacks() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut adhoc = variant_held_by_caller(&world, 1000)?;
+    adhoc.variant_origin = VariantOrigin::AdHoc;
+    world.store().put_instance(&adhoc)?;
+
+    let services = Target::Services {
+        names: vec![name("web")],
+        variant: Some(testdb()),
+    };
+    let left = leave(&world.deps(), MAIN.as_ref(), &hint(), services)?;
+
+    assert_eq!(left, vec![adhoc.id]);
+    Ok(())
+}
+
+fn note_text(inst: &Instance) -> Option<&str> {
+    inst.holders
+        .first()
+        .and_then(|c| c.note.as_ref())
+        .map(timeshare_domain::claim::Note::as_str)
+}
+
+#[test]
+fn note_with_variant_sets_only_that_note() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = held_by_caller_and(&world, None)?;
+    let in_testdb = variant_held_by_caller(&world, 2000)?;
+
+    note(
+        &world.deps(),
+        &note_req(MAIN, &[name("web")], Some(&testdb()), Some("on testdb")),
+    )?;
+
+    assert_eq!(note_text(&world.stored(&in_testdb.id)?), Some("on testdb"));
+    assert_eq!(note_text(&world.stored(&default.id)?), None);
+    Ok(())
+}
+
+#[test]
+fn note_without_flag_sets_the_note_on_every_instance_of_the_named_service() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = held_by_caller_and(&world, None)?;
+    let in_testdb = variant_held_by_caller(&world, 2000)?;
+
+    note(
+        &world.deps(),
+        &note_req(MAIN, &[name("web")], None, Some("both")),
+    )?;
+
+    assert_eq!(note_text(&world.stored(&in_testdb.id)?), Some("both"));
+    assert_eq!(note_text(&world.stored(&default.id)?), Some("both"));
+    Ok(())
+}
+
+#[test]
+fn note_with_unknown_variant_has_no_claim_to_annotate() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    variant_held_by_caller(&world, 2000)?;
+
+    let err = expect_err(note(
+        &world.deps(),
+        &note_req(
+            MAIN,
+            &[name("web")],
+            Some(&VariantName("nope".into())),
+            Some("x"),
+        ),
+    ))?;
+
+    assert_eq!(err, AppError::NotFound("no claim to annotate".into()));
+    Ok(())
+}
+
+#[test]
+fn note_with_variant_and_no_service_is_a_usage_error() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let in_testdb = variant_held_by_caller(&world, 2000)?;
+
+    let err = expect_err(note(
+        &world.deps(),
+        &note_req(MAIN, &[], Some(&testdb()), Some("x")),
+    ))?;
+
+    assert!(matches!(err, AppError::Usage(_)), "{err:?}");
+    assert_eq!(world.stored(&in_testdb.id)?, in_testdb);
     Ok(())
 }

@@ -10,7 +10,7 @@
 //! ```
 
 use super::{dim, link, marked, plain, text_rows};
-use crate::commands::up::detail_lines;
+use crate::commands::up::{detail_lines, headline, recorded_headline};
 use crate::term::Line;
 use crate::term::block::Block;
 use crate::term::look::Look;
@@ -29,7 +29,7 @@ struct Failure {
 impl Failure {
     fn of(e: &AppError) -> Self {
         let mut failure = Self {
-            message: e.to_string(),
+            message: headline(e),
             details: detail_lines(e),
             hints: e.hint_commands(),
         };
@@ -61,10 +61,11 @@ impl Failure {
     /// The failure of a dev run as it was stored: the code, the message and the hints are
     /// data, the detail lines come from the stored plain text, which stays as it was.
     fn recorded(f: &DevRunFailure) -> Self {
+        let message = recorded_headline(f);
         let text = f.text.trim_end_matches('\n');
         let after = text
             .strip_prefix("timeshare: ")
-            .and_then(|t| t.strip_prefix(f.message.as_str()))
+            .and_then(|t| t.strip_prefix(message))
             .unwrap_or_else(|| text.split_once('\n').map_or("", |(_, rest)| rest));
         let hints: Vec<String> = f
             .hint_commands
@@ -72,7 +73,7 @@ impl Failure {
             .map(|h| format!("  try: {h}"))
             .collect();
         let mut failure = Self {
-            message: f.message.clone(),
+            message: message.to_owned(),
             details: after
                 .lines()
                 .filter(|l| !l.is_empty() && !hints.iter().any(|h| h == l))

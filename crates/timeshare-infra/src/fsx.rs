@@ -1,7 +1,7 @@
 //! File idioms shared by the file-backed adapters: the envelope, atomic writes, the schema
 //! guard, lock files, and "missing means empty" reads.
 //!
-//! Every JSON file is the envelope `{"schema": 1, "value": <domain value>}`. A write goes to
+//! Every JSON file is the envelope `{"schema": <SCHEMA>, "value": <domain value>}`. A write goes to
 //! a temp file in the same directory and is renamed over the target, so a crash leaves no
 //! partial file.
 
@@ -18,7 +18,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use timeshare_app::ports::store::StoreError;
 use timeshare_domain::ids::is_file_name;
 
-pub(crate) const SCHEMA: u32 = 1;
+/// 2: an instance key can have a variant (`InstanceKey.variant`). A binary of schema 1 reads a
+/// variant instance as the default instance of its checkout, so it must refuse the file.
+///
+/// This build reads every file of schema [`OLDEST_SCHEMA`] to `SCHEMA` (the serde defaults
+/// cover the older shapes) and writes `SCHEMA`. It refuses a file above `SCHEMA`, and it never
+/// overwrites an instance file of an older schema (see [`guard_older_schema`]).
+pub(crate) const SCHEMA: u32 = 2;
+
+/// The first schema that was ever written; a file of schema 0 is not ours.
+const OLDEST_SCHEMA: u32 = 1;
+
+/// Whether this build reads a file of this schema.
+pub(crate) fn reads_schema(schema: u32) -> bool {
+    (OLDEST_SCHEMA..=SCHEMA).contains(&schema)
+}
 
 /// The directory under the state root that holds one directory per project.
 pub(crate) const PROJECTS_DIR: &str = "projects";
@@ -101,10 +115,10 @@ pub(crate) fn safe_id(id: &str) -> Result<&str, StoreError> {
     }
 }
 
-/// Checks the `schema` of one JSON document.
+/// Checks the `schema` of one JSON document: this build reads it when it is not above `SCHEMA`.
 fn check_schema(path: &Path, text: &str) -> Result<(), ReadError> {
     let head: SchemaOnly = serde_json::from_str(text).map_err(|e| ReadError::io(path, e))?;
-    if head.schema == SCHEMA {
+    if reads_schema(head.schema) {
         Ok(())
     } else {
         Err(ReadError {
@@ -150,9 +164,18 @@ pub(crate) fn write_file_volatile<T: Serialize>(path: &Path, value: &T) -> Resul
     write_atomic(path, &envelope_bytes(value)?, false)
 }
 
-/// Like [`write_file`], but never over a file that a newer build wrote.
+/// Like [`write_file`], but never over a file that a newer build wrote. A file of an older
+/// schema is replaced: it is upgraded in place.
 pub(crate) fn write_guarded<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
     guard_newer_schema(path)?;
+    write_file(path, value)
+}
+
+/// Like [`write_guarded`], and never over a file of an older schema either: for the files that
+/// a build of that schema may still read, such as the record of a running instance.
+pub(crate) fn write_current_only<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
+    guard_newer_schema(path)?;
+    guard_older_schema(path)?;
     write_file(path, value)
 }
 
@@ -213,16 +236,29 @@ pub(crate) fn remove_file(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The schema of the envelope in the file; `None` when the file is missing or corrupt.
+fn schema_on_disk(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<SchemaOnly>(&text)
+        .ok()
+        .map(|head| head.schema)
+}
+
 /// Refuses to replace a file that a newer build wrote (schema above ours). A missing or
-/// corrupt file may be replaced.
+/// corrupt file, and a file of an older schema, may be replaced.
 pub(crate) fn guard_newer_schema(path: &Path) -> Result<(), StoreError> {
-    match fs::read_to_string(path).map(|text| check_schema(path, &text)) {
-        Ok(Err(
-            e @ ReadError {
-                cause: ReadFailure::Schema { .. },
-                ..
-            },
-        )) => Err(e.into()),
+    match schema_on_disk(path) {
+        Some(found) if found > SCHEMA => Err(schema_error(found)),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses to replace a file of an older schema: a build of that schema may still use it
+/// (a supervisor that runs the instance) and could not read a file of ours. A missing or
+/// corrupt file may be replaced, and a file may always be removed.
+pub(crate) fn guard_older_schema(path: &Path) -> Result<(), StoreError> {
+    match schema_on_disk(path) {
+        Some(found) if found < SCHEMA => Err(schema_error(found)),
         _ => Ok(()),
     }
 }
@@ -255,7 +291,7 @@ pub(crate) fn create_private_dirs(dir: &Path) -> Result<(), StoreError> {
 pub(crate) type Scan<T> = (Vec<(PathBuf, T)>, Vec<ReadError>);
 
 /// The envelope files `*.json` of `dir`, in path order. A hidden file (temp files too) is
-/// not listed. A file that cannot be read or parsed, or that has another schema, is in the
+/// not listed. A file that cannot be read or parsed, or whose schema is above ours, is in the
 /// second list, not an error. A missing directory is empty.
 pub(crate) fn scan_dir<T: DeserializeOwned>(dir: &Path) -> Result<Scan<T>, StoreError> {
     let mut paths: Vec<PathBuf> = read_dir_or_empty(dir)?

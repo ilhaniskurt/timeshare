@@ -9,12 +9,47 @@ use crate::ports::process::{SignalError, SpawnError};
 use crate::ports::session::IdentityError;
 use crate::ports::store::StoreError;
 use crate::runtime::RuntimeError;
+use crate::usecases::events::clock_text;
+use serde::Serialize;
 use std::fmt;
 use timeshare_domain::capability::TakeRefusal;
 use timeshare_domain::capacity::{CapacityRefusal, CapacityScope};
-use timeshare_domain::ids::{CapabilityName, IdError, InstanceId, ServiceName};
+use timeshare_domain::ids::{
+    CapabilityName, IdError, InstanceId, ServiceName, VariantName, VariantNameError,
+};
 use timeshare_domain::instance::{ReadinessOutcome, TransitionError};
 use timeshare_domain::resolution::MismatchReport;
+use timeshare_domain::time::Timestamp;
+
+/// A dependency whose claim a failed `up` removed again. The instance keeps running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Released {
+    pub service: ServiceName,
+    pub instance: InstanceId,
+    /// When the instance stops if no session joins it; `None` while another session holds it.
+    pub stops_at: Option<Timestamp>,
+    /// The instance failed itself (its child exited): it does not stay up. Not in the JSON.
+    #[serde(skip)]
+    pub failed: bool,
+}
+
+impl Released {
+    /// `api stays up until 13:05 unless a session joins it`, why it stays up, or
+    /// `api released` for an instance that failed itself.
+    pub fn line(&self) -> String {
+        if self.failed {
+            return format!("{} released", self.service.0);
+        }
+        match self.stops_at {
+            Some(at) => format!(
+                "{} stays up until {} unless a session joins it",
+                self.service.0,
+                clock_text(at)
+            ),
+            None => format!("{} stays up: other sessions hold it", self.service.0),
+        }
+    }
+}
 
 /// Why a use case failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,9 +58,13 @@ pub enum AppError {
     Usage(String),
     Config(ConfigError),
     /// `requested` are the services the caller named; other reports are dependencies.
+    /// `variant` is the variant the call named, and `with_env` whether it gave `--env`
+    /// pairs (the hint commands name them, never their values).
     Unresolved {
         reports: Vec<MismatchReport>,
         requested: Vec<ServiceName>,
+        variant: Option<VariantName>,
+        with_env: bool,
     },
     Capacity {
         service: ServiceName,
@@ -38,10 +77,13 @@ pub enum AppError {
         refusal: TakeRefusal,
     },
     Forbidden(String),
+    /// `released` are the dependencies that this `up` added only for the services that did
+    /// not come up, and whose claim it removed again.
     Readiness {
         service: ServiceName,
         outcome: ReadinessOutcome,
         log_tail: Vec<String>,
+        released: Vec<Released>,
     },
     NoIdentity(String),
     /// A `dev` command in an agent session; `instead` is the `timeshare` command that an
@@ -50,12 +92,20 @@ pub enum AppError {
         instead: &'static str,
     },
     NotFound(String),
+    /// `up` asked for `--env` values that the running instance of `service` in `variant`
+    /// does not have. Nothing was started.
+    EnvMismatch {
+        service: ServiceName,
+        variant: VariantName,
+    },
     /// The instance slot is still stopping; the caller may retry soon.
     Busy(String),
     Internal(String),
     /// The caller cancelled an `up` that was running.
     Cancelled,
-    /// A state file has another schema version than this binary uses.
+    /// A state file has a schema above this binary's (`found` > `ours`: written by a newer
+    /// timeshare), or an older instance record could not be replaced (`found` < `ours`: an
+    /// older timeshare may still run the instance).
     StateSchema {
         found: u32,
         ours: u32,
@@ -80,7 +130,7 @@ impl AppError {
             Self::Internal(_) | Self::Cancelled => 1,
             Self::Usage(_) => 2,
             Self::Config(_) => 3,
-            Self::Unresolved { .. } => 10,
+            Self::Unresolved { .. } | Self::EnvMismatch { .. } => 10,
             Self::Capacity { .. } => 11,
             Self::TakeRefused { .. } => 12,
             Self::Forbidden(_) => 13,
@@ -104,7 +154,7 @@ impl AppError {
             Self::Cancelled => "cancelled",
             Self::Usage(_) => "usage",
             Self::Config(_) => "config_error",
-            Self::Unresolved { .. } => "mismatch",
+            Self::Unresolved { .. } | Self::EnvMismatch { .. } => "mismatch",
             Self::Capacity { .. } => "capacity_refused",
             Self::TakeRefused { .. } => "take_refused",
             Self::Forbidden(_) => "forbidden",
@@ -175,20 +225,50 @@ impl AppError {
                 TakeRefusal::HumanHeld { .. } => Vec::new(),
             };
         }
-        let Self::Unresolved { reports, requested } = self else {
+        if let Self::EnvMismatch { service, variant } = self {
+            return vec![
+                format!("timeshare stop {} --variant {}", service.0, variant.0),
+                format!("timeshare up {} --variant <other-name> --env …", service.0),
+            ];
+        }
+        let Self::Unresolved {
+            reports,
+            requested,
+            variant,
+            with_env,
+        } = self
+        else {
             return Vec::new();
+        };
+        // The pairs belong to the services the call names: a dependency gets the variant only.
+        let call = |named: bool| {
+            let mut tail = variant
+                .as_ref()
+                .map_or_else(String::new, |v| format!(" --variant {}", v.0));
+            if *with_env && named {
+                tail.push_str(" --env …");
+            }
+            tail
         };
         let named: Vec<&str> = requested.iter().map(|s| s.0.as_str()).collect();
         let mut hints: Vec<String> = Vec::new();
         for r in reports {
             let svc = &r.service.0;
-            let first = if requested.contains(&r.service) {
-                format!("timeshare up {svc} --shared")
+            let asked = requested.contains(&r.service);
+            let first = if asked {
+                format!("timeshare up {svc} --shared{}", call(true))
             } else {
-                format!("timeshare up {} --shared-deps", named.join(" "))
+                format!(
+                    "timeshare up {} --shared-deps{}",
+                    named.join(" "),
+                    call(true)
+                )
             };
             push_unique(&mut hints, first);
-            push_unique(&mut hints, format!("timeshare up {svc} --here"));
+            push_unique(
+                &mut hints,
+                format!("timeshare up {svc} --here{}", call(asked)),
+            );
         }
         hints
     }
@@ -214,9 +294,13 @@ impl fmt::Display for AppError {
             | Self::NeedsYes(m)
             | Self::SourceConflict(m)
             | Self::Internal(m) => f.write_str(m),
+            Self::StateSchema { found, ours } if found > ours => write!(
+                f,
+                "state files have schema {found}, written by a newer timeshare; this one uses schema {ours}; run timeshare update, or restart the session that runs this older binary"
+            ),
             Self::StateSchema { found, ours } => write!(
                 f,
-                "state files have schema {found}, this timeshare uses schema {ours}; stop the running instances with the binary that started them, or run timeshare update"
+                "an instance started by an older timeshare (state schema {found}; this one uses schema {ours}) is still recorded; end it with `timeshare stop <service>`, and `timeshare sweep` removes the record once the instance has ended"
             ),
             Self::External { tool, message } => write!(f, "{tool}: {message}"),
             Self::Config(e) => write!(f, "config error: {e}"),
@@ -228,6 +312,11 @@ impl fmt::Display for AppError {
                     names.join(", ")
                 )
             }
+            Self::EnvMismatch { service, variant } => write!(
+                f,
+                "variant {} of {} runs with other --env values",
+                variant.0, service.0
+            ),
             Self::Capacity { service, refusal } => match refusal.scope {
                 CapacityScope::Service => write!(
                     f,
@@ -254,13 +343,21 @@ impl fmt::Display for AppError {
                 }
             },
             Self::Readiness {
-                service, outcome, ..
-            } => write!(
-                f,
-                "{} did not become ready: {}",
-                service.0,
-                outcome_text(*outcome)
-            ),
+                service,
+                outcome,
+                released,
+                ..
+            } => {
+                write!(
+                    f,
+                    "{} did not become ready: {}",
+                    service.0,
+                    outcome_text(*outcome)
+                )?;
+                released
+                    .iter()
+                    .try_for_each(|r| write!(f, "\n{}", r.line()))
+            }
             Self::AgentSession { instead } => write!(
                 f,
                 "this command is for humans; in an agent session use `timeshare {instead}`"
@@ -289,6 +386,12 @@ impl From<ConfigError> for AppError {
 
 impl From<IdError> for AppError {
     fn from(e: IdError) -> Self {
+        Self::Usage(e.to_string())
+    }
+}
+
+impl From<VariantNameError> for AppError {
+    fn from(e: VariantNameError) -> Self {
         Self::Usage(e.to_string())
     }
 }
@@ -371,6 +474,8 @@ mod tests {
                 AppError::Unresolved {
                     reports: Vec::new(),
                     requested: Vec::new(),
+                    variant: None,
+                    with_env: false,
                 },
                 10,
                 "mismatch",
@@ -399,6 +504,7 @@ mod tests {
                     service: svc(),
                     outcome: ReadinessOutcome::TimedOut,
                     log_tail: Vec::new(),
+                    released: Vec::new(),
                 },
                 14,
                 "readiness_failed",
@@ -435,6 +541,27 @@ mod tests {
         assert_eq!(AppError::static_code("no such code"), "internal");
     }
 
+    #[test]
+    fn env_mismatch_is_a_mismatch_that_names_no_value() {
+        let err = AppError::EnvMismatch {
+            service: svc(),
+            variant: VariantName("load".into()),
+        };
+        assert_eq!((err.exit_code(), err.code()), (10, "mismatch"));
+        assert_eq!(AppError::static_code(err.code()), "mismatch");
+        assert_eq!(
+            err.to_string(),
+            "variant load of web runs with other --env values"
+        );
+        assert_eq!(
+            err.hint_commands(),
+            vec![
+                "timeshare stop web --variant load",
+                "timeshare up web --variant <other-name> --env …"
+            ]
+        );
+    }
+
     fn report(name: &str) -> MismatchReport {
         MismatchReport {
             service: ServiceName(name.into()),
@@ -447,6 +574,8 @@ mod tests {
         let err = AppError::Unresolved {
             reports: vec![report("web")],
             requested: vec![svc()],
+            variant: None,
+            with_env: false,
         };
         assert_eq!(
             err.hint_commands(),
@@ -467,6 +596,8 @@ mod tests {
         let err = AppError::Unresolved {
             reports: vec![report("api"), report("db"), report("web")],
             requested: vec![svc(), ServiceName("admin".into())],
+            variant: None,
+            with_env: false,
         };
         assert_eq!(
             err.hint_commands(),
@@ -477,6 +608,43 @@ mod tests {
                 "timeshare up web --shared",
                 "timeshare up web --here",
             ]
+        );
+    }
+
+    #[test]
+    fn unresolved_hints_carry_the_variant_of_the_call() {
+        let err = AppError::Unresolved {
+            reports: vec![report("web")],
+            requested: vec![svc()],
+            variant: Some(VariantName("testdb".into())),
+            with_env: false,
+        };
+        assert_eq!(
+            err.hint_commands(),
+            vec![
+                "timeshare up web --shared --variant testdb",
+                "timeshare up web --here --variant testdb"
+            ]
+        );
+    }
+
+    #[test]
+    fn unresolved_hints_of_a_call_with_env_pairs_name_no_value() {
+        let err = AppError::Unresolved {
+            reports: vec![report("api"), report("web")],
+            requested: vec![svc()],
+            variant: Some(VariantName("testdb".into())),
+            with_env: true,
+        };
+        assert_eq!(
+            err.hint_commands(),
+            vec![
+                "timeshare up web --shared-deps --variant testdb --env …",
+                "timeshare up api --here --variant testdb",
+                "timeshare up web --shared --variant testdb --env …",
+                "timeshare up web --here --variant testdb --env …",
+            ],
+            "the pairs belong to the services the call names, not to a dependency"
         );
     }
 
@@ -523,10 +691,41 @@ mod tests {
             service: svc(),
             outcome: ReadinessOutcome::Exited { code: Some(3) },
             log_tail: Vec::new(),
+            released: Vec::new(),
         };
         assert_eq!(
             err.to_string(),
             "web did not become ready: exited with code 3"
+        );
+    }
+
+    #[test]
+    fn readiness_message_has_a_line_for_each_released_dependency() {
+        let released = |service: &str, stops_at| Released {
+            service: ServiceName(service.into()),
+            instance: InstanceId(format!("demo.{service}.0")),
+            stops_at,
+            failed: false,
+        };
+        let err = AppError::Readiness {
+            service: svc(),
+            outcome: ReadinessOutcome::TimedOut,
+            log_tail: Vec::new(),
+            released: vec![
+                released("api", Some(Timestamp((13 * 60 + 5) * 60_000))),
+                released("db", None),
+                Released {
+                    failed: true,
+                    ..released("cache", None)
+                },
+            ],
+        };
+        assert_eq!(
+            err.to_string(),
+            "web did not become ready: timed out\n\
+             api stays up until 13:05 UTC unless a session joins it\n\
+             db stays up: other sessions hold it\n\
+             cache released"
         );
     }
 
@@ -563,9 +762,35 @@ mod tests {
     }
 
     #[test]
-    fn state_schema_text_names_both_versions_and_the_fix() {
+    fn state_schema_text_of_a_newer_file_names_both_versions_and_the_fix() {
         let t = AppError::StateSchema { found: 2, ours: 1 }.to_string();
-        assert!(t.contains("schema 2") && t.contains("schema 1") && t.contains("timeshare update"));
+        assert!(t.contains("schema 2") && t.contains("schema 1"), "{t}");
+        assert!(t.contains("newer timeshare"), "{t}");
+        assert!(
+            t.contains("timeshare update") && t.contains("restart the session"),
+            "{t}"
+        );
+        assert!(!t.contains("sweep"), "{t}");
+    }
+
+    #[test]
+    fn state_schema_text_of_an_older_instance_names_both_versions_and_the_fix() {
+        let t = AppError::StateSchema { found: 1, ours: 2 }.to_string();
+        assert!(t.contains("schema 1") && t.contains("schema 2"), "{t}");
+        assert!(
+            t.contains("older timeshare") && t.contains("still recorded"),
+            "{t}"
+        );
+        assert!(
+            t.contains("`timeshare stop <service>`")
+                && t.contains("`timeshare sweep` removes the record once the instance has ended"),
+            "{t}"
+        );
+        assert!(
+            !t.contains("kill") && !t.contains("binary that started it"),
+            "{t}"
+        );
+        assert!(!t.contains("restart the session"), "{t}");
     }
 
     #[test]

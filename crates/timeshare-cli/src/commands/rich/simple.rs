@@ -1,21 +1,44 @@
 //! The short answers: `leave`, `hold`, `note`, `sweep` and `init`. A `✔` row says what was done.
 
-use super::{bold, dim, done_row, facts, plain, try_row, warn_rows};
+use super::{bold, dim, done_row, facts, marked, note_row, plain, try_row, warn_rows};
+use crate::commands::leave::LeaveView;
 use crate::commands::sweep::SweepView;
 use crate::term::block::Block;
-use crate::term::table::home_path;
+use crate::term::table::{home_path, mark};
 use crate::term::{Line, Tone};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 use timeshare_domain::time::{Timestamp, duration_text};
 
-pub(crate) fn leave(left: &[String]) -> Block {
+/// `leave`: what was left, what stops, what stays up and why, what lingers, and the warnings.
+pub(crate) fn leave(v: &LeaveView, now: Timestamp) -> Block {
     let mut block = Block::new();
-    if left.is_empty() {
+    if v.left.is_empty() {
         block.line(dim("Nothing to leave."));
     } else {
-        done_row(&mut block, plain("left ").append(bold(left.join(", "))));
+        done_row(&mut block, plain("left ").append(bold(v.left.join(", "))));
     }
+    if !v.stopped.is_empty() {
+        done_row(
+            &mut block,
+            plain("stopping ").append(bold(v.stopped.join(", "))),
+        );
+    }
+    for kept in &v.kept {
+        block.wrapped(marked(mark::pending(), bold(&kept.instance)), 2);
+        let note = match &kept.reason {
+            Some(reason) => format!("not stopped: {reason}"),
+            None => format!("held by {}", kept.holders.join(", ")),
+        };
+        note_row(&mut block, 4, &note);
+    }
+    for l in &v.lingering {
+        let left = duration_text(Timestamp(l.until).since(now));
+        let row =
+            bold(&l.instance).append(dim(format!(" lingers on port {}, stops in {left}", l.port)));
+        block.wrapped(marked(mark::pending(), row), 2);
+    }
+    warn_rows(&mut block, &v.warnings);
     block
 }
 

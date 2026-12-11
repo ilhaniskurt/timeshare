@@ -66,6 +66,8 @@ pub(crate) enum Stage {
 pub(crate) struct Row {
     pub service: String,
     pub waits_for: Vec<String>,
+    /// The services that the committed instance waits for before it launches (its hold).
+    pub waiting_for: Option<Vec<String>>,
     /// Who started a joined instance, else the branch it runs.
     pub note: Option<String>,
     pub stage: Stage,
@@ -83,6 +85,7 @@ impl State {
             self.rows.push(Row {
                 service: service.to_owned(),
                 waits_for: Vec::new(),
+                waiting_for: None,
                 note: None,
                 stage: Stage::Pending,
             });
@@ -108,6 +111,7 @@ const fn action_word(action: &UpAction) -> &'static str {
         UpAction::Joined | UpAction::JoinedDespiteMismatch { .. } => "joined",
         UpAction::Started => "started",
         UpAction::RestartedCrashed | UpAction::Restarted => "restarted",
+        UpAction::Reconnected { .. } => "reconnected",
     }
 }
 
@@ -121,6 +125,25 @@ impl Board {
         for (service, waits_for) in services {
             state.row(service).waits_for.clone_from(waits_for);
         }
+    }
+
+    fn hold(&self, service: &str, waits_for: &[String]) {
+        locked(&self.state).row(service).waiting_for = Some(waits_for.to_vec());
+    }
+
+    /// Whether `service` shows a hold.
+    fn held(&self, service: &str) -> bool {
+        let state = locked(&self.state);
+        state
+            .rows
+            .iter()
+            .find(|r| r.service == service)
+            .is_some_and(|r| r.waiting_for.is_some())
+    }
+
+    /// The hold of `service` is over: its instance launched.
+    fn release(&self, service: &str) {
+        locked(&self.state).row(service).waiting_for = None;
     }
 
     fn commit(
@@ -162,6 +185,7 @@ impl Board {
     ) {
         let mut state = locked(&self.state);
         let row = state.row(service);
+        row.waiting_for = None;
         let (url, action, since) = match &row.stage {
             Stage::Starting {
                 url, action, since, ..
@@ -187,6 +211,10 @@ impl Board {
             DevRunStep::Planned { waits_for } => {
                 let waits = waits_for.iter().map(|s| s.0.clone()).collect();
                 self.plan(&[(service.to_owned(), waits)]);
+            }
+            DevRunStep::Waiting { waits_for } => {
+                let waits: Vec<String> = waits_for.iter().map(|s| s.0.clone()).collect();
+                self.hold(service, &waits);
             }
             DevRunStep::Committed {
                 instance,
@@ -281,6 +309,11 @@ impl UpObserver for Board {
         Ok(())
     }
 
+    fn waiting(&self, service: &ServiceName, waits_for: &[ServiceName]) -> Result<(), AppError> {
+        let waits: Vec<String> = waits_for.iter().map(|s| s.0.clone()).collect();
+        self.hold(&service.0, &waits);
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         Ok(false)
     }
@@ -365,7 +398,10 @@ fn cells_of(row: &Row, frame: usize, now: Instant) -> Cells {
         Stage::Starting { url, since, .. } => Cells {
             mark: mark::spinner(frame),
             service,
-            only: None,
+            only: row
+                .waiting_for
+                .as_deref()
+                .map(|names| Line::new().text(Tone::Dim, waiting_text(names))),
             state: Line::new().text(Tone::Warn, "starting"),
             url: Line::new().text(Tone::Info, url.as_str()),
             action: blank,
@@ -388,6 +424,15 @@ fn cells_of(row: &Row, frame: usize, now: Instant) -> Cells {
                 time: Line::new().text(Tone::Dim, took.map_or_default(took_text)),
             }
         }
+    }
+}
+
+/// `waiting for api, db`; `waiting` when there is no name.
+pub(crate) fn waiting_text(waiting_for: &[String]) -> String {
+    if waiting_for.is_empty() {
+        "waiting".to_owned()
+    } else {
+        format!("waiting for {}", waiting_for.join(", "))
     }
 }
 
@@ -480,6 +525,7 @@ fn row_groups(rows: &[Row], frame: usize, width: usize, now: Instant) -> Vec<(u8
         line = line.append(padded(c.service, named));
         if let Some(only) = c.only {
             lines.push(line.text(Tone::Plain, GAP).append(only));
+            lines.extend(log_row(row));
             groups.push((rank, lines));
             continue;
         }
@@ -494,18 +540,24 @@ fn row_groups(rows: &[Row], frame: usize, width: usize, now: Instant) -> Vec<(u8
             line = line.text(Tone::Plain, GAP).append(c.time);
         }
         lines.push(line);
-        if let Stage::Starting { log, .. } = &row.stage {
-            let gutter = Line::new().text(Tone::Dim, "│");
-            let text = log.as_deref().unwrap_or_default();
-            let mut under = indent().text(Tone::Plain, "  ").append(gutter);
-            if !text.is_empty() {
-                under = under.text(Tone::Dim, format!(" {text}"));
-            }
-            lines.push(under);
-        }
+        lines.extend(log_row(row));
         groups.push((rank, lines));
     }
     groups
+}
+
+/// The log row of a service that starts: always there, so that the area keeps its height.
+fn log_row(row: &Row) -> Option<Line> {
+    let Stage::Starting { log, .. } = &row.stage else {
+        return None;
+    };
+    let gutter = Line::new().text(Tone::Dim, "│");
+    let text = log.as_deref().unwrap_or_default();
+    let mut under = indent().text(Tone::Plain, "  ").append(gutter);
+    if !text.is_empty() {
+        under = under.text(Tone::Dim, format!(" {text}"));
+    }
+    Some(under)
 }
 
 /// The rows of the services, all of them.
@@ -524,6 +576,26 @@ fn rows_fitted(rows: &[Row], tick: &Tick, now: Instant) -> Vec<Line> {
         row_groups(rows, tick.frame, tick.width, now),
         tick.rows.saturating_sub(1),
     )
+}
+
+/// Reads the log of a starting instance for its row, and ends the hold of the row when the
+/// instance launched. A read that fails is ignored.
+fn poll_row(board: &Board, deps: &Deps, service: &str, id: &InstanceId) {
+    let lines = tail_of(deps, id, LOG_LINES, false).unwrap_or_default();
+    board.set_log(service, last_text(lines));
+    if board.held(service) && launched(deps, id) {
+        board.release(service);
+    }
+}
+
+/// Whether the instance is stored with no hold: its supervisor launched it. A read that
+/// fails says no.
+fn launched(deps: &Deps, id: &InstanceId) -> bool {
+    deps.store
+        .instance(id)
+        .ok()
+        .flatten()
+        .is_some_and(|inst| inst.hold.is_none())
 }
 
 /// The last line with text of `lines`.
@@ -553,8 +625,7 @@ impl Area {
         let live = Live::start(look, FIRST_FRAME, move |tick| {
             let now = Instant::now();
             for (service, id) in shared.due_logs(now) {
-                let lines = tail_of(&deps, &id, LOG_LINES, false).unwrap_or_default();
-                shared.set_log(&service, last_text(lines));
+                poll_row(&shared, &deps, &service, &id);
             }
             shared.lines(&label, &tick, now)
         });

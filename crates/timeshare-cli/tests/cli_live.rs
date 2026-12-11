@@ -94,7 +94,7 @@ fn up_shows_the_service_starting_then_ready_and_leaves_no_spinner() -> TestResul
     let screen = pty.screen();
     assert!(screen.contains("✔ api  ready"), "{screen}");
     assert!(screen.contains("✔ web  ready"), "{screen}");
-    assert!(screen.contains("started  1."), "{screen}");
+    assert!(shows_a_start_time(&screen), "{screen}");
     assert_calm(&pty);
     let raw = text(&pty.raw());
     assert!(
@@ -106,6 +106,19 @@ fn up_shows_the_service_starting_then_ready_and_leaves_no_spinner() -> TestResul
         "the cursor stays visible: {raw:?}"
     );
     Ok(())
+}
+
+/// A ready row ends with `started  <seconds>.<tenth>s`. The value depends on the load of the
+/// machine.
+fn shows_a_start_time(screen: &str) -> bool {
+    screen.split("started  ").skip(1).any(|rest| {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let mut after = rest.chars().skip(digits);
+        digits > 0
+            && after.next() == Some('.')
+            && after.next().is_some_and(|c| c.is_ascii_digit())
+            && after.next() == Some('s')
+    })
 }
 
 #[test]

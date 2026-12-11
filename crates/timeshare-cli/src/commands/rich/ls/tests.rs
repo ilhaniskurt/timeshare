@@ -2,10 +2,10 @@ use super::*;
 use crate::commands::rich::support::{WIDTHS, assert_fits, column_of, look};
 use std::collections::BTreeMap;
 use std::time::Duration;
-use timeshare_app::testing::instance;
+use timeshare_app::testing::{TestResult, instance};
 use timeshare_app::usecases::claims_view::HolderLine;
 use timeshare_app::usecases::list::{InstanceView, ListReport};
-use timeshare_domain::ids::{InstanceKey, ServiceName};
+use timeshare_domain::ids::{InstanceKey, ServiceName, VariantName};
 use timeshare_domain::instance::InstanceState;
 use timeshare_domain::session::{HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
@@ -107,6 +107,68 @@ fn a_table_has_a_header_and_a_row_for_each_instance_with_aligned_columns() {
     assert_eq!(url(api), url(web), "{out}");
     assert_eq!(column_of(rows[0], "URL"), url(api), "{out}");
     assert!(api.contains("/w/rota-1a2b3c4d"), "{out}");
+}
+
+#[test]
+fn a_held_instance_says_what_it_waits_for_and_one_without_a_dependency_says_so() -> TestResult {
+    use timeshare_domain::instance::{Blocker, Hold};
+    let mut held = shown("rota-1a2b3c4d", "web", InstanceState::Starting, Vec::new());
+    let blocker = |service: &str| Blocker {
+        instance: timeshare_domain::ids::InstanceId(format!("{service}-1")),
+        generation: held.instance.generation.clone(),
+        service: ServiceName(service.into()),
+    };
+    held.instance.hold = Some(Hold {
+        waits_for: vec![blocker("api"), blocker("db")],
+        until: Timestamp(9),
+    });
+    let mut lonely = shown("rota-1a2b3c4d", "docs", InstanceState::Ready, Vec::new());
+    lonely.instance.missing_deps = vec![ServiceName("api".into())];
+    let v = list(vec![held, lonely]);
+
+    let out = text(&v, false, 120);
+
+    assert!(out.contains("● starting (waiting for api, db)"), "{out}");
+    assert!(out.contains("docs (without api)"), "{out}");
+    for columns in WIDTHS {
+        assert_fits(&text(&v, false, columns), columns);
+    }
+    let narrow = text(&v, false, 40);
+    assert!(
+        narrow.contains("starting (waiting for api, db)"),
+        "{narrow}"
+    );
+    let json = serde_json::to_value(&v)?;
+    assert_eq!(json["instances"][0]["waiting_for"][1], "db");
+    Ok(())
+}
+
+#[test]
+fn a_stale_hold_of_an_instance_that_is_not_starting_shows_no_waiting_words() -> TestResult {
+    use timeshare_domain::instance::{Blocker, Hold, StopReason};
+    let stopping = InstanceState::Stopping {
+        reason: StopReason::Requested,
+    };
+    let mut stale = shown("rota-1a2b3c4d", "web", stopping, Vec::new());
+    stale.instance.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: timeshare_domain::ids::InstanceId("api-1".into()),
+            generation: stale.instance.generation.clone(),
+            service: ServiceName("api".into()),
+        }],
+        until: Timestamp(9),
+    });
+    let v = list(vec![stale]);
+
+    let out = text(&v, false, 120);
+
+    assert!(
+        out.contains("stopping") && !out.contains("waiting"),
+        "{out}"
+    );
+    let json = serde_json::to_value(&v)?;
+    assert!(json["instances"][0].get("waiting_for").is_none(), "{json}");
+    Ok(())
 }
 
 #[test]
@@ -267,6 +329,23 @@ fn an_instance_of_a_worktree_shows_its_branch() {
     let out = text(&list(vec![a]), false, 100);
     assert!(out.contains("worktree feat/x"), "{out}");
     assert!(!out.contains("/w/rota"), "{out}");
+}
+
+#[test]
+fn a_variant_instance_shows_its_variant_next_to_its_place_at_every_width() {
+    let mut a = shown("rota-1a2b3c4d", "api", InstanceState::Ready, Vec::new());
+    a.instance.key = a
+        .instance
+        .key
+        .clone()
+        .in_variant(Some(VariantName("testdb".into())));
+    let plain = shown("rota-1a2b3c4d", "web", InstanceState::Ready, Vec::new());
+    let v = list(vec![a, plain]);
+    for width in WIDTHS {
+        let out = text(&v, false, width);
+        assert_eq!(out.matches("variant testdb").count(), 1, "{width}: {out}");
+        assert_fits(&out, width);
+    }
 }
 
 #[test]

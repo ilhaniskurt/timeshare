@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    MAIN, WT, grant, hold, identity, name, pay, project, req, running, running_elsewhere, svc,
-    take, world,
+    MAIN, WT, as_human, grant, hold, identity, name, pay, project, req, running, running_elsewhere,
+    svc, take, world,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use timeshare_app::config::{ProjectConfig, ServiceConfig};
 use timeshare_app::deps::Deps;
-use timeshare_app::error::AppError;
+use timeshare_app::error::{AppError, Released};
 use timeshare_app::ports::store::{StateStore, SupervisorRequest};
 use timeshare_app::testing::{
     CallbackLog, FakeLock, FakeSessions, PlayedSupervisor, TestResult, World, expect_err,
@@ -78,11 +78,11 @@ fn supervise(
     played
 }
 
-/// Plays the supervisor of `inst`: takes its request under the project lock, restarts the
-/// child and reports it ready. Sleeps are held until then.
+/// Plays the supervisor of `inst`: takes its request under the project lock and reports the
+/// restarted child ready (`up` stored Restarting at its commit). Sleeps are held until then.
 fn restart_on_request(world: &World, inst: &Instance) -> PlayedSupervisor {
     let ready = InstanceEvent::Readiness(ReadinessOutcome::Answered);
-    world.restart_on_request(inst, vec![InstanceEvent::RestartRequested, ready])
+    world.restart_on_request(inst, vec![ready])
 }
 
 #[must_use]
@@ -562,6 +562,7 @@ fn readiness_timeout_returns_exit_14_with_tail() -> TestResult {
             service: name("web"),
             outcome: ReadinessOutcome::TimedOut,
             log_tail: tail,
+            released: Vec::new(),
         }
     );
     assert_eq!(err.exit_code(), 14);
@@ -832,25 +833,103 @@ fn instance_deleted_during_wait_is_exited() -> TestResult {
             service: name("web"),
             outcome: ReadinessOutcome::Exited { code: None },
             log_tail: Vec::new(),
+            released: Vec::new(),
         }
     );
     played.check()
 }
 
-#[test]
-fn default_linger_from_settings() -> TestResult {
+/// `web` sets no linger and `api` sets 300 s; the settings are the defaults.
+fn linger_world() -> World {
     let mut api = svc("api");
     api.linger = Some(Duration::from_secs(300));
-    let mut world = world(&[svc("web"), api], &[]);
-    world.settings_mut().default_linger = Duration::from_secs(90);
+    world(&[svc("web"), api], &[])
+}
+
+#[test]
+fn an_instance_that_an_agent_started_lingers_two_minutes() -> TestResult {
+    let world = linger_world();
     let played = answer(&world);
 
     up(&world.deps(), &req(MAIN, &["web", "api"], Mode::Here))?;
 
     let web = world.stored(&new_id("web", MAIN))?;
-    assert_eq!(web.linger, Duration::from_secs(90));
+    assert_eq!(web.linger, Duration::from_mins(2));
     let api = world.stored(&new_id("api", MAIN))?;
-    assert_eq!(api.linger, Duration::from_secs(300));
+    assert_eq!(api.linger, Duration::from_secs(300), "the service wins");
+    played.check()
+}
+
+#[test]
+fn an_instance_that_a_human_started_lingers_ten() -> TestResult {
+    let world = linger_world();
+    as_human(&world);
+    let played = answer(&world);
+
+    up(&world.deps(), &req(MAIN, &["web", "api"], Mode::Here))?;
+
+    let web = world.stored(&new_id("web", MAIN))?;
+    assert_eq!(web.linger, Duration::from_mins(10));
+    let api = world.stored(&new_id("api", MAIN))?;
+    assert_eq!(api.linger, Duration::from_secs(300), "the service wins");
+    played.check()
+}
+
+#[test]
+fn the_linger_comes_from_the_settings() -> TestResult {
+    let mut world = linger_world();
+    world.settings_mut().default_linger = Duration::from_secs(90);
+    world.settings_mut().agent_linger = Duration::from_secs(45);
+    let played = answer(&world);
+
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Here))?;
+    as_human(&world);
+    up(&world.deps(), &req(WT, &["web"], Mode::Here))?;
+
+    assert_eq!(
+        world.stored(&new_id("web", MAIN))?.linger,
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        world.stored(&new_id("web", WT))?.linger,
+        Duration::from_secs(90)
+    );
+    played.check()
+}
+
+#[test]
+fn a_dependency_has_the_linger_of_the_caller_that_started_it() -> TestResult {
+    let mut web = svc("web");
+    web.depends_on = vec![name("api")];
+    let world = world(&[svc("api"), web], &[]);
+    as_human(&world);
+    let played = answer(&world);
+
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Here))?;
+
+    for service in ["web", "api"] {
+        let started = world.stored(&new_id(service, MAIN))?;
+        assert_eq!(started.linger, Duration::from_mins(10), "{service}");
+    }
+    played.check()
+}
+
+#[test]
+fn a_later_join_by_another_kind_of_caller_keeps_the_linger() -> TestResult {
+    let world = linger_world();
+    as_human(&world);
+    let played = answer(&world);
+    up(&world.deps(), &req(MAIN, &["web"], Mode::Here))?;
+    world
+        .sessions()
+        .set_caller(Ok(FakeSessions::default_caller()));
+
+    let report = up(&world.deps(), &req(MAIN, &["web"], Mode::Here))?;
+
+    assert_eq!(actions(&report), vec![(name("web"), UpAction::Joined)]);
+    let web = world.stored(&new_id("web", MAIN))?;
+    assert_eq!(web.linger, Duration::from_mins(10));
+    assert_eq!(web.holders.len(), 2);
     played.check()
 }
 
@@ -1207,6 +1286,9 @@ impl UpObserver for Recorder<'_> {
     }
     fn ready(&self, service: &ServiceName, outcome: ReadinessOutcome) -> Result<(), AppError> {
         self.note(Seen::Ready(service.clone(), outcome));
+        Ok(())
+    }
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
         Ok(())
     }
     fn cancelled(&self) -> Result<bool, AppError> {
@@ -1580,6 +1662,12 @@ fn wait_on_join_fails_when_the_joined_service_crashes() -> TestResult {
             service: name("api"),
             outcome: ReadinessOutcome::Exited { code: Some(2) },
             log_tail: Vec::new(),
+            released: vec![Released {
+                service: name("api"),
+                instance: api.id.clone(),
+                stops_at: None,
+                failed: true,
+            }],
         }
     );
     assert_eq!(world.store().pending_request(&api.id), None);
@@ -1680,6 +1768,9 @@ impl UpObserver for Failing {
     fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
         Err(AppError::Internal("observer failed".into()))
     }
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         Ok(false)
     }
@@ -1744,6 +1835,9 @@ impl UpObserver for DeletesOnCommit {
     fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
         Ok(())
     }
+    fn waiting(&self, _: &ServiceName, _: &[ServiceName]) -> Result<(), AppError> {
+        Ok(())
+    }
     fn cancelled(&self) -> Result<bool, AppError> {
         Ok(false)
     }
@@ -1777,6 +1871,7 @@ fn an_instance_deleted_between_commit_and_wait_is_exited() -> TestResult {
             service: name("web"),
             outcome: ReadinessOutcome::Exited { code: None },
             log_tail: Vec::new(),
+            released: Vec::new(),
         }
     );
     Ok(())
@@ -1878,6 +1973,12 @@ fn a_joined_starting_instance_that_already_timed_out_ends_the_wait_at_once() -> 
             service: name("api"),
             outcome: ReadinessOutcome::TimedOut,
             log_tail: Vec::new(),
+            released: vec![Released {
+                service: name("api"),
+                instance: api.id,
+                stops_at: None,
+                failed: false,
+            }],
         }
     );
     assert_eq!(world.deps().clock.now(), begin, "no poll turn slept");

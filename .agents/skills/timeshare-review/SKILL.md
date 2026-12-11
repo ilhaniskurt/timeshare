@@ -32,10 +32,13 @@ touches still exist in that form. A stale diff is a finding in itself.
    process that a newer instance reused. An instance state is not proof about processes either:
    `Crashed` means the child crashed, and its supervisor can still be alive and restart it
    (`Crashed` + `RestartRequested` is a valid transition in `timeshare-domain/src/instance.rs`).
+   The supervisor signals (`notify_supervisor`, `terminate_supervisor`) share one proof,
+   `LinuxSignaller::signal_supervisor`; a new signal to a supervisor goes through it, not around it.
 2. **Locks and partial writes.** A read-modify-write of state happens under the lock, and a
    failure in the middle leaves the old state or a complete new one, never half of each. Look for
    a state change that is spread over two lock scopes, or work done after the lock is dropped.
-3. **State schema.** Every write path keeps `guard_newer_schema`. An old file without a new field
+3. **State schema.** Every write path keeps `guard_newer_schema` (an instance file also keeps
+   `guard_older_schema`: `write_current_only`). An old file without a new field
    still loads. A new command gets `SchemaPolicy::Refuse` unless there is a reason.
 4. **Hooks.** A hook is fast (under 20 ms in release), silent on stdout unless it answers, and
    exits 0 on every internal error. Internal errors go to `<state dir>/hook-errors.log`
@@ -44,7 +47,22 @@ touches still exist in that form. A stale diff is a finding in itself.
    on every hook event.
 5. **The launch guard.** Check both directions: a false deny of a harmless command (`grep "npm run
    dev" README.md`, a heredoc that contains the text) and a miss of a real launch (`pnpm`, `yarn`,
-   `dotnet -p`, a prefix such as `env X=1`). New launch signatures need tests for both.
+   `dotnet -p`, a prefix such as `env X=1`). New launch signatures need tests for both. A
+   rule that is in doubt allows the command: a false deny costs more than a miss. Shapes that
+   earlier reviews must check: a wrapper rule that applies twice or to a first word with no
+   `/` or that is a system tool (`echo ./w.sh dotnet run`, `/usr/bin/grep -rn dotnet run`,
+   `./run-tests.sh dotnet test`); a lookup that the scanner reads as a run (`command -v vite`,
+   `which vite`); a `dotnet <name>.dll` of another project, with a subcommand
+   (`migrate-database`, `-- migrate`), or a name that only ends alike (`Rota.Api.Tests.dll`);
+   the binary of an npm script outside the service directory, as `build`, `preview` or
+   `--help`, as a one-shot use of the same binary (`npx next lint` for `next dev`,
+   `npx tsc --noEmit` for `tsc -w`), as a local script of that name (`./scripts/vite`), or
+   from a script body with a shell operator, an assignment, a path or a runner
+   (`cross-env`, `dotenv`) as its first word, or with a watch flag (`-w`, `--watch`) in any
+   word of the body. `load_for_guard` reads
+   `timeshare.toml` plus at most one bounded read of each enabled npm service's
+   `package.json`, with no git call and no process, and a missing or broken `package.json` gives no
+   fact and no error: the hook has 5 s.
 6. **Fakes against real adapters.** If the diff changes a fake in `timeshare-app/src/testing/`
    or a test depends on a fake, check that the fake behaves like the real adapter (partial lines,
    lock contention, process groups, errors). A fake that is kinder than the real adapter hides bugs.

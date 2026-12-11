@@ -37,7 +37,7 @@ const WAIT: Duration = Duration::from_secs(20);
 const RUN_WAIT: Duration = Duration::from_secs(60);
 
 /// A state dir, a git repo with the config, and a port range of its own (see
-/// [`Detached`]; dropping it force-stops `api` and checks that no server is left).
+/// [`Detached`]; dropping it force-stops every service with an instance and checks that no server is left).
 struct World {
     inner: Detached,
 }
@@ -53,8 +53,13 @@ impl std::ops::Deref for World {
 impl World {
     #[track_caller]
     fn new() -> TestResult<Self> {
+        Self::with_config(CONFIG)
+    }
+
+    #[track_caller]
+    fn with_config(config: &str) -> TestResult<Self> {
         Ok(Self {
-            inner: Detached::new(CONFIG, &["http.server"])?,
+            inner: Detached::new(config, &["http.server"])?,
         })
     }
 
@@ -206,6 +211,77 @@ fn child_pid(inst: &Instance) -> TestResult<u32> {
 #[track_caller]
 fn repo_path(world: &World) -> TestResult<PathBuf> {
     Ok(fs::canonicalize(world.repo.path())?)
+}
+
+/// Rewrites every envelope of `files` as a timeshare of state schema 1 wrote it.
+#[track_caller]
+fn make_schema_1(files: &[PathBuf]) -> TestResult {
+    for file in files {
+        let text = fs::read_to_string(file)?;
+        assert!(
+            text.contains("{\"schema\":2,"),
+            "{}: {text}",
+            file.display()
+        );
+        fs::write(file, text.replace("{\"schema\":2,", "{\"schema\":1,"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn up_works_on_a_state_dir_that_timeshare_of_schema_1_left_without_instances() -> TestResult {
+    let world = World::new()?;
+    world.ok("sess-ab12", &["up", "api"])?;
+    world.ok("sess-ab12", &["stop", "api"])?;
+    assert!(
+        try_wait_until(|| Ok(world.instances()?.is_empty()))?,
+        "the instance file is deleted"
+    );
+    // What is left: `seq`, `sessions/` and `events.jsonl`.
+    let root = world.state.path();
+    let mut files = vec![root.join("seq"), root.join("events.jsonl")];
+    for entry in fs::read_dir(root.join("sessions"))? {
+        files.push(entry?.path());
+    }
+    make_schema_1(&files)?;
+
+    world.ok("sess-ab12", &["up", "api"])?;
+
+    assert!(!world.api()?.state.is_stopped());
+    let seq: Value = serde_json::from_slice(&fs::read(root.join("seq"))?)?;
+    assert_eq!(seq["schema"], timeshare_infra::STATE_SCHEMA);
+    Ok(())
+}
+
+#[test]
+fn stop_of_a_running_instance_of_schema_1_writes_nothing_and_signals_its_supervisor() -> TestResult
+{
+    let world = World::new()?;
+    world.ok("sess-ab12", &["up", "api"])?;
+    let api = world.api()?;
+    let path = world
+        .state
+        .path()
+        .join(format!("instances/{}.json", api.id.0));
+    let current = fs::read_to_string(&path)?;
+    make_schema_1(std::slice::from_ref(&path))?;
+    let older = fs::read_to_string(&path)?;
+
+    // Its supervisor may be of schema 1 and could not read a request or a record of ours, so
+    // `stop` writes none and sends SIGTERM to the proven supervisor. A supervisor of schema 1
+    // then stops and deletes its record; this test has no such binary, and the supervisor of
+    // this binary cannot rewrite the record, so the instance runs on.
+    let out = world.run("sess-ab12", &["stop", "api"])?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        older,
+        "the record stays as it was"
+    );
+    assert!(!world.state.path().join("requests").exists());
+    // The cleanup of `World` stops the instance with this binary.
+    fs::write(&path, current)?;
+    Ok(())
 }
 
 #[test]
@@ -575,5 +651,678 @@ fn dev_run_starter_without_a_config_fails_the_run_with_exit_3() -> TestResult {
         ("config_error", 3)
     );
     assert!(failure.message.contains("timeshare.toml"), "{failure:?}");
+    Ok(())
+}
+
+const VARIANT_CONFIG: &str = r#"
+[variants.testdb]
+linger = "1s"
+
+[variants.testdb.services.api.env]
+DB_NAME = "testdb"
+"#;
+
+/// The environment of process `pid`, as `KEY=value` entries.
+#[track_caller]
+fn environment(pid: u32) -> TestResult<Vec<String>> {
+    let raw = fs::read(format!("/proc/{pid}/environ"))?;
+    Ok(raw
+        .split(|b| *b == 0)
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .collect())
+}
+
+#[test]
+fn up_with_a_variant_runs_beside_the_default_instance_and_ls_shows_it() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let json = |args: &[&str]| -> TestResult<Value> {
+        Ok(serde_json::from_str(&world.ok("sess-ab12", args)?)?)
+    };
+
+    let default = json(&["--json", "up", "api"])?;
+    let variant = json(&["--json", "up", "api", "--variant", "testdb"])?;
+
+    let (default, variant) = (
+        &default["data"]["services"][0],
+        &variant["data"]["services"][0],
+    );
+    assert_eq!(default["action"], "started");
+    assert_eq!(
+        variant["action"], "started",
+        "it never joins the default one"
+    );
+    assert!(default["variant"].is_null(), "{default}");
+    assert_eq!(variant["variant"], "testdb");
+    assert_ne!(default["instance"], variant["instance"]);
+    assert_ne!(default["port"], variant["port"]);
+    assert!(
+        variant["instance"]
+            .as_str()
+            .is_some_and(|id| id.ends_with(".0.testdb")),
+        "{variant}"
+    );
+
+    let mut all = world.instances()?;
+    all.sort_by_key(|i| i.key.variant.clone());
+    let [plain, in_testdb] = all.as_slice() else {
+        return Err(format!("two instances expected: {all:?}").into());
+    };
+    assert!(!environment(child_pid(plain)?)?.contains(&"DB_NAME=testdb".to_owned()));
+    assert!(environment(child_pid(in_testdb)?)?.contains(&"DB_NAME=testdb".to_owned()));
+
+    let listed = json(&["--json", "ls"])?;
+    let rows = listed["data"]["instances"].as_array().ok_or("no rows")?;
+    assert_eq!(rows.len(), 2, "{listed}");
+    assert!(rows.iter().any(|r| r["variant"].is_null()), "{listed}");
+    assert!(rows.iter().any(|r| r["variant"] == "testdb"), "{listed}");
+    let text = world.ok("sess-ab12", &["ls"])?;
+    assert_eq!(text.matches("variant testdb").count(), 1, "{text}");
+
+    let again = json(&["--json", "up", "api", "--variant", "testdb"])?;
+    assert_eq!(again["data"]["services"][0]["action"], "joined");
+    assert_eq!(
+        again["data"]["services"][0]["instance"],
+        variant["instance"]
+    );
+
+    world.ok("sess-ab12", &["leave", "--all"])?;
+    assert!(
+        try_wait_until(|| Ok(world.instances()?.is_empty()))?,
+        "both instances linger out"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_bad_or_unknown_variant_is_a_usage_error_and_starts_nothing() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+
+    let bad = world.run("sess-ab12", &["up", "api", "--variant", "a/b"])?;
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("variant name"));
+
+    let unknown = world.run("sess-ab12", &["up", "api", "--variant", "nope"])?;
+    assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("testdb"));
+
+    assert_eq!(world.instances()?, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn up_no_deps_without_a_name_is_a_usage_error() -> TestResult {
+    let world = World::new()?;
+
+    let out = world.run("sess-ab12", &["up", "--no-deps"])?;
+
+    assert_eq!(out.status.code(), Some(2), "{}", support::show(&out));
+    let shown = support::show(&out);
+    assert!(
+        shown.contains("--no-deps needs the name of a service"),
+        "{shown}"
+    );
+    assert!(!shown.contains("unexpected argument"), "{shown}");
+    assert_eq!(world.instances()?, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn up_start_order_for_an_unknown_service_is_a_usage_error() -> TestResult {
+    let world = World::new()?;
+
+    for (value, message) in [
+        ("nope=1", "which is not a service of this run"),
+        ("api", "a --start-order value is SERVICE=N"),
+    ] {
+        let out = world.run("sess-ab12", &["up", "api", "--start-order", value])?;
+        let shown = support::show(&out);
+        assert_eq!(out.status.code(), Some(2), "{shown}");
+        assert!(shown.contains("--start-order"), "{shown}");
+        assert!(shown.contains(message), "{shown}");
+        assert!(!shown.contains("unexpected argument"), "{shown}");
+    }
+    assert_eq!(world.instances()?, Vec::new());
+    Ok(())
+}
+
+const SECRET: &str = "s3cret-value";
+
+/// A world whose instances started by an agent linger for one second, so that `leave --all`
+/// ends them.
+#[track_caller]
+fn world_with_short_linger() -> TestResult<World> {
+    let world = World::new()?;
+    let dir = world.home.path().join(".config/timeshare");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("config.toml"),
+        "[defaults]\nagent_linger = \"1s\"\n",
+    )?;
+    Ok(world)
+}
+
+/// Leaves every claim of `sess-ab12` and waits until the instances linger out.
+#[track_caller]
+fn leave_and_wait(world: &World) -> TestResult {
+    world.ok("sess-ab12", &["leave", "--all"])?;
+    assert!(
+        try_wait_until(|| Ok(world.instances()?.is_empty()))?,
+        "the instances linger out"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_adhoc_variant_runs_with_the_env_and_no_text_shows_its_value() -> TestResult {
+    let world = world_with_short_linger()?;
+    let env = format!("LoadTest__Enabled={SECRET}");
+    let json = |args: &[&str]| -> TestResult<Value> {
+        Ok(serde_json::from_str(&world.ok("sess-ab12", args)?)?)
+    };
+
+    let started = json(&["--json", "up", "api", "--variant", "load", "--env", &env])?;
+
+    let api = &started["data"]["services"][0];
+    assert_eq!(api["action"], "started");
+    assert_eq!(api["variant"], "load");
+    let [inst] = world
+        .instances()?
+        .try_into()
+        .map_err(|_| "one instance expected")?;
+    assert!(environment(child_pid(&inst)?)?.contains(&env));
+    assert_eq!(
+        inst.env_overrides
+            .get("LoadTest__Enabled")
+            .map(String::as_str),
+        Some(SECRET)
+    );
+
+    let same = json(&["--json", "up", "api", "--variant", "load", "--env", &env])?;
+    assert_eq!(same["data"]["services"][0]["action"], "joined");
+    let none = json(&["--json", "up", "api", "--variant", "load"])?;
+    assert_eq!(none["data"]["services"][0]["action"], "joined");
+
+    for args in [
+        &["--json", "ls"][..],
+        &["ls"],
+        &["ls", "--context"],
+        &["--json", "ls", "--all-projects"],
+    ] {
+        let out = world.ok("sess-ab12", args)?;
+        assert!(out.contains("load"), "{args:?}: {out}");
+        assert!(!out.contains(SECRET), "{args:?}: {out}");
+    }
+    let listed = json(&["--json", "ls"])?;
+    assert!(
+        listed["data"]["instances"][0]
+            .get("env_overrides")
+            .is_none(),
+        "{listed}"
+    );
+    leave_and_wait(&world)
+}
+
+#[test]
+fn other_env_values_for_a_running_variant_are_a_mismatch_that_starts_nothing() -> TestResult {
+    let world = world_with_short_linger()?;
+    world.ok(
+        "sess-ab12",
+        &["up", "api", "--variant", "load", "--env", "A=1"],
+    )?;
+    let before = world.instances()?;
+
+    let other = format!("A={SECRET}");
+    let out = world.run(
+        "sess-cd34",
+        &["--json", "up", "api", "--variant", "load", "--env", &other],
+    )?;
+
+    assert_eq!(out.status.code(), Some(10), "{}", support::show(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let env: Value = serde_json::from_str(&text)?;
+    assert_eq!(env["code"], "mismatch");
+    assert_eq!(
+        env["error"]["message"],
+        "variant load of api runs with other --env values"
+    );
+    assert_eq!(
+        env["error"]["hint_commands"],
+        serde_json::json!([
+            "timeshare stop api --variant load",
+            "timeshare up api --variant <other-name> --env …"
+        ])
+    );
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
+    assert_eq!(world.instances()?, before);
+    leave_and_wait(&world)
+}
+
+/// The stored instance of `api` in `variant` (`None` is the default instance).
+#[track_caller]
+fn api_in(world: &World, variant: Option<&str>) -> TestResult<Instance> {
+    world
+        .instances()?
+        .into_iter()
+        .find(|i| i.key.variant.as_ref().map(|v| v.0.as_str()) == variant)
+        .ok_or_else(|| format!("no instance in variant {variant:?}").into())
+}
+
+fn note_of(inst: &Instance) -> Option<&str> {
+    inst.holders
+        .first()
+        .and_then(|c| c.note.as_ref())
+        .map(timeshare_domain::claim::Note::as_str)
+}
+
+#[test]
+fn restart_logs_note_and_leave_take_a_variant_and_stop_takes_it_too() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let json = |args: &[&str]| -> TestResult<Value> {
+        Ok(serde_json::from_str(&world.ok("sess-ab12", args)?)?)
+    };
+    world.ok("sess-ab12", &["up", "api"])?;
+    world.ok("sess-ab12", &["up", "api", "--variant", "testdb"])?;
+    let default_before = api_in(&world, None)?;
+    let variant_before = api_in(&world, Some("testdb"))?;
+
+    let restarted = json(&["--json", "restart", "api", "--variant", "testdb"])?;
+
+    let service = &restarted["data"];
+    assert_eq!(service["action"], "restarted", "{restarted}");
+    assert_eq!(service["variant"], "testdb", "{restarted}");
+    assert!(
+        service["instance"]
+            .as_str()
+            .is_some_and(|id| id.ends_with(".0.testdb")),
+        "{restarted}"
+    );
+    assert_ne!(
+        api_in(&world, Some("testdb"))?.child,
+        variant_before.child,
+        "the variant instance got a new child"
+    );
+    assert_eq!(
+        api_in(&world, None)?.child,
+        default_before.child,
+        "the default instance was not restarted"
+    );
+
+    let log = json(&["--json", "logs", "api", "--variant", "testdb"])?;
+    assert!(log["data"]["lines"].is_array(), "{log}");
+
+    world.ok(
+        "sess-ab12",
+        &["note", "api", "--variant", "testdb", "on testdb"],
+    )?;
+    assert_eq!(note_of(&api_in(&world, Some("testdb"))?), Some("on testdb"));
+    assert_eq!(note_of(&api_in(&world, None)?), None);
+
+    let left = json(&["--json", "leave", "api", "--variant", "testdb"])?;
+    let left = left["data"]["left"].as_array().ok_or("no left list")?;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(
+        left[0].as_str().is_some_and(|id| id.ends_with(".0.testdb")),
+        "{left:?}"
+    );
+    assert_eq!(api_in(&world, Some("testdb"))?.holders, []);
+    assert_eq!(api_in(&world, None)?.holders.len(), 1);
+
+    // The variant instance has no holder left: the stop asks its supervisor to stop it.
+    let stopped = json(&["--json", "stop", "api", "--variant", "testdb"])?;
+    assert!(
+        stopped["data"]["stopped"][0]
+            .as_str()
+            .is_some_and(|id| id.ends_with(".0.testdb")),
+        "{stopped}"
+    );
+    assert!(
+        try_wait_until(|| Ok(api_in(&world, Some("testdb")).is_err()))?,
+        "the variant instance is gone"
+    );
+    assert_eq!(api_in(&world, None)?.holders.len(), 1);
+    leave_and_wait(&world)
+}
+
+#[test]
+fn a_variant_that_no_instance_has_is_not_found_and_a_bad_one_is_a_usage_error() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    world.ok("sess-ab12", &["up", "api"])?;
+    let before = world.instances()?;
+
+    for args in [
+        &["restart", "api", "--variant", "testdb"][..],
+        &["logs", "api", "--variant", "testdb"],
+        &["stop", "api", "--variant", "testdb"],
+    ] {
+        let out = world.run("sess-ab12", args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(17),
+            "{args:?}: {}",
+            support::show(&out)
+        );
+    }
+    // Nothing of the service is held in that variant: leave has nothing to do.
+    let left = world.ok(
+        "sess-ab12",
+        &["--json", "leave", "api", "--variant", "testdb"],
+    )?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&left)?["data"]["left"],
+        serde_json::json!([])
+    );
+
+    for args in [
+        &["stop", "api", "--variant", "a/b"][..],
+        &["restart", "api", "--variant", "a/b"],
+        &["logs", "api", "--variant", "a/b"],
+        &["leave", "api", "--variant", "a/b"],
+        &["note", "api", "--variant", "a/b", "text"],
+        &["stop", "--linger", "--variant", "testdb"],
+        &["stop", "--every", "--variant", "testdb"],
+        &["leave", "--all", "--variant", "testdb"],
+    ] {
+        let out = world.run("sess-ab12", args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            support::show(&out)
+        );
+    }
+    assert_eq!(
+        world.instances()?,
+        before,
+        "no command touched the instance"
+    );
+    leave_and_wait(&world)
+}
+
+#[test]
+fn the_stop_command_of_the_env_mismatch_hint_stops_the_variant_instance() -> TestResult {
+    let world = world_with_short_linger()?;
+    world.ok(
+        "sess-ab12",
+        &["up", "api", "--variant", "load", "--env", "A=1"],
+    )?;
+    let default = world.ok("sess-ab12", &["up", "api"])?;
+    drop(default);
+    let out = world.run(
+        "sess-cd34",
+        &["--json", "up", "api", "--variant", "load", "--env", "A=2"],
+    )?;
+    assert_eq!(out.status.code(), Some(10), "{}", support::show(&out));
+    let env: Value = serde_json::from_slice(&out.stdout)?;
+    let hint = env["error"]["hint_commands"][0]
+        .as_str()
+        .ok_or("no hint command")?;
+    let words: Vec<&str> = hint.split_whitespace().collect();
+    assert_eq!(&words[..1], ["timeshare"], "{hint}");
+
+    let stopped = world.run("sess-ab12", &words[1..])?;
+
+    assert_eq!(
+        stopped.status.code(),
+        Some(0),
+        "{}",
+        support::show(&stopped)
+    );
+    assert!(
+        try_wait_until(|| Ok(api_in(&world, Some("load")).is_err()))?,
+        "the hint command stopped the variant instance"
+    );
+    assert_eq!(world.instances()?.len(), 1, "the default instance runs on");
+    leave_and_wait(&world)
+}
+
+#[test]
+fn a_bad_env_is_a_usage_error_that_does_not_repeat_the_value() -> TestResult {
+    let world = World::new()?;
+    let cases: [(&[&str], &str); 3] = [
+        (&["up", "api", "--env", "A=s3cret-value"], "--variant"),
+        (
+            &[
+                "up",
+                "api",
+                "--variant",
+                "v",
+                "--env",
+                "NOEQUALS-s3cret-value",
+            ],
+            "KEY=VALUE",
+        ),
+        (
+            &["up", "api", "--variant", "v", "--env", "1A=s3cret-value"],
+            "KEY=VALUE",
+        ),
+    ];
+    for (args, wants) in cases {
+        let out = world.run("sess-ab12", args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            support::show(&out)
+        );
+        let shown = support::show(&out);
+        assert!(shown.contains(wants), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+    assert_eq!(world.instances()?, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn up_help_says_env_is_stored_in_the_state_directory_and_not_for_secrets() -> TestResult {
+    let world = World::new()?;
+
+    let out = world.run("sess-ab12", &["up", "--help"])?;
+
+    let help = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("--env <KEY=VALUE>"), "{help}");
+    assert!(help.contains("state directory"), "{help}");
+    assert!(help.contains("not for secrets"), "{help}");
+    Ok(())
+}
+
+/// The `[services.NAME]` table of a service whose `cmd` appends `start NAME <unix-ms>` to
+/// `file`, waits (`pause` is a shell command), then either becomes ready (appends `ready NAME <unix-ms>`
+/// and serves HTTP) or, when `fails`, exits 1.
+fn ordered_service(name: &str, file: &Path, order: u16, pause: &str, fails: bool) -> String {
+    let stamp = |word: &str| {
+        format!(
+            r#"echo "{word} {name} $(date +%s%3N)" >> {}"#,
+            file.display()
+        )
+    };
+    let end = if fails {
+        "exit 1".to_owned()
+    } else {
+        format!(
+            r#"{}; exec python3 -I -m http.server "$1" --bind 127.0.0.1"#,
+            stamp("ready")
+        )
+    };
+    let script = format!("{}; {pause}; {end}", stamp("start"));
+    format!(
+        "\n[services.{name}]\nruntime = \"command\"\ncmd = [\"sh\", \"-c\", '{script}', \"http.server\", \"{{port}}\"]\nready = {{ http = \"/\" }}\nstart_order = {order}\nlinger = \"1s\"\n"
+    )
+}
+
+/// The words of the lines of `file`: `(start | ready, service)`, in file order.
+#[track_caller]
+fn order_lines(file: &Path) -> TestResult<Vec<(String, String)>> {
+    let mut lines = Vec::new();
+    for line in fs::read_to_string(file)?.lines() {
+        let mut words = line.split(' ');
+        let (Some(kind), Some(service), Some(at)) = (words.next(), words.next(), words.next())
+        else {
+            return Err(format!("a bad line: {line}").into());
+        };
+        at.parse::<u64>()?;
+        lines.push((kind.to_owned(), service.to_owned()));
+    }
+    Ok(lines)
+}
+
+#[track_caller]
+fn position(lines: &[(String, String)], kind: &str, service: &str) -> TestResult<usize> {
+    Ok(lines
+        .iter()
+        .position(|(k, s)| k == kind && s == service)
+        .ok_or_else(|| format!("no `{kind} {service}` line in {lines:?}"))?)
+}
+
+/// The pause of a service: `sleep` for `Some(seconds)`, else wait until the file `go` of
+/// `dir` exists.
+fn pause_of(delay: Option<u32>, dir: &Path) -> String {
+    match delay {
+        Some(seconds) => format!("sleep {seconds}"),
+        None => format!(
+            "until [ -e {} ]; do sleep 0.1; done",
+            dir.join("go").display()
+        ),
+    }
+}
+
+/// A world with `api` (order 1) and `worker` (order 2) that write their lines to the file
+/// that is returned next to the dir that holds it (and holds the `go` file).
+#[track_caller]
+fn ordered_world(delay: Option<u32>, api_fails: bool) -> TestResult<(TempDir, PathBuf, World)> {
+    let dir = TempDir::new()?;
+    let file = dir.path().join("order");
+    let pause = pause_of(delay, dir.path());
+    let config = format!(
+        "name = \"demo\"\n{}{}",
+        ordered_service("api", &file, 1, &pause, api_fails),
+        ordered_service("worker", &file, 2, &pause, false)
+    );
+    let world = World::with_config(&config)?;
+    Ok((dir, file, world))
+}
+
+#[track_caller]
+fn json_ls(world: &World) -> TestResult<Value> {
+    Ok(serde_json::from_str(
+        &world.ok("sess-ab12", &["--json", "ls"])?,
+    )?)
+}
+
+/// The `ls --json` line of `service`, when it has an instance.
+fn line_of(ls: &Value, service: &str) -> Option<Value> {
+    ls["data"]["instances"]
+        .as_array()?
+        .iter()
+        .find(|i| i["service"] == service)
+        .cloned()
+}
+
+#[test]
+fn the_second_service_starts_after_the_first_is_ready() -> TestResult {
+    let (_dir, file, world) = ordered_world(Some(2), false)?;
+
+    world.ok("sess-ab12", &["up", "api", "worker"])?;
+
+    let lines = order_lines(&file)?;
+    assert!(
+        position(&lines, "ready", "api")? < position(&lines, "start", "worker")?,
+        "{lines:?}"
+    );
+    let ls = json_ls(&world)?;
+    for service in ["api", "worker"] {
+        let line = line_of(&ls, service).ok_or("an instance")?;
+        assert_eq!(line["state"], "ready", "{ls}");
+        assert!(line.get("waiting_for").is_none(), "{ls}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_up_waits_for_the_first() -> TestResult {
+    let (dir, file, world) = ordered_world(None, false)?;
+    let first = world
+        .start("sess-ab12", &["up", "api"])
+        .ok_or("the first up did not start")?;
+    assert!(
+        wait_until(|| !world.stored().is_empty()),
+        "the api instance is committed"
+    );
+
+    let second = world
+        .start("sess-cd34", &["up", "worker"])
+        .ok_or("the second up did not start")?;
+
+    let mut waiting = None;
+    assert!(
+        try_wait_until(|| {
+            let ls = json_ls(&world)?;
+            waiting = line_of(&ls, "worker");
+            Ok(waiting.is_some())
+        })?,
+        "worker has an instance"
+    );
+    let waiting = waiting.ok_or("a worker line")?;
+    assert_eq!(waiting["waiting_for"], serde_json::json!(["api"]));
+    assert_eq!(waiting["state"], "starting");
+    // The api waits for this file, so worker was held for as long as the test wished.
+    fs::write(dir.path().join("go"), "")?;
+    for started in [&first, &second] {
+        let out = finish(started).ok_or("an up did not finish")?;
+        assert_eq!(out.status.code(), Some(0), "{}", support::show(&out));
+    }
+
+    let lines = order_lines(&file)?;
+    assert!(
+        position(&lines, "ready", "api")? < position(&lines, "start", "worker")?,
+        "{lines:?}"
+    );
+    assert_eq!(
+        line_of(&json_ls(&world)?, "worker").ok_or("a worker line")?["state"],
+        "ready"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_first_service_does_not_block_the_second() -> TestResult {
+    let (_dir, file, world) = ordered_world(Some(1), true)?;
+
+    let out = world.run("sess-ab12", &["up", "api", "worker"])?;
+
+    assert_eq!(out.status.code(), Some(14), "{}", support::show(&out));
+    let lines = order_lines(&file)?;
+    position(&lines, "start", "worker")?;
+    position(&lines, "ready", "worker")?;
+    assert!(
+        !lines.iter().any(|(k, s)| k == "ready" && s == "api"),
+        "{lines:?}"
+    );
+    let log = world.ok("sess-ab12", &["logs", "worker"])?;
+    assert!(
+        log.contains("started after api failed to become ready"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn no_deps_starts_alone_with_the_null_address() -> TestResult {
+    let config = format!(
+        "{CONFIG}\n[services.web]\nruntime = \"command\"\ncmd = [\"sh\", \"-c\", 'echo \"api=$2\"; exec python3 -I -m http.server \"$1\" --bind 127.0.0.1', \"http.server\", \"{{port}}\", \"{{services.api.url}}\"]\ndepends_on = [\"api\"]\nready = {{ http = \"/\" }}\nlinger = \"1s\"\n"
+    );
+    let world = World::with_config(&config)?;
+
+    world.ok("sess-ab12", &["up", "web", "--no-deps"])?;
+
+    let log = world.ok("sess-ab12", &["logs", "web"])?;
+    assert!(log.contains("api=http://localhost:1"), "{log}");
+    let ls = json_ls(&world)?;
+    assert!(line_of(&ls, "api").is_none(), "{ls}");
+    let web = line_of(&ls, "web").ok_or("a web line")?;
+    assert_eq!(web["without"], serde_json::json!(["api"]));
     Ok(())
 }

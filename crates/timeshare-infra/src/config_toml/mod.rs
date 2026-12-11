@@ -1,6 +1,7 @@
 //! Loads `timeshare.toml` (and `timeshare.local.toml` on top) into a `ProjectConfig`.
 
 mod checks;
+mod guard_facts;
 mod node;
 mod source;
 mod validate;
@@ -10,13 +11,14 @@ pub use source::CONFIG_FILE;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use timeshare_app::config::ProjectConfig;
-use timeshare_app::ports::config::{ConfigError, ConfigLoader, LoadedConfig};
+use timeshare_app::ports::config::{ConfigError, ConfigLoader, GuardConfig, LoadedConfig};
 use timeshare_app::ports::git::{CheckoutInfo, GitError, GitInfo};
 use timeshare_app::runtime::RuntimeRegistry;
 
 #[cfg(test)]
 pub(crate) use validate::{
     CAPABILITY_KEYS, COMMON_SERVICE_KEYS, PROFILE_KEYS, READY_KEYS, TOGGLE_KEYS, TOP_KEYS,
+    VARIANT_KEYS, VARIANT_SERVICE_KEYS,
 };
 
 type Res<T> = Result<T, ConfigError>;
@@ -105,11 +107,17 @@ impl ConfigLoader for TomlConfigLoader {
         &self,
         cwd: &Path,
         registry: &RuntimeRegistry,
-    ) -> Result<Option<ProjectConfig>, ConfigError> {
+    ) -> Result<Option<GuardConfig>, ConfigError> {
         let cwd = canonical(cwd);
         let stop_at = self.git.root(&cwd).map_err(|e| git_failed(&e))?;
         walk_up(&cwd, stop_at.as_deref())
-            .map(|root| parse(&root, registry))
+            .map(|root| {
+                let config = parse(&root, registry)?;
+                Ok(GuardConfig {
+                    facts: guard_facts::guard_facts(&config, registry),
+                    config,
+                })
+            })
             .transpose()
     }
 }

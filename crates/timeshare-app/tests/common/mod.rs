@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use timeshare_app::config::{CapabilityConfig, Profile, ProjectConfig, ServiceConfig};
+use timeshare_app::config::{
+    CapabilityConfig, Profile, ProjectConfig, ServiceConfig, Variant, VariantService,
+};
 use timeshare_app::ports::config::LoadedConfig;
 use timeshare_app::ports::git::CheckoutInfo;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind};
@@ -19,7 +21,7 @@ use timeshare_domain::capability::{CapabilityDecl, Grant};
 use timeshare_domain::claim::Claim;
 use timeshare_domain::fingerprint::Fingerprint;
 use timeshare_domain::ids::{
-    CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName, SessionId,
+    CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName, SessionId, VariantName,
 };
 use timeshare_domain::instance::{Instance, InstanceEvent, ReadinessOutcome};
 use timeshare_domain::process::ProcessIdentity;
@@ -80,6 +82,7 @@ pub(crate) fn world(services: &[ServiceConfig], caps: &[(&str, u32)]) -> World {
                 .map(|s| (s.name.clone(), s.clone()))
                 .collect(),
             profiles: BTreeMap::new(),
+            variants: BTreeMap::new(),
         };
         let checkout = CheckoutInfo {
             root: root.into(),
@@ -133,8 +136,29 @@ fn running_in(
     checkout: &str,
     pid: u32,
 ) -> TestResult<Instance> {
-    let now = world.deps().clock.now();
     let key = InstanceKey::new(project, ServiceName(service.into()), checkout.into(), 0);
+    running_key(world, key, pid)
+}
+
+/// Like [`running`], in the variant `variant` of the service.
+#[track_caller]
+pub(crate) fn running_variant(
+    world: &World,
+    service: &str,
+    checkout: &str,
+    pid: u32,
+    variant: &str,
+) -> TestResult<Instance> {
+    let key = InstanceKey::new(project(), ServiceName(service.into()), checkout.into(), 0)
+        .in_variant(Some(VariantName(variant.into())));
+    running_key(world, key, pid)
+}
+
+#[track_caller]
+fn running_key(world: &World, key: InstanceKey, pid: u32) -> TestResult<Instance> {
+    let checkout = key.checkout.to_string_lossy().into_owned();
+    let checkout = checkout.as_str();
+    let now = world.deps().clock.now();
     world.processes().add_live(identity(pid));
     world.processes().add_live(identity(pid + 1));
     world.processes().add_group(pid + 1);
@@ -186,6 +210,10 @@ pub(crate) fn req(cwd: &str, services: &[&str], mode: Mode) -> UpRequest {
         shared_deps: false,
         take: Take::default(),
         note: None,
+        variant: None,
+        env: BTreeMap::new(),
+        start_order: BTreeMap::new(),
+        no_deps: false,
         hint: CallerHint::default(),
     }
 }
@@ -265,6 +293,36 @@ pub(crate) fn with_profile(
             Profile {
                 services: services.iter().map(|s| name(s)).collect(),
                 mode,
+            },
+        );
+        world.config().set(root, loaded);
+    }
+    Ok(())
+}
+
+/// Declares variant `variant` in both checkouts' configs. `services` are the settings of the
+/// variant for each service it changes.
+#[track_caller]
+pub(crate) fn with_variant(
+    world: &World,
+    variant: &str,
+    linger: Option<Duration>,
+    services: &[(&str, VariantService)],
+) -> TestResult {
+    let deps = world.deps();
+    for root in [MAIN, WT] {
+        let mut loaded = deps
+            .config
+            .load(Path::new(root), &deps.runtimes)?
+            .ok_or("no config for the checkout")?;
+        loaded.config.variants.insert(
+            VariantName(variant.into()),
+            Variant {
+                linger,
+                services: services
+                    .iter()
+                    .map(|(service, settings)| (name(service), settings.clone()))
+                    .collect(),
             },
         );
         world.config().set(root, loaded);

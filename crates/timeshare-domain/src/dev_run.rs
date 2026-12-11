@@ -35,6 +35,10 @@ pub enum DevRunStep {
     Planned {
         waits_for: Vec<ServiceName>,
     },
+    /// Committed and held: the service waits for these services to build.
+    Waiting {
+        waits_for: Vec<ServiceName>,
+    },
     Committed {
         instance: InstanceId,
         url: String,

@@ -17,7 +17,7 @@ use timeshare_app::usecases::project_view::{
     HolderRow, InstanceRow, ProjectView, Relation, RunRow, RunState, WorktreeRow,
 };
 use timeshare_domain::dev_run::{DevRunEnd, DevRunFailure, DevRunLine, DevRunStep};
-use timeshare_domain::ids::{InstanceId, InstanceKey, ProjectId, ServiceName};
+use timeshare_domain::ids::{InstanceId, InstanceKey, ProjectId, ServiceName, VariantName};
 use timeshare_domain::instance::{InstanceState, ReadinessOutcome};
 use timeshare_domain::resolution::{MismatchEntry, MismatchReport};
 use timeshare_domain::session::{HolderKind, Liveness};
@@ -77,6 +77,24 @@ pub(super) fn row_at(
         uptime: Duration::ZERO,
         linger_left: None,
     }
+}
+
+/// The row of a service in the variant `variant`: never primary.
+pub(super) fn row_in_variant(
+    service: &str,
+    checkout: &str,
+    variant: &str,
+    relation: Relation,
+    state: InstanceState,
+) -> InstanceRow {
+    let mut row = row_at(service, checkout, 0, relation, state);
+    row.instance.key = row
+        .instance
+        .key
+        .in_variant(Some(VariantName(variant.into())));
+    row.instance.id = row.instance.key.id();
+    row.instance.is_primary = false;
+    row
 }
 
 pub(super) fn ready(service: &str, checkout: &str, relation: Relation) -> InstanceRow {
@@ -178,6 +196,8 @@ pub(super) fn unresolved_end(service: &str, notes: usize) -> DevRunEnd {
             }],
         }],
         requested: vec![svc(service)],
+        variant: None,
+        with_env: false,
     })
 }
 
@@ -187,6 +207,7 @@ pub(super) fn readiness_end(service: &str, tail: usize) -> DevRunEnd {
         service: svc(service),
         outcome: ReadinessOutcome::TimedOut,
         log_tail: (0..tail).map(|i| format!("tail {i}")).collect(),
+        released: Vec::new(),
     })
 }
 

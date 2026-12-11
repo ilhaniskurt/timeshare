@@ -40,7 +40,7 @@ Tests first (AGENTS.md TDD order): a use-case test against fakes, then a cli tes
      that thread (`output::write_stdout` and `write_stderr` assert it in debug builds). Drop the
      area before a prompt, before the summary and before an error. The summary goes to stdout and
      the area goes to stderr. Never hide the cursor or use raw mode.
-4. **Schema policy.** `schema_policy` in `compose.rs` refuses state files of another schema for
+4. **Schema policy.** `schema_policy` in `compose.rs` refuses state files of a schema above ours for
    every command, also a new one. Change it only if the command must run during an upgrade (like
    `doctor` and `update`).
 5. **tokio.** Not allowed outside the four edges (MCP server, `__supervise`, the `view` viewer in `view/edge.rs`, `release.rs`).
@@ -51,6 +51,10 @@ Tests first (AGENTS.md TDD order): a use-case test against fakes, then a cli tes
 6. In `crates/timeshare-cli/src/mcp.rs`: a `<Name>Params` struct (schemars) and a method in
    `impl TimeshareMcp` that calls the same use case. Not every command is a tool (for example
    `setup`, `update`, `dev` and `view` are not). Update `INSTRUCTIONS` if the tool changes how agents work.
+   Each `#[tool(...)]` has `annotations(read_only_hint, destructive_hint, idempotent_hint, open_world_hint)`:
+   `ls`, `logs` and `doctor` are read-only; every other tool is not and has `destructive_hint = false`
+   and `open_world_hint = false`; only `up` and `hold` are idempotent. The test `every_tool_has_annotations`
+   pins the table, so a new tool must be added there.
 7. Test it in `crates/timeshare-cli/tests/mcp.rs`.
 
 ## Docs and plugin (these were missed before)

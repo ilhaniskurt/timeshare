@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use timeshare_app::config::ServiceConfig;
 use timeshare_app::runtime::{
-    ChildStdin, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError, StopSignal,
+    ChildStdin, GuardFacts, LaunchPlan, ReadyCheck, ReadySpec, RuntimeAdapter, RuntimeError,
+    StopSignal,
 };
 use timeshare_domain::fingerprint::ReloadMode;
-use timeshare_domain::guard::{LaunchSignature, TokenPattern};
+use timeshare_domain::guard::{GuardShape, LaunchSignature, TokenPattern};
 
 /// Runs `cmd` as given.
 pub(crate) struct CommandRuntime;
@@ -71,7 +72,12 @@ impl RuntimeAdapter for CommandRuntime {
         })
     }
 
-    fn launch_signatures(&self, svc: &ServiceConfig, root: &Path) -> Vec<LaunchSignature> {
+    fn launch_signatures(
+        &self,
+        svc: &ServiceConfig,
+        root: &Path,
+        _: &GuardFacts,
+    ) -> Vec<LaunchSignature> {
         let Ok(parsed) = parse(svc, root) else {
             return Vec::new();
         };
@@ -92,6 +98,8 @@ impl RuntimeAdapter for CommandRuntime {
             target_files: Vec::new(),
             target_extensions: Vec::new(),
             excluded_words: Vec::new(),
+            no_arguments: false,
+            shape: GuardShape::Direct,
         }]
     }
 
@@ -158,7 +166,9 @@ mod tests {
                 "{cwd}"
             );
             assert!(
-                CommandRuntime.launch_signatures(&svc, root()).is_empty(),
+                CommandRuntime
+                    .launch_signatures(&svc, root(), &GuardFacts::default())
+                    .is_empty(),
                 "{cwd}"
             );
         }
@@ -223,7 +233,7 @@ mod tests {
             "cmd": ["node", "server.js", "--port", "{port}", "--verbose"],
             "cwd": "web",
         }));
-        let sigs = CommandRuntime.launch_signatures(&svc, root());
+        let sigs = CommandRuntime.launch_signatures(&svc, root(), &GuardFacts::default());
         assert_eq!(
             sigs,
             vec![LaunchSignature {
@@ -237,6 +247,8 @@ mod tests {
                 target_files: vec![],
                 target_extensions: vec![],
                 excluded_words: vec![],
+                no_arguments: false,
+                shape: GuardShape::Direct,
             }]
         );
     }
@@ -245,7 +257,7 @@ mod tests {
     fn command_signature_is_empty_when_cmd_starts_with_template() {
         let svc = svc(json!({"cmd": ["{port}"]}));
         assert_eq!(
-            CommandRuntime.launch_signatures(&svc, root()),
+            CommandRuntime.launch_signatures(&svc, root(), &GuardFacts::default()),
             Vec::<LaunchSignature>::new()
         );
     }
@@ -254,7 +266,7 @@ mod tests {
     fn command_signature_needs_two_tokens_before_the_template() {
         let one = svc(json!({"cmd": ["python", "{x}"]}));
         assert_eq!(
-            CommandRuntime.launch_signatures(&one, root()),
+            CommandRuntime.launch_signatures(&one, root(), &GuardFacts::default()),
             Vec::<LaunchSignature>::new()
         );
     }

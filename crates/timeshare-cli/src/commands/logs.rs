@@ -1,6 +1,7 @@
 //! `timeshare logs <service> [-n N] [-f] [--raw]`.
 
 use super::Ctx;
+use crate::args::VariantArg;
 use crate::output::{Done, write_stdout};
 use serde::Serialize;
 use std::io::ErrorKind;
@@ -19,11 +20,24 @@ pub(crate) struct LogsView {
     lines: Vec<String>,
 }
 
-pub(crate) fn run(ctx: &Ctx, service: &str, lines: usize, follow: bool, raw: bool) -> Done {
+/// How `logs` prints: the last `lines`, with `follow` until interrupted, `raw` with escapes.
+pub(crate) struct Print {
+    pub lines: usize,
+    pub follow: bool,
+    pub raw: bool,
+}
+
+pub(crate) fn run(ctx: &Ctx, service: &str, print: &Print, variant: &VariantArg) -> Done {
+    let Print { lines, follow, raw } = *print;
+    let variant = match variant.name() {
+        Ok(variant) => variant,
+        Err(e) => return ctx.emit_error(e),
+    };
     let req = LogsRequest {
         cwd: ctx.cwd.clone(),
         hint: ctx.hint.clone(),
         service: ServiceName(service.to_owned()),
+        variant,
         lines,
         raw,
     };
@@ -34,7 +48,14 @@ pub(crate) fn run(ctx: &Ctx, service: &str, lines: usize, follow: bool, raw: boo
         let err = AppError::Usage("--follow cannot be combined with --json".into());
         return ctx.emit_error(err);
     }
-    let start = log_target(&ctx.deps, &ctx.cwd, &ctx.hint, &req.service).and_then(|id| {
+    let start = log_target(
+        &ctx.deps,
+        &ctx.cwd,
+        &ctx.hint,
+        &req.service,
+        req.variant.as_ref(),
+    )
+    .and_then(|id| {
         let follower = TailLog::from_end(&ctx.deps, &id)?;
         let tail = tail_of(&ctx.deps, &id, lines, raw)?;
         Ok((follower, tail))

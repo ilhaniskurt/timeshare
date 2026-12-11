@@ -70,13 +70,21 @@ fn envelope_of(data: &Value, err: Option<&AppError>) -> (Value, Done) {
             "data": data,
             "error": null,
         }),
-        Some(e) => failure_envelope(
-            data,
-            e.code(),
-            e.exit_code(),
-            &e.to_string(),
-            &e.hint_commands(),
-        ),
+        Some(e) => {
+            let mut env = failure_envelope(
+                data,
+                e.code(),
+                e.exit_code(),
+                &e.to_string(),
+                &e.hint_commands(),
+            );
+            if let AppError::Readiness { released, .. } = e
+                && !released.is_empty()
+            {
+                env["error"]["released"] = json!(released);
+            }
+            env
+        }
     };
     (env, Done::of(err))
 }
@@ -275,6 +283,34 @@ mod tests {
         assert_eq!(env["exit_code"], 18);
         assert_eq!(env["code"], "busy");
         assert_eq!(env["error"]["message"], "wait");
+    }
+
+    #[test]
+    fn a_readiness_error_lists_what_it_released() {
+        use timeshare_app::error::Released;
+        use timeshare_domain::ids::{InstanceId, ServiceName};
+        use timeshare_domain::instance::ReadinessOutcome;
+        use timeshare_domain::time::Timestamp;
+        let failed = |released| AppError::Readiness {
+            service: ServiceName("web".into()),
+            outcome: ReadinessOutcome::TimedOut,
+            log_tail: Vec::new(),
+            released,
+        };
+        let released = vec![Released {
+            service: ServiceName("api".into()),
+            instance: InstanceId("demo.api.0".into()),
+            stops_at: Some(Timestamp(5)),
+            failed: true,
+        }];
+
+        let (env, _) = envelope::<()>(&Err(failed(released)));
+        assert_eq!(
+            env["error"]["released"],
+            json!([{"service": "api", "instance": "demo.api.0", "stops_at": 5}])
+        );
+        let (env, _) = envelope::<()>(&Err(failed(Vec::new())));
+        assert_eq!(env["error"].get("released"), None);
     }
 
     #[test]

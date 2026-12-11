@@ -8,14 +8,15 @@ use super::{
     warn_rows,
 };
 use crate::commands::ls::{ForeignLine, InstanceLine, ListView, time_left};
-use crate::term::Line;
 use crate::term::block::{Block, INDENT};
 use crate::term::look::Look;
 use crate::term::table::{ALWAYS, Column, fit, home_path, state_dot, state_word_line};
+use crate::term::{Line, Tone};
 use std::path::Path;
 use timeshare_app::ports::port_probe::ListenerInfo;
 use timeshare_app::usecases::list::foreign_listener_text;
 use timeshare_domain::ids::ProjectId;
+use timeshare_domain::start_order::{name_without, waiting_word};
 
 /// The columns that give way in a narrow terminal, the lowest number first.
 const KEEP_CHECKOUT: u8 = 1;
@@ -166,7 +167,7 @@ impl Layout {
         }
         let mut texts = Vec::new();
         if !self.has("STATE") {
-            texts.push(i.state.to_owned());
+            texts.push(waiting_word(i.state, &i.waiting_for));
         }
         if self.has("HELD BY") {
             texts.extend(holder_details(i.holders.get(..NAMED).unwrap_or(&i.holders)));
@@ -200,8 +201,8 @@ fn columns(instances: &[&InstanceLine], with_url: bool) -> Vec<Column> {
         instances.iter().map(|i| cell(i)).collect()
     };
     let mut columns = vec![
-        Column::new("SERVICE", ALWAYS, each(&|i| bold(&i.service))),
-        Column::new("STATE", KEEP_STATE, each(&|i| state_word_line(i.state)))
+        Column::new("SERVICE", ALWAYS, each(&|i| service_name(i))),
+        Column::new("STATE", KEEP_STATE, each(&|i| state_cell(i)))
             .compact("", each(&|i| state_dot(i.state))),
     ];
     if with_url {
@@ -226,11 +227,36 @@ fn columns(instances: &[&InstanceLine], with_url: bool) -> Vec<Column> {
     columns
 }
 
-/// The worktree branch, or the path of the checkout with the home directory as `~`.
+/// The service in bold, and `(without api)` after it, dim.
+fn service_name(i: &InstanceLine) -> Line {
+    let name = bold(&i.service);
+    let with = name_without(&i.service, &i.without);
+    match with.strip_prefix(i.service.as_str()) {
+        Some(rest) if !rest.is_empty() => name.text(Tone::Dim, rest),
+        _ => name,
+    }
+}
+
+/// `● starting`, and `(waiting for api)` after it, dim, for a held instance.
+fn state_cell(i: &InstanceLine) -> Line {
+    let word = state_word_line(i.state);
+    let with = waiting_word(i.state, &i.waiting_for);
+    match with.strip_prefix(i.state) {
+        Some(rest) if !rest.is_empty() => word.text(Tone::Dim, rest),
+        _ => word,
+    }
+}
+
+/// The worktree branch, or the path of the checkout with the home directory as `~`, and
+/// `variant NAME` after it for an instance in a variant.
 fn place(i: &InstanceLine) -> String {
-    match (&i.branch, i.worktree) {
+    let place = match (&i.branch, i.worktree) {
         (Some(branch), true) => format!("worktree {branch}"),
         _ => home_path(Path::new(&i.checkout)),
+    };
+    match &i.variant {
+        Some(variant) => format!("{place}  variant {variant}"),
+        None => place,
     }
 }
 

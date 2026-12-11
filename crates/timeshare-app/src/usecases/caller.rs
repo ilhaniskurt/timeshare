@@ -9,7 +9,7 @@ use crate::usecases::up_plan::project_of;
 use std::path::Path;
 use timeshare_domain::claim::{Claim, Note};
 use timeshare_domain::event::{EventKind, NewEvent};
-use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName};
+use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName, VariantName};
 use timeshare_domain::instance::{Instance, StopReason};
 use timeshare_domain::session::{Activity, Session, SessionKey};
 use timeshare_domain::telemetry::Fact;
@@ -52,6 +52,7 @@ pub(crate) fn update_session(
         last_command_at: now,
         cwd: None,
         work_dir: None,
+        called_up: false,
     });
     rename(&mut session, caller);
     f(&mut session);
@@ -186,27 +187,45 @@ pub(crate) fn record_left(deps: &Deps, inst: &Instance, claim: &Claim, now: Time
     deps.record_at(&inst.key.project, &[fact], now);
 }
 
-/// The instance of `service` (not Stopped) that a command acts on: the one the caller
-/// holds (this checkout's first), else this checkout's ordinal 0. A caller with no `key`
-/// holds nothing.
+/// `web` or `web in variant testdb`, for a message about an instance that is missing.
+pub(crate) fn named(service: &ServiceName, variant: Option<&VariantName>) -> String {
+    match variant {
+        Some(v) => format!("{} in variant {}", service.0, v.0),
+        None => service.0.clone(),
+    }
+}
+
+/// The instance of `service` (not Stopped) that a command acts on. With `variant`, only
+/// an instance in that variant; without it, any instance of the service, the default
+/// one before an instance in a variant. The order is: the one the caller holds in this
+/// checkout, the one the caller holds, this checkout's ordinal 0 in the variant asked for
+/// (no variant without the flag). A caller with no `key` holds nothing.
 pub(crate) fn pick_instance<'a>(
     instances: &'a [Instance],
     service: &ServiceName,
     checkout: &Path,
     key: Option<&SessionKey>,
+    variant: Option<&VariantName>,
 ) -> Option<&'a Instance> {
-    let candidates: Vec<&Instance> = instances
+    let mut candidates: Vec<&Instance> = instances
         .iter()
         .filter(|i| i.key.service == *service)
         .filter(|i| !i.state.is_stopped())
+        .filter(|i| variant.is_none_or(|v| i.key.variant.as_ref() == Some(v)))
         .collect();
+    // The sort is stable: the default instance first, whatever order the store returns.
+    candidates.sort_by_key(|i| i.key.variant.is_some());
     let held = |i: &&&Instance| key.is_some_and(|k| i.held_by(k));
     let here = |i: &&&Instance| i.key.checkout == checkout;
     candidates
         .iter()
         .find(|i| held(i) && here(i))
         .or_else(|| candidates.iter().find(held))
-        .or_else(|| candidates.iter().find(|i| here(i) && i.key.ordinal == 0))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|i| here(i) && i.key.ordinal == 0 && i.key.variant.as_ref() == variant)
+        })
         .copied()
 }
 
@@ -261,6 +280,8 @@ mod tests {
     use crate::testing::{FakeSessions, TestResult, World};
     use std::sync::mpsc;
     use std::time::Duration;
+    use timeshare_domain::claim::Claim;
+    use timeshare_domain::ids::{InstanceKey, SessionId, VariantName};
 
     /// An update that reports on `inside` when it is in flight, then takes 100 ms.
     fn slow_update(deps: &Deps, caller: &CallerIdentity, inside: &mpsc::Sender<()>) -> TestResult {
@@ -296,5 +317,135 @@ mod tests {
         assert_eq!(session.hold_until, Some(Timestamp(900)));
         assert_eq!(session.last_command_at, Timestamp(5));
         Ok(())
+    }
+
+    fn key_in(checkout: &str, variant: Option<&str>) -> InstanceKey {
+        InstanceKey::new(
+            ProjectId("demo-1".into()),
+            ServiceName("web".into()),
+            checkout.into(),
+            0,
+        )
+        .in_variant(variant.map(|v| VariantName(v.into())))
+    }
+
+    fn held(mut inst: Instance, session: &SessionKey) -> Instance {
+        inst.holders.push(Claim {
+            session: session.clone(),
+            since: Timestamp(1),
+            note: None,
+            mismatch: None,
+            event_cursor: 0,
+            rss_at_join: None,
+        });
+        inst
+    }
+
+    fn at(checkout: &str, variant: Option<&str>) -> Instance {
+        crate::testing::instance(key_in(checkout, variant), Timestamp(1))
+    }
+
+    fn me() -> SessionKey {
+        SessionKey::Id(SessionId("me".into()))
+    }
+
+    fn picked<'a>(
+        instances: &'a [Instance],
+        checkout: &str,
+        variant: Option<&str>,
+    ) -> Option<&'a Instance> {
+        let variant = variant.map(|v| VariantName(v.into()));
+        pick_instance(
+            instances,
+            &ServiceName("web".into()),
+            Path::new(checkout),
+            Some(&me()),
+            variant.as_ref(),
+        )
+    }
+
+    #[test]
+    fn pick_instance_never_falls_back_to_a_variant_instance() {
+        let in_testdb = at("/w", Some("testdb"));
+        let default = at("/w", None);
+        let web = ServiceName("web".into());
+
+        let only_variant = [in_testdb.clone()];
+        assert_eq!(
+            pick_instance(&only_variant, &web, Path::new("/w"), None, None),
+            None
+        );
+
+        let both = [in_testdb, default.clone()];
+        let picked = pick_instance(&both, &web, Path::new("/w"), None, None);
+        assert_eq!(picked.map(|i| &i.id), Some(&default.id));
+    }
+
+    #[test]
+    fn pick_instance_with_a_variant_takes_only_an_instance_of_that_variant() {
+        let default = held(at("/w", None), &me());
+        let testdb = at("/w", Some("testdb"));
+        let load = at("/w", Some("load"));
+        let all = [default, load, testdb.clone()];
+
+        assert_eq!(
+            picked(&all, "/w", Some("testdb")).map(|i| &i.id),
+            Some(&testdb.id),
+            "the held default instance is not a candidate"
+        );
+        assert_eq!(picked(&all, "/w", Some("nope")), None);
+        let in_other_checkout = [at("/x", Some("testdb"))];
+        assert_eq!(
+            picked(&in_other_checkout, "/w", Some("testdb")),
+            None,
+            "an unheld variant instance of another checkout is not this checkout's slot"
+        );
+    }
+
+    #[test]
+    fn pick_instance_with_a_variant_prefers_the_one_the_caller_holds() {
+        let elsewhere = held(at("/x", Some("testdb")), &me());
+        let here = at("/w", Some("testdb"));
+        let all = [here, elsewhere.clone()];
+
+        assert_eq!(
+            picked(&all, "/w", Some("testdb")).map(|i| &i.id),
+            Some(&elsewhere.id)
+        );
+    }
+
+    #[test]
+    fn pick_instance_without_a_flag_takes_the_held_variant_instance() {
+        let default = at("/w", None);
+        let testdb = held(at("/w", Some("testdb")), &me());
+        let all = [default, testdb.clone()];
+
+        assert_eq!(
+            picked(&all, "/w", None).map(|i| &i.id),
+            Some(&testdb.id),
+            "a held instance comes before this checkout's unheld default slot"
+        );
+    }
+
+    #[test]
+    fn pick_instance_without_a_flag_puts_the_default_before_a_variant_when_both_are_held() {
+        let default = held(at("/w", None), &me());
+        let testdb = held(at("/w", Some("testdb")), &me());
+        // The store returns the variant instance first.
+        let all = [testdb.clone(), default.clone()];
+
+        assert_eq!(
+            picked(&all, "/w", None).map(|i| &i.id),
+            Some(&default.id),
+            "held and here"
+        );
+
+        let default = held(at("/x", None), &me());
+        let all = [testdb, default.clone()];
+        assert_eq!(
+            picked(&all, "/y", None).map(|i| &i.id),
+            Some(&default.id),
+            "held, in another checkout"
+        );
     }
 }

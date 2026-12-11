@@ -68,7 +68,7 @@ pub fn doctor(
                 .filter(|i| !i.state.is_stopped())
                 .collect::<Vec<_>>(),
         ),
-        // `unreadable` below names each file with another schema: one warning per file.
+        // `unreadable` below names each file with a schema above ours: one warning per file.
         Err(StoreError::Schema { .. }) => None,
         Err(e) => {
             warnings.push(format!("could not read the instances: {e}"));

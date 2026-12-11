@@ -3,12 +3,14 @@
 
 mod common;
 
-use common::{MAIN, grant, hold, identity, pay, running, svc, world};
+use common::{
+    MAIN, grant, hold, identity, pay, running, running_variant, svc, with_variant, world,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use timeshare_app::config::{ServiceConfig, Toggle};
+use timeshare_app::config::{ServiceConfig, Toggle, VariantService};
 use timeshare_app::ports::logs::LogSink;
 use timeshare_app::ports::port_probe::ListenerInfo;
 use timeshare_app::ports::process::{ExitInfo, SignalError};
@@ -21,7 +23,7 @@ use timeshare_domain::claim::Claim;
 use timeshare_domain::event::EventKind;
 use timeshare_domain::ids::{CapabilityName, Generation, ServiceName, SessionId};
 use timeshare_domain::instance::{
-    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason,
+    Instance, InstanceEvent, InstanceState, ReadinessOutcome, StopReason, VariantOrigin,
 };
 use timeshare_domain::process::ProcessIdentity;
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
@@ -33,7 +35,16 @@ const LINGER: Duration = Duration::from_secs(600);
 /// A Starting instance of `service` in MAIN on port 20000, with no child yet.
 #[track_caller]
 fn starting(world: &World, service: &str) -> TestResult<Instance> {
-    let mut inst = running(world, service, MAIN, 500)?;
+    starting_in(world, service, None)
+}
+
+/// Like [`starting`], in the variant `variant` when it is given.
+#[track_caller]
+fn starting_in(world: &World, service: &str, variant: Option<&str>) -> TestResult<Instance> {
+    let mut inst = match variant {
+        Some(v) => running_variant(world, service, MAIN, 500, v)?,
+        None => running(world, service, MAIN, 500)?,
+    };
     world.exit_child(501, exited());
     inst.state = InstanceState::Starting;
     inst.child = None;
@@ -1533,5 +1544,366 @@ fn request_stop_stores_stopping_then_on_request_stops() -> TestResult {
             reason: StopReason::Requested
         })
     );
+    Ok(())
+}
+
+/// `api` running on `port` in the variant `variant` (none: the default).
+#[track_caller]
+fn api_on(world: &World, pid: u32, port: u16, variant: Option<&str>) -> TestResult {
+    let mut api = match variant {
+        Some(v) => running_variant(world, "api", MAIN, pid, v)?,
+        None => running(world, "api", MAIN, pid)?,
+    };
+    api.port = port;
+    api.url = format!("http://localhost:{port}");
+    world.store().put_instance(&api)?;
+    Ok(())
+}
+
+#[test]
+fn a_variant_instance_takes_the_dependency_of_its_own_variant() -> TestResult {
+    let world = world(&[web_needing_api(), svc("api")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    api_on(&world, 600, 20500, None)?;
+    api_on(&world, 610, 20700, Some("testdb"))?;
+    let inst = starting_in(&world, "web", Some("testdb"))?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    assert_eq!(
+        world.spawner().launches()[0].0.argv[4],
+        "http://localhost:20700"
+    );
+
+    let default = starting(&world, "web")?;
+    let _sup = Supervisor::boot(&deps, &default.id)?;
+    assert_eq!(
+        world.spawner().launches()[1].0.argv[4],
+        "http://localhost:20500",
+        "the default instance keeps the default dependency"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_instance_never_takes_a_dependency_of_another_variant() -> TestResult {
+    let world = world(&[web_needing_api(), svc("api")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    api_on(&world, 600, 20500, None)?;
+    let inst = starting_in(&world, "web", Some("testdb"))?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    assert_eq!(world.stored(&inst.id)?.state, InstanceState::Crashed);
+    assert!(
+        world
+            .logs()
+            .lines(&inst.id)
+            .iter()
+            .any(|l| l.contains("dependency 'api' is not running")),
+        "{:?}",
+        world.logs().lines(&inst.id)
+    );
+
+    let world = world_with_testdb_api()?;
+    let default = starting(&world, "web")?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &default.id)?;
+    assert_eq!(world.stored(&default.id)?.state, InstanceState::Crashed);
+    Ok(())
+}
+
+fn world_with_testdb_api() -> TestResult<World> {
+    let world = world(&[web_needing_api(), svc("api")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    api_on(&world, 700, 20700, Some("testdb"))?;
+    Ok(world)
+}
+
+fn env_file_settings() -> VariantService {
+    VariantService {
+        env_file: Some("/f.env".into()),
+        ..VariantService::default()
+    }
+}
+
+#[test]
+fn a_relaunch_reads_the_env_file_again() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[("web", env_file_settings())])?;
+    world.env_files().set("/f.env", "TOKEN=first\n");
+    let inst = starting_in(&world, "web", Some("testdb"))?;
+    checked(&world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &inst.id)?;
+    make_ready(&world, &mut sup);
+    world.env_files().set("/f.env", "TOKEN=second\n");
+    {
+        let _lock = deps.lock.project(&inst.key.project)?;
+        world.store().put_request(&inst.id, &restart(&inst, &[]))?;
+    }
+
+    assert_eq!(sup.on_request(), Next::Continue);
+
+    let launches = world.spawner().launches();
+    assert_eq!(launches[0].0.env.get("TOKEN"), Some(&"first".to_owned()));
+    assert_eq!(launches[1].0.env.get("TOKEN"), Some(&"second".to_owned()));
+    Ok(())
+}
+
+/// Boots `web` in variant `load` with the pair `LoadTest__Enabled=true`, restarts it, and
+/// checks that both launches have the pair.
+fn pairs_reach_every_launch(world: &World, adhoc: bool) -> TestResult {
+    let mut inst = starting_in(world, "web", Some("load"))?;
+    inst.variant_origin = VariantOrigin::of(adhoc);
+    inst.env_overrides = BTreeMap::from([("LoadTest__Enabled".into(), "true".into())]);
+    world.store().put_instance(&inst)?;
+    checked(world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &inst.id)?;
+    make_ready(world, &mut sup);
+    {
+        let _lock = deps.lock.project(&inst.key.project)?;
+        world.store().put_request(&inst.id, &restart(&inst, &[]))?;
+    }
+
+    assert_eq!(sup.on_request(), Next::Continue);
+
+    let launches = world.spawner().launches();
+    assert_eq!(launches.len(), 2);
+    for (launch, _) in &launches {
+        assert_eq!(
+            launch.env.get("LoadTest__Enabled"),
+            Some(&"true".to_owned()),
+            "{:?}",
+            launch.env
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pairs_survive_a_restart() -> TestResult {
+    pairs_reach_every_launch(&world(&[svc("web")], &[]), true)
+}
+
+#[test]
+fn pairs_of_a_variant_of_the_config_survive_a_restart() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "load", None, &[])?;
+    pairs_reach_every_launch(&world, false)
+}
+
+#[test]
+fn a_missing_env_file_at_launch_is_a_failed_render() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[("web", env_file_settings())])?;
+    let inst = starting_in(&world, "web", Some("testdb"))?;
+    checked(&world);
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    assert_eq!(world.spawner().launches().len(), 0);
+    assert_eq!(world.stored(&inst.id)?.state, InstanceState::Crashed);
+    let lines = world.logs().lines(&inst.id);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("[timeshare] cannot render launch: ") && l.contains("/f.env")),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_variant_dropped_from_the_config_fails_the_relaunch() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let inst = starting_in(&world, "web", Some("gone"))?;
+    checked(&world);
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    assert_eq!(world.spawner().launches().len(), 0);
+    assert_eq!(world.stored(&inst.id)?.state, InstanceState::Crashed);
+    let lines = world.logs().lines(&inst.id);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("[timeshare] cannot render launch: ") && l.contains("'gone'")),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_variant_instance_stores_the_hash_of_its_variant_launch_at_each_launch() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let changes = VariantService {
+        args: vec!["--vflag".into()],
+        ..VariantService::default()
+    };
+    with_variant(&world, "testdb", None, &[("web", changes.clone())])?;
+    let inst = starting_in(&world, "web", Some("testdb"))?;
+    checked(&world);
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    assert_eq!(
+        world.stored(&inst.id)?.config_hash,
+        Some(svc("web").in_variant(Some(&changes)).launch_hash())
+    );
+    assert_eq!(
+        world.spawner().launches()[0].0.argv,
+        ["fake-server", "--port", "20000", "--vflag"]
+    );
+    Ok(())
+}
+
+fn web_with_api_env(api_scheme: Option<&str>) -> Vec<ServiceConfig> {
+    let mut web = svc("web");
+    web.depends_on = vec![ServiceName("api".into())];
+    web.env.insert("API".into(), "{services.api.url}".into());
+    let mut api = svc("api");
+    api.scheme = api_scheme.map(str::to_owned);
+    vec![web, api]
+}
+
+/// A `no_deps` instance of web that has not launched yet.
+#[track_caller]
+fn starting_no_deps(world: &World) -> TestResult<Instance> {
+    let mut inst = starting(world, "web")?;
+    inst.no_deps = true;
+    world.store().put_instance(&inst)?;
+    Ok(inst)
+}
+
+#[test]
+fn a_missing_dependency_gets_the_null_address() -> TestResult {
+    let world = world(&web_with_api_env(None), &[]);
+    let inst = starting_no_deps(&world)?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    let launch = &world.spawner().launches()[0].0;
+    assert_eq!(
+        launch.env.get("API"),
+        Some(&"http://localhost:1".to_owned())
+    );
+    let now = world.stored(&inst.id)?;
+    assert_eq!(now.missing_deps, [ServiceName("api".into())]);
+    assert_eq!(now.state, InstanceState::Starting);
+    let lines = world.logs().lines(&inst.id);
+    let notes: Vec<_> = lines
+        .iter()
+        .filter(|l| l.contains("api is not running; web runs without it"))
+        .collect();
+    assert_eq!(
+        notes,
+        ["[timeshare] api is not running; web runs without it"]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_null_address_has_the_scheme_of_the_dependency() -> TestResult {
+    let world = world(&web_with_api_env(Some("https")), &[]);
+    let inst = starting_no_deps(&world)?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    let launch = &world.spawner().launches()[0].0;
+    assert_eq!(
+        launch.env.get("API"),
+        Some(&"https://localhost:1".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_running_dependency_is_used_with_no_deps() -> TestResult {
+    let world = world(&web_with_api_env(None), &[]);
+    let mut api = running(&world, "api", MAIN, 600)?;
+    api.port = 5000;
+    api.url = "http://localhost:5000".into();
+    world.store().put_instance(&api)?;
+    let inst = starting_no_deps(&world)?;
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    let launch = &world.spawner().launches()[0].0;
+    assert_eq!(
+        launch.env.get("API"),
+        Some(&"http://localhost:5000".to_owned())
+    );
+    let now = world.stored(&inst.id)?;
+    assert_eq!(now.missing_deps, Vec::<ServiceName>::new());
+    assert!(
+        !world
+            .logs()
+            .lines(&inst.id)
+            .iter()
+            .any(|l| l.contains("runs without it"))
+    );
+    Ok(())
+}
+
+#[test]
+fn without_no_deps_a_missing_dependency_still_fails() -> TestResult {
+    let world = world(&web_with_api_env(None), &[]);
+    let mut inst = starting(&world, "web")?;
+    // Left by an earlier launch that ran without api.
+    inst.missing_deps = vec![ServiceName("api".into())];
+    world.store().put_instance(&inst)?;
+    checked(&world);
+    let deps = world.deps();
+    let _sup = Supervisor::boot(&deps, &inst.id)?;
+
+    assert_eq!(world.spawner().launches().len(), 0);
+    let now = world.stored(&inst.id)?;
+    assert_eq!(now.state, InstanceState::Crashed);
+    assert_eq!(now.missing_deps, Vec::<ServiceName>::new());
+    assert!(
+        world
+            .logs()
+            .lines(&inst.id)
+            .iter()
+            .any(|l| l.starts_with("[timeshare] cannot render launch: ")),
+        "{:?}",
+        world.logs().lines(&inst.id)
+    );
+    Ok(())
+}
+
+#[test]
+fn restart_looks_again() -> TestResult {
+    let world = world(&web_with_api_env(None), &[]);
+    let inst = starting_no_deps(&world)?;
+    checked(&world);
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &inst.id)?;
+    make_ready(&world, &mut sup);
+    assert_eq!(
+        world.stored(&inst.id)?.missing_deps,
+        [ServiceName("api".into())]
+    );
+    {
+        let _lock = deps.lock.project(&inst.key.project)?;
+        let mut api = running(&world, "api", MAIN, 600)?;
+        api.port = 5000;
+        api.url = "http://localhost:5000".into();
+        world.store().put_instance(&api)?;
+        world.store().put_request(&inst.id, &restart(&inst, &[]))?;
+    }
+    assert_eq!(sup.on_request(), Next::Continue);
+
+    let launches = world.spawner().launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(
+        launches[1].0.env.get("API"),
+        Some(&"http://localhost:5000".to_owned())
+    );
+    let now = world.stored(&inst.id)?;
+    assert_eq!(now.missing_deps, Vec::<ServiceName>::new());
+    assert!(now.no_deps);
     Ok(())
 }

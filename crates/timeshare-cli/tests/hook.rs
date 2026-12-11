@@ -37,7 +37,35 @@ project = "src/Api/Api.csproj"
 "#;
 
 const LAUNCH: &str = "dotnet run --project src/Api/Api.csproj";
-const DENY: &str = "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"api is managed by timeshare. Use: timeshare up api\"}}\n";
+/// The `PreToolUse` answer that denies `LAUNCH`, for a config with no variant.
+fn deny() -> String {
+    deny_with(
+        "This project has no variant in timeshare.toml; a new name with env makes one: \
+`timeshare up api --variant <new-name> --env KEY=VALUE`.",
+    )
+}
+
+/// The answer with `variants` as the text under the variants bullet. The reason is spec 7.3: one
+/// JSON string whose `\n` are line breaks.
+fn deny_with(variants: &str) -> String {
+    let reason = format!(
+        "api is a dev service of this project. timeshare runs it for all sessions, so do not \
+start it directly, through a wrapper script, with npx, or from the build output.\n\
+- To use it: MCP tool `up` with services [\"api\"], or `timeshare up api`. It returns the URL.\n\
+- For a separate instance with other settings (for example a test database):\n  \
+{variants}\n\
+- If neither does what you need, stop and report that to the user or to the agent that gave \
+you this task. Do not start the service a different way."
+    );
+    format!(
+        "{}\n",
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }})
+    )
+}
 
 /// One simulated Claude Code session: its id and its anchor.
 struct Sess {
@@ -197,6 +225,7 @@ impl World {
             service: ServiceName("api".into()),
             checkout: root,
             ordinal: 0,
+            variant: None,
         };
         let id = key.id();
         let fp = Fingerprint {
@@ -303,8 +332,16 @@ fn every_event(command: &str) -> Vec<(&'static str, Value)> {
             "PostToolUse",
             json!({"tool_name": "Bash", "tool_input": {"command": command}}),
         ),
+        (
+            "PostToolUseFailure",
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "error": "Exit code 1"}),
+        ),
         ("Stop", json!({})),
         ("SessionEnd", json!({"reason": "other"})),
+        (
+            "SubagentStart",
+            json!({"agent_id": "a1", "agent_type": "general-purpose"}),
+        ),
     ]
 }
 
@@ -345,8 +382,37 @@ fn hook_outside_project_is_silent() -> TestResult {
 fn pretooluse_denies_service_launch_json_exact() -> TestResult {
     let world = World::new(Some(CONFIG))?;
     let sess = Sess::new("s-1")?;
-    assert_eq!(world.bash(&sess, LAUNCH)?, DENY);
-    assert_eq!(world.bash(&sess, "cd src/Api && dotnet watch")?, DENY);
+    assert_eq!(world.bash(&sess, LAUNCH)?, deny());
+    assert_eq!(world.bash(&sess, "cd src/Api && dotnet watch")?, deny());
+    Ok(())
+}
+
+#[test]
+fn pretooluse_denial_has_real_line_breaks_and_the_variants_of_the_config() -> TestResult {
+    let config = format!(
+        "{CONFIG}\n[variants.testdb]\n\n[variants.testdb.services.api.env]\nDB = \"test\"\n"
+    );
+    let world = World::new(Some(&config))?;
+    let sess = Sess::new("s-1")?;
+
+    let out = world.bash(&sess, LAUNCH)?;
+
+    assert_eq!(
+        out,
+        deny_with(
+            "`timeshare up api --variant <name>`. Variants here: testdb. Other env: add \
+`--env KEY=VALUE` (a new name makes an ad hoc variant).",
+        )
+    );
+    let answer: Value = serde_json::from_str(&out)?;
+    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .ok_or("the reason is not a string")?;
+    assert_eq!(reason.lines().count(), 5, "{reason}");
+    assert!(
+        !out.trim_end().contains('\n'),
+        "the answer is one line of JSON"
+    );
     Ok(())
 }
 
@@ -439,7 +505,7 @@ fn event_flag_overrides_hook_event_name() -> TestResult {
     let out = run_with(cmd, &input.to_string())?;
 
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(stdout(&out)?, DENY);
+    assert_eq!(stdout(&out)?, deny());
     Ok(())
 }
 
@@ -480,6 +546,29 @@ fn posttooluse_emits_events_once() -> TestResult {
     assert!(context.starts_with("[timeshare] "), "{context}");
     assert!(context.contains("api"), "{context}");
     assert_eq!(post()?, "", "the second call is silent");
+    Ok(())
+}
+
+/// A failed tool call is the first activity after a crash as often as a good one.
+#[test]
+fn a_failed_tool_call_emits_the_events_in_its_own_event() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sess = Sess::new("s-1")?;
+    let key = world.start(&sess)?.key;
+    let sup = KillOnDrop::sleeper()?;
+    let inst = world.put_api(&sup, &[key])?;
+    world.put_event(&inst, EventKind::Crashed { code: Some(1) })?;
+
+    let failed = || {
+        world.hook_here(
+            &sess,
+            "PostToolUseFailure",
+            &json!({"tool_name": "Bash", "tool_input": {"command": "false"}, "error": "Exit code 1"}),
+        )
+    };
+    let context = context_of(&failed()?, "PostToolUseFailure")?;
+    assert!(context.contains("api"), "{context}");
+    assert_eq!(failed()?, "", "the second call is silent");
     Ok(())
 }
 
@@ -551,12 +640,61 @@ fn session_start_context_json() -> TestResult {
 
     let context = context_of(&out, "SessionStart")?;
     let lines: Vec<&str> = context.lines().collect();
-    assert_eq!(lines[0], "[timeshare] Shared dev servers for this project:");
+    assert_eq!(
+        lines[0],
+        "[timeshare] This project's dev servers run through timeshare. Services: api."
+    );
+    assert_eq!(lines[5], "[timeshare] Shared dev servers for this project:");
     assert!(
-        lines[1].starts_with("timeshare: api running at http://localhost:20500 "),
+        lines[6].starts_with("timeshare: api running at http://localhost:20500 "),
         "{context}"
     );
     assert_eq!(world.session(&sess)?.session_id, SessionId("s-1".into()));
+    Ok(())
+}
+
+#[test]
+fn subagent_start_prints_context_with_its_event_name() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sup = KillOnDrop::sleeper()?;
+    world.put_api(&sup, &[])?;
+    let sess = Sess::new("s-1")?;
+    let extra = json!({"agent_id": "a1", "agent_type": "general-purpose"});
+
+    let out = world.hook_here(&sess, "SubagentStart", &extra)?;
+
+    let context = context_of(&out, "SubagentStart")?;
+    let lines: Vec<&str> = context.lines().collect();
+    assert_eq!(
+        lines[0],
+        "[timeshare] This project's dev servers run through timeshare. Services: api."
+    );
+    assert!(!context.contains("Tell each subagent"), "{context}");
+    assert_eq!(lines[4], "[timeshare] Shared dev servers for this project:");
+    assert!(
+        lines[5].starts_with("timeshare: api running at http://localhost:20500 "),
+        "{context}"
+    );
+    assert_eq!(world.store().sessions()?, vec![], "no session record");
+    Ok(())
+}
+
+#[test]
+fn session_start_in_an_idle_project_prints_context() -> TestResult {
+    let world = World::new(Some(CONFIG))?;
+    let sess = Sess::new("s-1")?;
+
+    let out = world.hook_here(&sess, "SessionStart", &json!({"source": "startup"}))?;
+
+    let context = context_of(&out, "SessionStart")?;
+    assert!(
+        context.starts_with(
+            "[timeshare] This project's dev servers run through timeshare. Services: api.\n"
+        ),
+        "{context}"
+    );
+    assert!(context.contains("`timeshare up <service>`"), "{context}");
+    assert!(!context.contains("Shared dev servers"), "{context}");
     Ok(())
 }
 
@@ -686,7 +824,7 @@ fn guard_deny_does_not_record_activity() -> TestResult {
     let idle = world.session(&sess)?;
     assert!(matches!(idle.activity, Activity::Idle { .. }));
 
-    assert_eq!(world.bash(&sess, LAUNCH)?, DENY);
+    assert_eq!(world.bash(&sess, LAUNCH)?, deny());
 
     assert_eq!(world.session(&sess)?, idle, "no activity recorded");
     let after = world
@@ -812,7 +950,7 @@ fn hook_in_project_under_20ms() -> TestResult {
     let launch = input.replace("ls -la", LAUNCH);
     assert_eq!(
         stdout(&run_with(world.command(&exe, &sess), &launch)?)?,
-        DENY
+        deny()
     );
 
     let mut times: Vec<Duration> = Vec::new();
@@ -844,7 +982,7 @@ fn hook_skips_a_state_file_with_another_schema() -> TestResult {
     world.put_api(&sup, &[])?;
     fs::write(
         world.state.path().join("instances/future.json"),
-        r#"{"schema":2,"value":{}}"#,
+        r#"{"schema":3,"value":{}}"#,
     )?;
     let sess = Sess::new("s-1")?;
 
@@ -860,7 +998,7 @@ fn hook_skips_a_state_file_with_another_schema() -> TestResult {
         context.contains("timeshare: api running at http://localhost:20500 "),
         "{context}"
     );
-    assert_eq!(world.bash(&sess, LAUNCH)?, DENY);
+    assert_eq!(world.bash(&sess, LAUNCH)?, deny());
     assert!(!world.error_log().exists());
     Ok(())
 }

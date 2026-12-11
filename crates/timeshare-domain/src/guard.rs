@@ -1,5 +1,5 @@
 use crate::ids::ServiceName;
-use crate::shell::split_segments;
+use crate::shell::{COMMAND_KEYWORDS, split_commands};
 use std::path::{Component, Path, PathBuf};
 
 /// One token position in a launch command.
@@ -7,6 +7,48 @@ use std::path::{Component, Path, PathBuf};
 pub enum TokenPattern {
     Exact(String),
     AnyOf(Vec<String>),
+    /// A token whose last path component is this name, at any position.
+    Basename(String),
+    /// The command name, or the same name inside a `node_modules/.bin` directory
+    /// (`vite`, `node_modules/.bin/vite`). A script of the project with that name is not it.
+    NodeBin(String),
+}
+
+/// The kind of command that a guard signature matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardShape {
+    /// A runtime's own launch command, such as `npm run dev` or `dotnet watch`.
+    Direct,
+    /// A script that a `guard = [...]` entry names.
+    Script,
+    /// A wrapper around a launch command.
+    Wrapper,
+    /// A built assembly run through `dotnet <name>.dll`.
+    Dll,
+    /// A built binary of the project.
+    Binary,
+}
+
+impl GuardShape {
+    /// Every shape, in the order of the enum.
+    pub const ALL: [Self; 5] = [
+        Self::Direct,
+        Self::Script,
+        Self::Wrapper,
+        Self::Dll,
+        Self::Binary,
+    ];
+
+    /// The name of the shape in the telemetry counters.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Script => "script",
+            Self::Wrapper => "wrapper",
+            Self::Dll => "dll",
+            Self::Binary => "binary",
+        }
+    }
 }
 
 /// How a managed service is launched outside timeshare.
@@ -26,6 +68,10 @@ pub struct LaunchSignature {
     /// Words and flags that, after the prefix, show the command is not a launch
     /// (for example `test` or `--list` after `dotnet watch`).
     pub excluded_words: Vec<String>,
+    /// After the prefix only flags and the values of `--flag value` pairs may follow: any
+    /// other token (a subcommand) makes the command a non-launch.
+    pub no_arguments: bool,
+    pub shape: GuardShape,
 }
 
 /// A launch signature tied to the service it launches.
@@ -40,30 +86,89 @@ pub struct ServiceSignature {
 pub struct GuardHit {
     pub service: ServiceName,
     pub segment: String,
+    pub shape: GuardShape,
 }
+
+/// Child scripts deeper than this are not read, so a crafted command cannot exhaust the stack.
+const MAX_NESTING: usize = 16;
 
 /// Finds the first segment of `command` (run from `cwd`) that matches a signature.
 pub fn guard_check(command: &str, cwd: &Path, sigs: &[ServiceSignature]) -> Option<GuardHit> {
-    scan(command, cwd, sigs, true)
+    scan(command, cwd, sigs, true, 0)
 }
 
-/// `may_recurse` is false inside a `bash -c` string, so nesting is followed once.
+/// Whether any segment of `command` is a `timeshare up` call: the program is `timeshare`
+/// (behind the same wrappers that the guard removes) and the first argument that is not a
+/// flag is `up`.
+pub fn is_timeshare_up(command: &str) -> bool {
+    calls_up(command, true, 0)
+}
+
+/// `may_recurse` is false inside a `bash -c` string, as in `scan`.
+fn calls_up(command: &str, may_recurse: bool, nesting: usize) -> bool {
+    split_commands(command).iter().any(|c| {
+        let in_child = nesting < MAX_NESTING
+            && c.child_scripts
+                .iter()
+                .any(|script| calls_up(script, may_recurse, nesting + 1));
+        in_child
+            || match unwrap_segment(&c.words).command {
+                Unwrapped::Inline(script) => may_recurse && calls_up(&script, false, nesting),
+                Unwrapped::Run(tokens) => is_up_call(&tokens),
+            }
+    })
+}
+
+/// The global flags of `timeshare` that take their value as the next argument
+/// (`Global` in the cli crate's `args.rs`).
+const TIMESHARE_VALUE_FLAGS: [&str; 2] = ["--session", "--as"];
+
+fn is_up_call(tokens: &[String]) -> bool {
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    if basename(program) != "timeshare" {
+        return false;
+    }
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if TIMESHARE_VALUE_FLAGS.contains(&arg.as_str()) {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return arg == "up";
+        }
+    }
+    false
+}
+
+/// `may_recurse` is false inside a `bash -c` string, so nesting is followed once. A child
+/// script (a subshell, a substitution) is scanned with a copy of the cwd: its `cd` stays local.
 fn scan(
     command: &str,
     cwd: &Path,
     sigs: &[ServiceSignature],
     may_recurse: bool,
+    nesting: usize,
 ) -> Option<GuardHit> {
     let mut cwd = normalize(cwd);
     let mut dir_stack: Vec<PathBuf> = Vec::new();
-    for segment in split_segments(command) {
+    for command in split_commands(command) {
+        if nesting < MAX_NESTING
+            && let Some(hit) = command
+                .child_scripts
+                .iter()
+                .find_map(|script| scan(script, &cwd, sigs, may_recurse, nesting + 1))
+        {
+            return Some(hit);
+        }
+        let segment = command.words;
         let unwrapped = unwrap_segment(&segment);
         let here = unwrapped
             .dir
             .map_or_else(|| cwd.clone(), |dir| normalize(&cwd.join(dir)));
         match unwrapped.command {
             Unwrapped::Inline(script) => {
-                if may_recurse && let Some(hit) = scan(&script, &here, sigs, false) {
+                if may_recurse && let Some(hit) = scan(&script, &here, sigs, false, nesting) {
                     return Some(hit);
                 }
             }
@@ -71,16 +176,48 @@ fn scan(
                 if change_directory(&tokens, &mut cwd, &mut dir_stack) {
                     continue;
                 }
-                if let Some(found) = sigs.iter().find(|s| matches(&tokens, &here, &s.sig)) {
+                if let Some((found, shape)) = find_signature(&tokens, &here, sigs) {
                     return Some(GuardHit {
                         service: found.service.clone(),
                         segment: segment.join(" "),
+                        shape,
                     });
                 }
             }
         }
     }
     None
+}
+
+/// The signature that `tokens` match, and the shape of the hit. When no signature matches,
+/// a program with a `/` in front of the command is read once as a wrapper script and the
+/// tokens behind it get one more try.
+fn find_signature<'a>(
+    tokens: &[String],
+    cwd: &Path,
+    sigs: &'a [ServiceSignature],
+) -> Option<(&'a ServiceSignature, GuardShape)> {
+    let find = |tokens: &[String]| sigs.iter().find(|s| matches(tokens, cwd, &s.sig));
+    if let Some(found) = find(tokens) {
+        return Some((found, found.sig.shape));
+    }
+    let (program, behind) = tokens.split_first()?;
+    if !program.contains('/') || is_system_tool(program) {
+        return None;
+    }
+    find(behind).map(|found| (found, GuardShape::Wrapper))
+}
+
+/// The directories of the system's tools. A program there is `echo` or `grep`, not a
+/// wrapper script of the project.
+const SYSTEM_BIN_DIRS: [&str; 5] = ["/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin"];
+
+fn is_system_tool(program: &str) -> bool {
+    let path = Path::new(program);
+    path.is_absolute() && {
+        let path = normalize(path);
+        SYSTEM_BIN_DIRS.iter().any(|dir| path.starts_with(dir))
+    }
 }
 
 /// One segment with its launch wrappers removed.
@@ -108,10 +245,12 @@ fn unwrap_segment(segment: &[String]) -> Segment {
         };
         tokens = match basename(first) {
             "env" => env_command(rest, &mut dir),
+            "command" if is_lookup(rest) => break Unwrapped::Run(Vec::new()),
             "nohup" | "exec" | "command" => rest.to_vec(),
             "setsid" | "time" => skip_while_flag(rest).to_vec(),
             "timeout" => skip_timeout_arguments(rest).to_vec(),
             "bash" | "sh" | "zsh" | "dash" => break shell_invocation(rest),
+            keyword if COMMAND_KEYWORDS.contains(&keyword) => rest.to_vec(),
             _ => break Unwrapped::Run(tokens.split_off(assignments)),
         };
     };
@@ -134,6 +273,12 @@ fn is_shell_option(arg: &str) -> bool {
     arg.starts_with('-') || (arg.starts_with('+') && arg.len() > 1)
 }
 
+/// `bash -n` and `bash -o noexec` read the script and run nothing.
+fn is_noexec(arg: &str, value: Option<&String>) -> bool {
+    let short_cluster = arg.starts_with('-') && !arg.starts_with("--");
+    (short_cluster && arg.contains('n')) || (arg == "-o" && value.is_some_and(|v| v == "noexec"))
+}
+
 fn shell_invocation(args: &[String]) -> Unwrapped {
     let mut rest = args;
     while let Some((arg, after)) = rest.split_first() {
@@ -148,6 +293,9 @@ fn shell_invocation(args: &[String]) -> Unwrapped {
             tokens.extend_from_slice(after);
             return Unwrapped::Run(tokens);
         }
+        if is_noexec(arg, after.first()) {
+            return Unwrapped::Run(Vec::new());
+        }
         let after = after.get(shell_option_values(arg)..).unwrap_or_default();
         let combined_c = arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c');
         if combined_c {
@@ -158,6 +306,13 @@ fn shell_invocation(args: &[String]) -> Unwrapped {
         rest = after;
     }
     Unwrapped::Run(Vec::new())
+}
+
+/// `command -v name` and `command -V name` describe a command and run nothing.
+fn is_lookup(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.starts_with('-'))
+        .any(|arg| !arg.starts_with("--") && arg.contains(['v', 'V']))
 }
 
 fn skip_while_flag(tokens: &[String]) -> &[String] {
@@ -300,6 +455,9 @@ fn matches(tokens: &[String], cwd: &Path, sig: &LaunchSignature) -> bool {
         let token = tokens[i].as_str();
         let complete = matched == sig.prefix.len();
         if complete && token == "--" {
+            if sig.no_arguments && i + 1 < tokens.len() {
+                return false;
+            }
             break;
         }
         if !complete && pattern_matches(&sig.prefix[matched], token, matched == 0, cwd) {
@@ -320,6 +478,9 @@ fn matches(tokens: &[String], cwd: &Path, sig: &LaunchSignature) -> bool {
                 _ => i += 1,
             }
         } else if complete {
+            if sig.no_arguments && !is_flag_value(tokens, i) {
+                return false;
+            }
             i += 1;
         } else {
             return false;
@@ -341,10 +502,28 @@ fn matches(tokens: &[String], cwd: &Path, sig: &LaunchSignature) -> bool {
                 .is_some_and(|e| sig.target_extensions.iter().any(|x| e == x.as_str())))
 }
 
+/// Whether `tokens[at]` is the value of the `--flag value` pair before it. A
+/// `--flag=value` token has its value inside.
+fn is_flag_value(tokens: &[String], at: usize) -> bool {
+    at.checked_sub(1)
+        .and_then(|before| tokens.get(before))
+        .is_some_and(|flag| flag.starts_with("--") && !flag.contains('='))
+}
+
+fn in_node_bin(token: &str, name: &str) -> bool {
+    let path = Path::new(token);
+    path.file_name().is_some_and(|file| file == name)
+        && path
+            .parent()
+            .is_some_and(|dir| dir.ends_with("node_modules/.bin"))
+}
+
 fn pattern_matches(pattern: &TokenPattern, token: &str, program: bool, cwd: &Path) -> bool {
     let candidates = match pattern {
         TokenPattern::Exact(s) => std::slice::from_ref(s),
         TokenPattern::AnyOf(items) => items.as_slice(),
+        TokenPattern::Basename(name) => return basename(token) == name,
+        TokenPattern::NodeBin(name) => return token == name || in_node_bin(token, name),
     };
     candidates.iter().any(|p| {
         token == p
@@ -386,6 +565,21 @@ mod tests {
         TokenPattern::Exact(s.into())
     }
 
+    #[test]
+    fn all_lists_every_shape_in_the_order_of_the_enum() {
+        // An exhaustive match: a new variant does not compile until it gets an index here.
+        let index = |shape: GuardShape| match shape {
+            GuardShape::Direct => 0,
+            GuardShape::Script => 1,
+            GuardShape::Wrapper => 2,
+            GuardShape::Dll => 3,
+            GuardShape::Binary => 4,
+        };
+        for (i, shape) in GuardShape::ALL.into_iter().enumerate() {
+            assert_eq!(index(shape), i);
+        }
+    }
+
     fn any(items: &[&str]) -> TokenPattern {
         TokenPattern::AnyOf(items.iter().map(|s| (*s).to_owned()).collect())
     }
@@ -400,6 +594,8 @@ mod tests {
                 target_files: Vec::new(),
                 target_extensions: Vec::new(),
                 excluded_words: Vec::new(),
+                no_arguments: false,
+                shape: GuardShape::Direct,
             },
         }
     }
@@ -1010,6 +1206,53 @@ mod tests {
         );
     }
 
+    fn shell_script_sigs() -> Vec<ServiceSignature> {
+        vec![sig(
+            "guard",
+            vec![exact("/repo/scripts/sh/launch-dev.sh")],
+            None,
+        )]
+    }
+
+    #[test]
+    fn shell_syntax_check_is_not_a_launch() {
+        for command in [
+            "bash -n scripts/sh/launch-dev.sh",
+            "sh -n ./scripts/sh/launch-dev.sh",
+            "bash -nv scripts/sh/launch-dev.sh",
+            "bash -o noexec scripts/sh/launch-dev.sh",
+            "bash -n /repo/scripts/sh/launch-dev.sh && echo ok",
+        ] {
+            assert_eq!(
+                guard_check(command, Path::new("/repo"), &shell_script_sigs()),
+                None,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_run_with_other_options_is_still_a_launch() {
+        for command in [
+            "bash scripts/sh/launch-dev.sh",
+            "bash -x scripts/sh/launch-dev.sh",
+            "bash -e scripts/sh/launch-dev.sh",
+            "bash -o pipefail scripts/sh/launch-dev.sh",
+            "bash +n scripts/sh/launch-dev.sh",
+        ] {
+            assert!(
+                guard_check(command, Path::new("/repo"), &shell_script_sigs()).is_some(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn noexec_with_inline_script_is_not_a_launch() {
+        assert_eq!(check("bash -nc 'dotnet run'", "/repo/src/Api"), None);
+        assert!(check("bash -c 'dotnet run'", "/repo/src/Api").is_some());
+    }
+
     #[test]
     fn script_paths_resolve_lexically() {
         assert_eq!(
@@ -1028,6 +1271,73 @@ mod tests {
     fn pattern_starting_with_dash_must_match_literally() {
         assert_eq!(service_of("python3 -x http.server", "/repo"), None);
         assert_eq!(service_of("python3 http.server", "/repo"), None);
+    }
+
+    #[test]
+    fn launches_in_groups_keywords_and_substitutions_are_denied() {
+        let cases = [
+            ("subshell", "(npm run dev)"),
+            ("background subshell", "(nohup npm run dev > log 2>&1 &)"),
+            ("subshell with cd", "(cd /repo/web && npm run dev)"),
+            ("nested subshell", "( (npm run dev) )"),
+            ("brace group", "{ npm run dev; }"),
+            ("command substitution", "x=$(npm run dev)"),
+            ("quoted substitution", r#"echo "$(npm run dev)""#),
+            ("backticks", "echo `npm run dev`"),
+            ("process substitution", "cat <(npm run dev)"),
+            ("if", "if npm run dev; then true; fi"),
+            ("then", "if true; then npm run dev; fi"),
+            ("else", "if false; then true; else npm run dev; fi"),
+            ("while do", "while true; do npm run dev; done"),
+            ("for do", "for i in 1; do npm run dev; done"),
+            ("negation", "! npm run dev"),
+            ("keyword before subshell", "if (npm run dev); then true; fi"),
+            ("bash -c in a subshell", "(bash -c 'npm run dev')"),
+        ];
+        for (label, command) in cases {
+            let cwd = if command.contains("/repo/web") {
+                "/repo"
+            } else {
+                "/repo/web"
+            };
+            assert_eq!(
+                service_of(command, cwd).as_deref(),
+                Some("web"),
+                "{label}: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cd_in_a_child_shell_stays_local_and_in_a_brace_group_does_not() {
+        assert_eq!(check("(cd /repo/web) && npm run dev", "/repo"), None);
+        assert_eq!(check("x=$(cd /repo/web) && npm run dev", "/repo"), None);
+        assert_eq!(
+            service_of("{ cd /repo/web; } && npm run dev", "/repo").as_deref(),
+            Some("web")
+        );
+    }
+
+    #[test]
+    fn a_hit_in_a_subshell_reports_the_inner_segment() -> TestResult {
+        let hit = check("(cd web && npm run dev)", "/repo").ok_or("the command is not denied")?;
+        assert_eq!(hit, ("web".to_owned(), "npm run dev".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn groups_without_a_launch_are_allowed() {
+        for command in [
+            "(cd /repo/web && npm ci)",
+            "x=$(git rev-parse HEAD) && echo $x",
+            "if test -f x; then echo yes; fi",
+            "echo '(npm run dev)'",
+            "git commit -m \"$(cat <<'EOF'\nfix: npm run dev\nnpm run dev\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nit's npm run dev\nnpm run dev\nEOF\n)\"",
+            "gh pr create --body \"$(cat <<EOF\n(npm run dev)\n\\`npm run dev\\`\nEOF\n)\"",
+        ] {
+            assert_eq!(check(command, "/repo/web"), None, "{command}");
+        }
     }
 
     #[test]
@@ -1072,6 +1382,75 @@ mod boundary_tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn a_timeshare_up_call_is_found_in_any_segment() {
+        for command in [
+            "timeshare up web --json",
+            "cd x && timeshare up api",
+            "/usr/bin/timeshare up",
+            "FOO=1 timeshare up web",
+            "env -C sub timeshare up web",
+            "nohup timeout 5 timeshare up web",
+            "timeshare --session abc up web",
+            "timeshare --json --as bot up web",
+            "timeshare --session=abc up web",
+            "bash -c 'timeshare up web'",
+            "echo hi; timeshare up web | cat",
+            "(timeshare up web)",
+            "x=$(timeshare up web --json)",
+            "if true; then timeshare up web; fi",
+        ] {
+            assert!(is_timeshare_up(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn other_commands_are_not_a_timeshare_up_call() {
+        for command in [
+            "",
+            "timeshare",
+            "timeshare ls",
+            "timeshare dev up",
+            "timeshare --as up ls",
+            "timeshare --session up",
+            "timeshare --json",
+            "echo timeshare up",
+            "grep 'timeshare up' README.md",
+            "my-timeshare up",
+            "timeshare-x up",
+            "cat timeshare up",
+            "bash -c 'bash -c \"timeshare up\"'",
+        ] {
+            assert!(!is_timeshare_up(command), "{command}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn is_timeshare_up_never_panics(command in "\\PC{0,60}") {
+            let _ = is_timeshare_up(&command);
+        }
+
+        #[test]
+        fn a_shell_word_soup_never_panics_is_timeshare_up(
+            words in prop::collection::vec(
+                prop::sample::select(vec![
+                    "timeshare", "up", "--session", "--as", "-", "--", "&&", ";", "|",
+                    "env", "nohup", "bash", "-c", "'", "\"", "FOO=1", "x",
+                ]),
+                0..10,
+            ),
+        ) {
+            let _ = is_timeshare_up(&words.join(" "));
+        }
+
+        #[test]
+        fn timeshare_up_behind_a_cd_is_always_found(dir in "[a-z]{1,8}", service in "[a-z]{1,8}") {
+            let command = format!("cd {dir} && timeshare up {service}");
+            prop_assert!(is_timeshare_up(&command));
+        }
+    }
+
     fn one_sig(
         prefix: &[&str],
         workdir: Option<&str>,
@@ -1089,6 +1468,8 @@ mod boundary_tests {
                 target_files: Vec::new(),
                 target_extensions: Vec::new(),
                 excluded_words: Vec::new(),
+                no_arguments: false,
+                shape: GuardShape::Direct,
             },
         }]
     }
@@ -1156,6 +1537,47 @@ mod boundary_tests {
     }
 
     proptest! {
+        #[test]
+        fn any_nesting_of_groups_keeps_the_verdict(
+            wrappers in prop::collection::vec(
+                prop::sample::select(vec![
+                    ("(", ")"),
+                    ("{ ", "; }"),
+                    ("x=$(", ")"),
+                    ("echo \"$(", ")\""),
+                    ("echo `", "`"),
+                    ("cat <(", ")"),
+                    ("if true; then ", "; fi"),
+                    ("while true; do ", "; done"),
+                    ("! ", ""),
+                ]),
+                0..4,
+            ),
+            inner in prop::sample::select(vec!["npm run dev", "npm run build", "cd web && npm run dev"]),
+            cwd in cwds(),
+        ) {
+            let sigs = web_sig();
+            let mut command = inner.to_owned();
+            for (open, close) in &wrappers {
+                // A backtick pair cannot hold another one unescaped.
+                if *open == "echo `" && command.contains('`') {
+                    continue;
+                }
+                command = format!("{open}{command}{close}");
+            }
+            prop_assert_eq!(hits(&command, cwd, &sigs), hits(inner, cwd, &sigs), "{}", command);
+        }
+
+        #[test]
+        fn noexec_never_hits(
+            before in "[a-np-zA-NP-Z]{0,4}",
+            after in "[a-np-zA-NP-Z]{0,4}",
+        ) {
+            let sigs = one_sig(&["/repo/scripts/sh/launch-dev.sh"], None, &[]);
+            let command = format!("bash -{before}n{after} scripts/sh/launch-dev.sh");
+            prop_assert!(!hits(&command, "/repo", &sigs), "{}", command);
+        }
+
         #[test]
         fn a_shell_option_with_a_value_never_changes_the_verdict(
             shell in prop::sample::select(vec!["bash", "sh", "zsh", "dash", "/bin/bash"]),
@@ -1303,6 +1725,516 @@ mod boundary_tests {
                         .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+    use crate::testing::TestResult;
+    use proptest::prelude::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn signature(prefix: Vec<TokenPattern>, workdir: Option<&str>) -> LaunchSignature {
+        LaunchSignature {
+            prefix,
+            workdir: workdir.map(PathBuf::from),
+            dir_flags: Vec::new(),
+            target_files: Vec::new(),
+            target_extensions: Vec::new(),
+            excluded_words: Vec::new(),
+            no_arguments: false,
+            shape: GuardShape::Direct,
+        }
+    }
+
+    fn service(name: &str, sig: LaunchSignature) -> ServiceSignature {
+        ServiceSignature {
+            service: ServiceName(name.into()),
+            sig,
+        }
+    }
+
+    fn exact(word: &str) -> TokenPattern {
+        TokenPattern::Exact(word.into())
+    }
+
+    /// `dotnet run` and `dotnet watch` of the project in `/repo/src/backend/Rota.Api`.
+    fn api() -> Vec<ServiceSignature> {
+        ["run", "watch"]
+            .into_iter()
+            .map(|verb| {
+                let mut sig = signature(
+                    vec![exact("dotnet"), exact(verb)],
+                    Some("/repo/src/backend/Rota.Api"),
+                );
+                sig.dir_flags = strings(&["--project", "-p"]);
+                sig.excluded_words = strings(&["test", "build", "--list"]);
+                service("api", sig)
+            })
+            .collect()
+    }
+
+    /// `dotnet <name>.dll` from any directory, with flags only.
+    fn dll(name: &str) -> Vec<ServiceSignature> {
+        let mut sig = signature(
+            vec![
+                exact("dotnet"),
+                TokenPattern::Basename(format!("{name}.dll")),
+            ],
+            None,
+        );
+        sig.no_arguments = true;
+        sig.shape = GuardShape::Dll;
+        vec![service("api", sig)]
+    }
+
+    fn shape(command: &str, cwd: &str, sigs: &[ServiceSignature]) -> Option<GuardShape> {
+        guard_check(command, Path::new(cwd), sigs).map(|hit| hit.shape)
+    }
+
+    #[test]
+    fn wrapper_script_before_a_launch_is_denied() -> TestResult {
+        let sigs = api();
+        for command in [
+            "nohup ./with-test-db.sh dotnet run --project src/backend/Rota.Api --no-launch-profile --urls http://localhost:5227",
+            "/abs/tmp/with-test-db.sh dotnet run --project src/backend/Rota.Api",
+            "FOO=1 nohup setsid ./w.sh dotnet watch --project src/backend/Rota.Api &",
+            "bash ./w.sh dotnet run --project src/backend/Rota.Api",
+            "bash w.sh dotnet run --project src/backend/Rota.Api",
+            "env -C src/backend/Rota.Api ./w.sh dotnet run",
+            "cd src/backend/Rota.Api && ../../../scripts/w.sh dotnet run",
+        ] {
+            let hit = guard_check(command, Path::new("/repo"), &sigs)
+                .ok_or_else(|| format!("no hit: {command}"))?;
+            assert_eq!(hit.shape, GuardShape::Wrapper, "{command}");
+            assert_eq!(hit.service, ServiceName("api".into()), "{command}");
+        }
+        assert_eq!(
+            shape("dotnet run --project src/backend/Rota.Api", "/repo", &sigs),
+            Some(GuardShape::Direct)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_bare_command_before_launch_words_is_not_a_wrapper() {
+        let sigs = api();
+        for command in [
+            "echo dotnet run --project src/backend/Rota.Api",
+            "grep -rn dotnet run src",
+            "git commit -m x dotnet run",
+            "echo ./w.sh dotnet run",
+            "./run-tests.sh dotnet test",
+        ] {
+            assert_eq!(
+                shape(command, "/repo/src/backend/Rota.Api", &sigs),
+                None,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wrapper_rule_applies_once() {
+        let sigs = api();
+        let cwd = "/repo/src/backend/Rota.Api";
+        assert_eq!(shape("./a.sh ./b.sh dotnet run", cwd, &sigs), None);
+        assert_eq!(shape("./a.sh nohup dotnet run", cwd, &sigs), None);
+        assert_eq!(
+            shape("./a.sh dotnet run", cwd, &sigs),
+            Some(GuardShape::Wrapper)
+        );
+    }
+
+    #[test]
+    fn a_wrapper_before_something_that_is_not_the_launch_is_allowed() {
+        let sigs = api();
+        for (command, cwd) in [
+            ("./w.sh dotnet build", "/repo/src/backend/Rota.Api"),
+            ("./w.sh dotnet test --project src/backend/Rota.Api", "/repo"),
+            ("./w.sh dotnet run", "/repo/src/other"),
+            ("./w.sh dotnet run --project src/other", "/repo"),
+            ("./w.sh", "/repo/src/backend/Rota.Api"),
+            ("./w.sh -x", "/repo/src/backend/Rota.Api"),
+            ("./w.sh --help dotnet", "/repo/src/backend/Rota.Api"),
+            ("bash -n ./w.sh dotnet run", "/repo/src/backend/Rota.Api"),
+        ] {
+            assert_eq!(shape(command, cwd, &sigs), None, "{command} in {cwd}");
+        }
+    }
+
+    #[test]
+    fn a_built_dll_is_a_launch_from_any_directory() {
+        let sigs = dll("Rota.Api");
+        for (command, cwd) in [
+            (
+                "dotnet Rota.Api.dll",
+                "/repo/artifacts/bin/Rota.Api/release",
+            ),
+            (
+                "dotnet artifacts/bin/Rota.Api/release/Rota.Api.dll",
+                "/repo",
+            ),
+            (
+                "nohup dotnet /abs/Rota.Api.dll --urls http://127.0.0.1:5391",
+                "/tmp",
+            ),
+            ("dotnet ./Rota.Api.dll --urls=http://x:1 --no-color", "/tmp"),
+            ("./w.sh dotnet Rota.Api.dll", "/tmp"),
+        ] {
+            assert!(shape(command, cwd, &sigs).is_some(), "{command}");
+        }
+        assert_eq!(
+            shape("dotnet Rota.Api.dll", "/tmp", &sigs),
+            Some(GuardShape::Dll)
+        );
+        assert_eq!(
+            shape("./w.sh dotnet Rota.Api.dll", "/tmp", &sigs),
+            Some(GuardShape::Wrapper)
+        );
+    }
+
+    #[test]
+    fn a_dll_that_is_not_the_service_or_has_a_subcommand_is_allowed() {
+        let sigs = dll("Rota.Api");
+        for command in [
+            "dotnet Other.dll",
+            "dotnet Rota.Api.dll.bak",
+            "dotnet Rota.Api.Tests.dll",
+            "dotnet NotRota.Api.dll",
+            "dotnet Rota.Api.dll migrate-database",
+            "dotnet Rota.Api.dll --urls http://x:1 migrate-database",
+            "dotnet Rota.Api.dll --urls=http://x:1 migrate-database",
+            "dotnet Rota.Api.dll -p 5000",
+            "dotnet --roll-forward Major Other.dll",
+            "echo dotnet Rota.Api.dll",
+            "cat Rota.Api.dll",
+            "ls Rota.Api.dll",
+            "Rota.Api.dll",
+        ] {
+            assert_eq!(shape(command, "/tmp", &sigs), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_dll_flag_value_may_follow_a_long_flag() {
+        let sigs = dll("Rota.Api");
+        assert!(hits(
+            "dotnet Rota.Api.dll --urls http://x:1 --environment Development",
+            &sigs
+        ));
+        assert!(hits("dotnet Rota.Api.dll --urls=http://x:1", &sigs));
+        assert!(!hits("dotnet Rota.Api.dll --urls http://x:1 extra", &sigs));
+    }
+
+    fn hits(command: &str, sigs: &[ServiceSignature]) -> bool {
+        guard_check(command, Path::new("/tmp"), sigs).is_some()
+    }
+
+    /// `vite` and the ways to run it, in `/repo/web`.
+    fn vite() -> Vec<ServiceSignature> {
+        let patterns: [Vec<TokenPattern>; 5] = [
+            vec![TokenPattern::NodeBin("vite".into())],
+            vec![exact("npx"), exact("vite")],
+            vec![exact("pnpm"), exact("exec"), exact("vite")],
+            vec![exact("yarn"), exact("vite")],
+            vec![exact("bunx"), exact("vite")],
+        ];
+        patterns
+            .into_iter()
+            .map(|prefix| {
+                let mut sig = signature(prefix, Some("/repo/web"));
+                sig.dir_flags = strings(&["--prefix", "-C", "--cwd", "--dir"]);
+                sig.excluded_words = strings(&[
+                    "build",
+                    "preview",
+                    "optimize",
+                    "--help",
+                    "--version",
+                    "-h",
+                    "-v",
+                ]);
+                sig.shape = GuardShape::Binary;
+                service("web", sig)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_binary_of_a_script_is_a_launch_in_its_directory() {
+        let sigs = vite();
+        for command in [
+            "npx vite --port 5299",
+            "vite",
+            "pnpm exec vite",
+            "yarn vite --host",
+            "bunx vite",
+            "node_modules/.bin/vite --host 127.0.0.1",
+            "./node_modules/.bin/vite",
+            "nohup npx vite --port 5299 &",
+            "npx --yes vite",
+        ] {
+            assert_eq!(
+                shape(command, "/repo/web", &sigs),
+                Some(GuardShape::Binary),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            shape("npx vite --prefix web", "/repo", &sigs),
+            Some(GuardShape::Binary)
+        );
+    }
+
+    #[test]
+    fn the_binary_of_a_script_that_does_not_launch_is_allowed() {
+        let sigs = vite();
+        for (command, cwd) in [
+            ("vite build", "/repo/web"),
+            ("npx vite preview --outDir x", "/repo/web"),
+            ("npx vite --help", "/repo/web"),
+            ("npx vite --version", "/repo/web"),
+            ("npx vite optimize", "/repo/web"),
+            ("npx vite --port 5299", "/repo/other"),
+            ("vite", "/repo"),
+            ("node_modules/.bin/vite --host 127.0.0.1", "/repo/api"),
+            ("pnpm exec vite", "/repo"),
+            ("echo vite", "/repo/web"),
+            ("grep vite package.json", "/repo/web"),
+            ("cat node_modules/.bin/vite", "/repo/web"),
+            ("npm run vite", "/repo/web"),
+            ("./scripts/vitest", "/repo/web"),
+        ] {
+            assert_eq!(shape(command, cwd, &sigs), None, "{command} in {cwd}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_of_a_command_is_not_a_run() {
+        let mut sigs = vite();
+        sigs.extend(api());
+        for command in [
+            "command -v vite",
+            "command -V vite",
+            "command -pv vite",
+            "command -vp vite",
+            "command -v dotnet run",
+            "nohup command -v vite",
+            "which vite",
+            "type vite",
+            "type -a vite",
+            "hash vite",
+            "whereis vite",
+            "env which vite",
+        ] {
+            assert_eq!(shape(command, "/repo/web", &sigs), None, "{command}");
+        }
+        assert_eq!(
+            shape("command vite", "/repo/web", &sigs),
+            Some(GuardShape::Binary)
+        );
+        assert_eq!(
+            shape("command -p vite", "/repo/web", &sigs),
+            Some(GuardShape::Binary)
+        );
+    }
+
+    #[test]
+    fn an_ordinary_tool_by_its_system_path_is_not_a_wrapper() {
+        let mut sigs = api();
+        sigs.extend(vite());
+        sigs.push(service(
+            "guarded",
+            signature(vec![exact("/repo/scripts/dev.sh")], None),
+        ));
+        for (command, cwd) in [
+            (
+                "/bin/echo dotnet run --project src/backend/Rota.Api",
+                "/repo",
+            ),
+            (
+                "/usr/bin/grep -rn dotnet run src",
+                "/repo/src/backend/Rota.Api",
+            ),
+            ("/usr/bin/which vite", "/repo/web"),
+            ("/usr/bin/shellcheck scripts/dev.sh", "/repo"),
+            (
+                "/usr/local/bin/tool dotnet run",
+                "/repo/src/backend/Rota.Api",
+            ),
+            ("/sbin/tool dotnet run", "/repo/src/backend/Rota.Api"),
+            ("/usr/sbin/tool dotnet run", "/repo/src/backend/Rota.Api"),
+            (
+                "nohup /usr/bin/echo dotnet run",
+                "/repo/src/backend/Rota.Api",
+            ),
+        ] {
+            assert_eq!(shape(command, cwd, &sigs), None, "{command}");
+        }
+        // The same path in a directory that is not a system one stays a wrapper.
+        for command in [
+            "/usr/binx/w.sh dotnet run --project src/backend/Rota.Api",
+            "/opt/bin/w.sh dotnet run --project src/backend/Rota.Api",
+            "/usr/bin/../../tmp/w.sh dotnet run --project src/backend/Rota.Api",
+            "./bin/w.sh dotnet run --project src/backend/Rota.Api",
+        ] {
+            assert_eq!(
+                shape(command, "/repo", &sigs),
+                Some(GuardShape::Wrapper),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_after_a_double_dash_is_a_dll_launch() {
+        let sigs = dll("Rota.Api");
+        for command in [
+            "dotnet Rota.Api.dll -- migrate",
+            "dotnet Rota.Api.dll --urls http://x:1 -- migrate",
+            "dotnet Rota.Api.dll -- --urls http://x:1",
+            "dotnet Rota.Api.dll -- a b c",
+        ] {
+            assert_eq!(shape(command, "/tmp", &sigs), None, "{command}");
+        }
+        assert_eq!(
+            shape("dotnet Rota.Api.dll --", "/tmp", &sigs),
+            Some(GuardShape::Dll)
+        );
+        assert_eq!(
+            shape("dotnet Rota.Api.dll --verbose seed", "/tmp", &sigs),
+            Some(GuardShape::Dll)
+        );
+    }
+
+    fn word() -> impl Strategy<Value = String> {
+        prop_oneof![
+            prop::sample::select(vec![
+                "dotnet",
+                "Rota.Api.dll",
+                "--urls",
+                "http://x:1",
+                "-p",
+                "--",
+                "./w.sh",
+                "nohup",
+                "vite",
+                "npx",
+                "build",
+                "bash",
+                "-c",
+                "'dotnet Rota.Api.dll'",
+                "cd",
+                "&&",
+                "env",
+            ])
+            .prop_map(str::to_owned),
+            "[ -~]{0,6}",
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn the_new_pattern_and_flag_never_panic(words in prop::collection::vec(word(), 0..12)) {
+            let command = words.join(" ");
+            let mut sigs = dll("Rota.Api");
+            sigs.extend(vite());
+            sigs.extend(api());
+            let _ = guard_check(&command, Path::new("/repo/web"), &sigs);
+        }
+
+        #[test]
+        fn a_dll_with_only_flags_and_values_after_it_is_a_launch(
+            flags in prop::collection::vec(
+                ("--[a-z]{1,8}", prop::option::of("[a-z0-9:/.]{1,10}")),
+                0..4,
+            ),
+        ) {
+            let tail = flags
+                .iter()
+                .map(|(flag, value)| value.as_ref().map_or_else(
+                    || flag.clone(),
+                    |v| format!("{flag} {v}"),
+                ))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let command = format!("dotnet Rota.Api.dll {tail}");
+            prop_assert!(hits(&command, &dll("Rota.Api")), "{}", command);
+        }
+
+        #[test]
+        fn a_dll_followed_by_a_bare_word_is_never_a_launch(
+            word in "[a-z][a-z-]{0,10}",
+            flag in prop::option::of("--[a-z]{1,6}=[a-z]{1,6}"),
+        ) {
+            let command = format!(
+                "dotnet Rota.Api.dll {} {word}",
+                flag.unwrap_or_default()
+            );
+            prop_assert!(!hits(&command, &dll("Rota.Api")), "{}", command);
+        }
+
+        #[test]
+        fn a_wrapper_path_before_a_launch_is_always_a_wrapper(
+            dir in "[a-z]{1,6}",
+            script in "[a-z]{1,6}",
+        ) {
+            let command = format!("./{dir}/{script}.sh dotnet run --project src/backend/Rota.Api");
+            prop_assert_eq!(
+                shape(&command, "/repo", &api()),
+                Some(GuardShape::Wrapper),
+                "{}",
+                command
+            );
+        }
+
+        #[test]
+        fn a_program_under_a_system_bin_dir_is_never_a_wrapper(
+            dir in prop::sample::select(vec![
+                "/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin", "//usr//bin", "/usr/bin/.",
+            ]),
+            program in "[a-z]{1,8}".prop_filter("not a wrapper word of the scanner", |p| {
+                !["dotnet", "sh", "env", "exec", "time", "nohup", "bash", "zsh", "dash", "setsid", "command", "timeout"]
+                    .contains(&p.as_str())
+            }),
+            tail in prop::sample::select(vec![
+                "dotnet run --project src/backend/Rota.Api",
+                "dotnet watch",
+                "-x dotnet run",
+            ]),
+        ) {
+            let command = format!("{dir}/{program} {tail}");
+            prop_assert_ne!(
+                shape(&command, "/repo/src/backend/Rota.Api", &api()),
+                Some(GuardShape::Wrapper),
+                "{}",
+                command
+            );
+        }
+
+        #[test]
+        fn nothing_after_a_double_dash_is_ever_a_dll_launch(
+            before in "( --?[a-z]{1,6}( [a-z0-9]{1,5})?){0,2}",
+            after in "[a-z0-9]{1,6}( [ -~]{0,6})?",
+        ) {
+            let command = format!("dotnet Rota.Api.dll{before} -- {after}");
+            prop_assert!(!hits(&command, &dll("Rota.Api")), "{}", command);
+        }
+
+        #[test]
+        fn a_word_without_a_slash_is_never_a_wrapper(
+            program in "[a-z]{1,8}".prop_filter("not a wrapper word of the scanner", |p| {
+                !["dotnet", "sh", "env", "exec", "time", "nohup", "bash", "zsh", "dash", "setsid", "command", "timeout"]
+                    .contains(&p.as_str())
+            }),
+        ) {
+            let command = format!("{program} dotnet run --project src/backend/Rota.Api");
+            prop_assert_eq!(shape(&command, "/repo", &api()), None, "{}", command);
         }
     }
 }

@@ -3,22 +3,25 @@
 
 mod common;
 
-use common::{MAIN, WT, grant, hold, project, running, svc, world};
+use common::{MAIN, WT, grant, hold, project, running, running_variant, svc, with_variant, world};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use timeshare_app::config::VariantService;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::git::CheckoutInfo;
 use timeshare_app::ports::port_probe::ListenerInfo;
 use timeshare_app::ports::session::{CallerHint, CallerIdentity, IdSourceKind, IdentityError};
 use timeshare_app::ports::store::StateStore;
 use timeshare_app::testing::{self, FakeSessions, TestResult, World, expect_err};
-use timeshare_app::usecases::list::{ListReport, ListRequest, context_block, list};
+use timeshare_app::usecases::list::{
+    Audience, ListReport, ListRequest, context_block, intro_block, list,
+};
 use timeshare_domain::claim::{Claim, Note};
 use timeshare_domain::fingerprint::{Fingerprint, ReloadMode};
-use timeshare_domain::ids::{CapabilityName, ProjectId, SessionId};
-use timeshare_domain::instance::Instance;
+use timeshare_domain::ids::{CapabilityName, InstanceId, ProjectId, ServiceName, SessionId};
+use timeshare_domain::instance::{Blocker, Hold, Instance, InstanceState};
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
 
@@ -552,6 +555,241 @@ fn ls_and_context_warn_about_a_possible_orphan_group() -> TestResult {
     assert_eq!(
         block_lines(&report)?[1],
         format!("[timeshare] warning: {warning}")
+    );
+    Ok(())
+}
+
+#[test]
+fn the_intro_of_a_subagent_lacks_the_line_about_subagents() -> TestResult {
+    let world = world(&[svc("web"), svc("api")], &[]);
+    let deps = world.deps();
+    let loaded = deps
+        .config
+        .load(MAIN.as_ref(), &deps.runtimes)?
+        .ok_or("no config")?;
+
+    let main = intro_block(&loaded.config, Audience::Main).ok_or("no main intro")?;
+    let subagent = intro_block(&loaded.config, Audience::Subagent).ok_or("no subagent intro")?;
+
+    assert_eq!(
+        subagent.lines().collect::<Vec<_>>(),
+        [
+            "[timeshare] This project's dev servers run through timeshare. Services: api, web.",
+            "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
+            "[timeshare] For a separate instance with other settings (for example a test database): `up <service> --variant NAME --env KEY=VALUE` makes one.",
+            "[timeshare] When you have finished: `leave`. To free the port immediately: `leave` with now.",
+        ]
+    );
+    assert_eq!(
+        main.lines().take(4).collect::<Vec<_>>(),
+        subagent.lines().collect::<Vec<_>>()
+    );
+    assert!(main.contains("Tell each subagent"), "{main}");
+    assert!(!subagent.contains("Tell each subagent"), "{subagent}");
+    Ok(())
+}
+
+#[test]
+fn ls_compares_a_variant_instance_with_the_launch_config_of_its_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let settings = VariantService {
+        args: vec!["--vflag".into()],
+        ..VariantService::default()
+    };
+    with_variant(&world, "testdb", None, &[("web", settings.clone())])?;
+    let mut inst = running_variant(&world, "web", MAIN, 1000, "testdb")?;
+    inst.config_hash = Some(svc("web").in_variant(Some(&settings)).launch_hash());
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+    assert_eq!(report.instances[0].stale, None);
+
+    inst.config_hash = Some(svc("web").launch_hash());
+    world.store().put_instance(&inst)?;
+    let report = list(&world.deps(), &request(MAIN))?;
+    assert_eq!(report.instances[0].stale, Some(vec!["config".to_owned()]));
+    Ok(())
+}
+
+#[test]
+fn the_context_line_of_a_variant_instance_names_the_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    let mut inst = running_variant(&world, "web", MAIN, 1000, "testdb")?;
+    inst.url = "http://localhost:3000".into();
+    hold(&world, &mut inst, "s-ab12", HolderKind::Agent)?;
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(
+        block_lines(&report)?[1],
+        "timeshare: web running at http://localhost:3000 (ready, variant testdb, held by 1 session: s-ab12). Join with: timeshare up web --variant testdb"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_held_instance_line_says_what_it_waits_for() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 1000)?;
+    inst.url = "http://localhost:3000".into();
+    inst.state = InstanceState::Starting;
+    inst.readiness = None;
+    let blocker = |service: &str| Blocker {
+        instance: InstanceId(format!("demo.{service}.1.0")),
+        generation: inst.generation.clone(),
+        service: ServiceName(service.into()),
+    };
+    inst.hold = Some(Hold {
+        waits_for: vec![blocker("api"), blocker("db")],
+        until: Timestamp(9_000_000),
+    });
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(
+        block_lines(&report)?[1],
+        "timeshare: web running at http://localhost:3000 (starting (waiting for api, db), no holders). Join with: timeshare up web"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stale_hold_of_a_ready_instance_adds_no_waiting_words() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 1000)?;
+    inst.url = "http://localhost:3000".into();
+    inst.state = InstanceState::Ready;
+    inst.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: inst.generation.clone(),
+            service: ServiceName("api".into()),
+        }],
+        until: Timestamp(9_000_000),
+    });
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    let line = block_lines(&report)?[1].clone();
+    assert!(line.contains("(ready, no holders)"), "{line}");
+    assert!(!line.contains("waiting"), "{line}");
+    Ok(())
+}
+
+#[test]
+fn a_held_instance_has_no_uptime_yet() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 1000)?;
+    inst.state = InstanceState::Starting;
+    inst.readiness = None;
+    inst.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: inst.generation.clone(),
+            service: ServiceName("api".into()),
+        }],
+        until: Timestamp(9_000_000),
+    });
+    world.store().put_instance(&inst)?;
+    world.clock().advance(Duration::from_secs(90));
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(report.instances[0].uptime, Duration::ZERO);
+    Ok(())
+}
+
+#[test]
+fn an_instance_without_a_dependency_says_so() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut inst = running(&world, "web", MAIN, 1000)?;
+    inst.url = "http://localhost:3000".into();
+    inst.missing_deps = vec![ServiceName("api".into())];
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(
+        block_lines(&report)?[1],
+        "timeshare: web (without api) running at http://localhost:3000 (ready, no holders). Join with: timeshare up web"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_context_line_of_a_variant_instance_after_the_worktree_part() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    let mut inst = running_variant(&world, "web", WT, 1000, "testdb")?;
+    inst.worktree = true;
+    inst.branch = Some("feat".into());
+    inst.url = "http://localhost:3000".into();
+    world.store().put_instance(&inst)?;
+
+    let report = list(&world.deps(), &request(WT))?;
+
+    let line = &block_lines(&report)?[1];
+    assert!(
+        line.contains("(ready, worktree feat, variant testdb, no holders)"),
+        "{line}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ls_warns_when_the_variant_of_an_instance_left_the_config() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    running_variant(&world, "web", MAIN, 1000, "gone")?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    let warning = &report.warnings[0];
+    assert!(
+        warning.contains("web") && warning.contains("variant 'gone'"),
+        "{warning}"
+    );
+    assert!(warning.contains("timeshare.toml"), "{warning}");
+    Ok(())
+}
+
+#[test]
+fn ls_does_not_warn_for_a_variant_that_the_config_has() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    running_variant(&world, "web", MAIN, 1000, "testdb")?;
+
+    let report = list(&world.deps(), &request(MAIN))?;
+
+    assert_eq!(report.warnings, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn the_intro_names_the_variants_of_the_config() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    with_variant(&world, "testdb", None, &[])?;
+    with_variant(&world, "load", None, &[])?;
+    let deps = world.deps();
+    let loaded = deps
+        .config
+        .load(MAIN.as_ref(), &deps.runtimes)?
+        .ok_or("no config")?;
+
+    let intro = intro_block(&loaded.config, Audience::Subagent).ok_or("no intro")?;
+
+    assert_eq!(
+        intro.lines().collect::<Vec<_>>(),
+        [
+            "[timeshare] This project's dev servers run through timeshare. Services: web.",
+            "[timeshare] To use one: MCP tool `up` or `timeshare up <service>`. It returns the URL. Do not start a service directly.",
+            "[timeshare] For a separate instance with other settings (for example a test database): `up <service>` with variant. Variants: load, testdb.",
+            "[timeshare] When you have finished: `leave`. To free the port immediately: `leave` with now.",
+        ]
     );
     Ok(())
 }

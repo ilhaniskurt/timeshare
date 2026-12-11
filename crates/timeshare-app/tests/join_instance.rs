@@ -5,11 +5,12 @@ mod common;
 
 use common::{
     MAIN, WT, as_human, hold, human_key, name, other_project, project, running, running_elsewhere,
-    svc, world,
+    running_variant, svc, with_variant, world,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use timeshare_app::config::VariantService;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::store::StateStore;
 use timeshare_app::testing::{CallbackLog, TestResult, World, expect_err};
@@ -478,5 +479,44 @@ fn join_notices_a_replaced_print_under_the_same_generation() -> TestResult {
     log.check()?;
     let claim = claim_of(&world, &wt.id)?.ok_or("no claim")?;
     assert_eq!(claim.mismatch, None);
+    Ok(())
+}
+
+#[test]
+fn join_of_a_variant_instance_compares_the_launch_config_of_its_variant() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let settings = VariantService {
+        args: vec!["--vflag".into()],
+        ..VariantService::default()
+    };
+    with_variant(&world, "testdb", None, &[("web", settings.clone())])?;
+    let mut wt = running_variant(&world, "web", WT, 100, "testdb")?;
+    wt.config_hash = Some(svc("web").in_variant(Some(&settings)).launch_hash());
+    world.store().put_instance(&wt)?;
+    world
+        .fingerprinter()
+        .set(MAIN, wt.fingerprint_at_start.clone());
+
+    join_instance(&world.deps(), MAIN.as_ref(), &wt.id)?;
+
+    let claim = claim_of(&world, &wt.id)?.ok_or("no claim")?;
+    assert_eq!(claim.mismatch, None);
+    Ok(())
+}
+
+#[test]
+fn join_of_a_variant_instance_that_the_viewer_config_lacks_records_config() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    as_human(&world);
+    let wt = running_variant(&world, "web", WT, 100, "testdb")?;
+    world
+        .fingerprinter()
+        .set(MAIN, wt.fingerprint_at_start.clone());
+
+    join_instance(&world.deps(), MAIN.as_ref(), &wt.id)?;
+
+    let claim = claim_of(&world, &wt.id)?.ok_or("no claim")?;
+    assert_eq!(claim.mismatch, Some(vec!["config".to_owned()]));
     Ok(())
 }

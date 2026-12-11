@@ -94,23 +94,23 @@ fn update_check_with_other_schema_reports_and_does_not_exit_19() -> TestResult {
     world.installed_from(&world.checkout())?;
     let dir = world.state.path().join("instances");
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("future.json"), r#"{"schema":2,"value":{}}"#)?;
+    fs::write(dir.join("future.json"), r#"{"schema":3,"value":{}}"#)?;
 
     let out = update(&world, &["--check"]).output()?;
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     let text = stdout_of(&out);
     assert!(
-        text.contains("state    found schema 2 files; this timeshare uses schema 1"),
+        text.contains("state    found schema 3 files; this timeshare uses schema 2"),
         "{text}"
     );
-    assert!(text.contains("running  1 unreadable, schema 2"), "{text}");
+    assert!(text.contains("running  1 unreadable, schema 3"), "{text}");
 
     let out = update(&world, &["--check", "--json"]).output()?;
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     let env: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(
         env["data"]["other_schema_files"],
-        serde_json::json!({"2": 1})
+        serde_json::json!({"3": 1})
     );
 
     let out = update(&world, &["--yes"]).output()?;
@@ -121,11 +121,11 @@ fn update_check_with_other_schema_reports_and_does_not_exit_19() -> TestResult {
 #[test]
 fn update_reads_the_new_schema_after_the_progress_line() -> TestResult {
     let world = InstallWorld::new(FAKES)?;
-    world.new_schema(2)?;
+    world.new_schema(3)?;
     let out = update(&world, &["--yes"]).output()?;
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     assert!(
-        stdout_of(&out).contains("schema 1 → 2"),
+        stdout_of(&out).contains("schema 2 → 3"),
         "{}",
         stdout_of(&out)
     );
@@ -140,7 +140,7 @@ fn update_reads_the_new_schema_after_the_progress_line() -> TestResult {
 #[test]
 fn update_plugin_only_never_builds() -> TestResult {
     let world = InstallWorld::new(FAKES)?;
-    world.new_schema(2)?;
+    world.new_schema(3)?;
     let out = update(&world, &["--yes", "--plugin-only"]).output()?;
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     assert_eq!(cargo_log(&world), Vec::<String>::new());
@@ -401,7 +401,7 @@ fn update_plugin_failure_records_the_printed_error_code() -> TestResult {
     world.flag("claude_fail")?;
     let out = update(&world, &["--yes", "--json"]).output()?;
     assert_eq!(out.status.code(), Some(20), "{}", stderr_of(&out));
-    assert_eq!(counter(&world, "cmd.cli.update")?, 1);
+    assert_eq!(counter(&world, "cmd.human.cli.update")?, 1);
     assert_eq!(counter(&world, "err.external_failed")?, 1);
     assert_eq!(counter(&world, "err.internal")?, 0);
     Ok(())

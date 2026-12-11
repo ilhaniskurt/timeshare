@@ -1,7 +1,7 @@
 //! The text of `dev up` and `dev down`.
 
 use super::{HolderView, holders_text, warning_lines};
-use crate::term::up_live::QUICK_MS;
+use crate::term::up_live::{QUICK_MS, waiting_text};
 use serde::Serialize;
 use timeshare_app::usecases::dev::DownReport;
 use timeshare_app::usecases::up_observer::LISTENING_WARNING;
@@ -9,6 +9,12 @@ use timeshare_domain::dev_run::{DevRunLine, DevRunRecord, DevRunStep, DevRunVerb
 use timeshare_domain::instance::ReadinessOutcome;
 
 const VERB: usize = 9;
+
+/// `web: waiting for api, db`: a committed instance that is held for the builds of other
+/// services. `web: waiting` when no name is known.
+pub(crate) fn waiting_line(service: &str, waits_for: &[String]) -> String {
+    format!("{service}: {}", waiting_text(waits_for))
+}
 
 /// The line of `line` in a table whose first column is `names` wide, or nothing. A
 /// `Ready` line can have a second line, the warning of the outcome.
@@ -23,6 +29,10 @@ fn line_in(line: &DevRunLine, names: usize, urls: usize) -> Option<String> {
         DevRunStep::Planned { waits_for } => {
             let each: Vec<&str> = waits_for.iter().map(|s| s.0.as_str()).collect();
             (format!("waits for {}", each.join(", ")), None)
+        }
+        DevRunStep::Waiting { waits_for } => {
+            let each: Vec<String> = waits_for.iter().map(|s| s.0.clone()).collect();
+            return Some(waiting_line(service, &each));
         }
         DevRunStep::Committed {
             url,
@@ -136,7 +146,9 @@ pub(crate) fn run_view(record: &DevRunRecord) -> RunView {
                 action: verb.as_str(),
                 started_by: started_by.clone(),
             }),
-            DevRunStep::Planned { .. } | DevRunStep::Ready { .. } => None,
+            DevRunStep::Planned { .. } | DevRunStep::Waiting { .. } | DevRunStep::Ready { .. } => {
+                None
+            }
         })
         .collect();
     RunView {
@@ -319,6 +331,30 @@ mod tests {
         assert_eq!(
             up_line(&planned("web", &["api", "db"]), 3).as_deref(),
             Some("web  waits for api, db")
+        );
+    }
+
+    #[test]
+    fn a_held_instance_says_what_it_waits_for() {
+        let waiting = |names: &[&str]| DevRunLine {
+            service: name("web"),
+            step: DevRunStep::Waiting {
+                waits_for: names.iter().map(|s| name(s)).collect(),
+            },
+        };
+        assert_eq!(
+            up_line(&waiting(&["api", "db"]), 3).as_deref(),
+            Some("web: waiting for api, db")
+        );
+        assert_eq!(up_line(&waiting(&[]), 3).as_deref(), Some("web: waiting"));
+        let mut lines = UpLines::new();
+        assert_eq!(lines.push(&planned("web", &["api"])), Vec::<String>::new());
+        assert_eq!(
+            lines.push(&waiting(&["api"])),
+            [
+                "web  waits for api".to_owned(),
+                "web: waiting for api".to_owned()
+            ]
         );
     }
 

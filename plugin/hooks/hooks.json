@@ -12,10 +12,16 @@
     "PostToolUse": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/timeshare\" __hook", "timeout": 5 }] }
     ],
+    "PostToolUseFailure": [
+      { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/timeshare\" __hook", "timeout": 5 }] }
+    ],
     "Stop": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/timeshare\" __hook", "timeout": 5 }] }
     ],
     "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/timeshare\" __hook", "timeout": 5 }] }
+    ],
+    "SubagentStart": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/timeshare\" __hook", "timeout": 5 }] }
     ]
   }

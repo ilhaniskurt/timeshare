@@ -11,7 +11,7 @@ use crate::usecases::up_observer::{Silent, UpOptions};
 use crate::usecases::up_plan::{UpCtx, plan_up};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName, VariantName};
 use timeshare_domain::instance::ReadinessOutcome;
 use timeshare_domain::resolution::Mode;
 
@@ -25,6 +25,15 @@ pub struct UpRequest {
     pub shared_deps: bool,
     pub take: Take,
     pub note: Option<String>,
+    /// Start and join the services in this variant of the config; `None` is the default.
+    pub variant: Option<VariantName>,
+    /// `--env` pairs for the services the caller names (not their dependencies). They need a
+    /// variant. Kept in the state directory, so they are not for secrets.
+    pub env: BTreeMap<String, String>,
+    /// `--start-order` values for this call: they replace `start_order` of the config.
+    pub start_order: BTreeMap<ServiceName, u16>,
+    /// Do not wait for, or hold for, the dependencies of the named services.
+    pub no_deps: bool,
     pub hint: CallerHint,
 }
 
@@ -39,6 +48,11 @@ pub enum UpAction {
     RestartedCrashed,
     /// Restarted in place by `restart`.
     Restarted,
+    /// Joined, and relaunched to give it the dependencies it ran without. `despite` holds
+    /// the groups that differed, when the join was one despite a mismatch.
+    Reconnected {
+        despite: Option<Vec<String>>,
+    },
 }
 
 /// The outcome for one service.
@@ -49,11 +63,18 @@ pub struct ServiceReport {
     pub url: String,
     pub port: u16,
     pub action: UpAction,
+    /// The variant the instance runs in; `None` for a default instance.
+    pub variant: Option<VariantName>,
     pub readiness: Option<ReadinessOutcome>,
     pub holders: Vec<HolderLine>,
     pub capabilities: BTreeMap<CapabilityName, bool>,
     pub stale: Option<Vec<String>>,
     pub warnings: Vec<String>,
+    /// The services of the blockers the instance was held for at the first poll that saw
+    /// the hold; empty when it was never held.
+    pub waited_for: Vec<ServiceName>,
+    /// The dependencies the instance runs without (`Instance.missing_deps`).
+    pub without: Vec<ServiceName>,
 }
 
 /// The outcome of `up`, dependencies first.

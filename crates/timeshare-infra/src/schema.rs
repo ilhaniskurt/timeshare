@@ -31,6 +31,12 @@ pub fn json_schema(registry: &RuntimeRegistry) -> Value {
                 "type": "object",
                 "additionalProperties": {"$ref": "#/$defs/profile"},
             },
+            "variants": {
+                "type": "object",
+                "propertyNames": {"pattern": NAME_PATTERN},
+                "additionalProperties": {"$ref": "#/$defs/variant"},
+                "description": "Named sets of overrides for the services of the project.",
+            },
         },
         "$defs": {
             "capability": {
@@ -50,6 +56,8 @@ pub fn json_schema(registry: &RuntimeRegistry) -> Value {
                     "mode": {"enum": ["here", "auto", "shared"], "default": "here"},
                 },
             },
+            "variant": variant_schema(),
+            "variant_service": variant_service_schema(),
             "ready": {
                 "type": "object",
                 "additionalProperties": false,
@@ -78,18 +86,46 @@ pub fn json_schema(registry: &RuntimeRegistry) -> Value {
     })
 }
 
+fn variant_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "linger": {"type": "string", "description": "How long an instance of this variant without holders stays up, e.g. \"1m\". Without it, 2m (the agent_linger of the user config), whoever started it."},
+            "services": {
+                "type": "object",
+                "propertyNames": {"pattern": NAME_PATTERN},
+                "additionalProperties": {"$ref": "#/$defs/variant_service"},
+            },
+        },
+    })
+}
+
+fn variant_service_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "env": {"type": "object", "additionalProperties": {"type": "string"}},
+            "args": {"type": "array", "items": {"type": "string"}},
+            "env_file": {"type": "string", "minLength": 1, "description": "A file of KEY=VALUE lines: absolute, `~/...` or relative to the project root. The place for a secret."},
+        },
+    })
+}
+
 fn common_properties() -> Map<String, Value> {
     let strings = json!({"type": "array", "items": {"type": "string"}});
     let Value::Object(map) = json!({
         "enabled": {"type": "boolean", "default": true},
         "preferred_port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "max_instances": {"type": "integer", "minimum": 1},
-        "linger": {"type": "string", "default": "10m", "description": "How long an instance without holders stays up, e.g. \"10m\"."},
+        "linger": {"type": "string", "description": "How long an instance without holders stays up, e.g. \"10m\". Without it, an instance that a person started stays up 10m and one that an agent started 2m (user config: [defaults] linger and agent_linger). An instance in a variant does not use this key."},
         "guard": {"type": "array", "items": {"type": "string", "pattern": "^\\S+$"}, "description": "Script paths that agents must not run directly."},
         "ready": {"$ref": "#/$defs/ready"},
         "capabilities": strings,
         "without": {"$ref": "#/$defs/without"},
         "depends_on": strings,
+        "start_order": {"type": "integer", "minimum": 0, "maximum": 65535, "description": "Launch rank within one checkout: a service with a lower number starts first and equal numbers start together. A service must not have a lower number than a service it depends on (when both have one)."},
         "env": {"type": "object", "additionalProperties": {"type": "string"}},
         "args": strings,
         "scheme": {"enum": ["http", "https"]},
@@ -134,6 +170,7 @@ mod tests {
     use super::*;
     use crate::config_toml::{
         CAPABILITY_KEYS, COMMON_SERVICE_KEYS, PROFILE_KEYS, READY_KEYS, TOGGLE_KEYS, TOP_KEYS,
+        VARIANT_KEYS, VARIANT_SERVICE_KEYS,
     };
 
     fn sorted(keys: &[&str]) -> Vec<String> {
@@ -160,6 +197,11 @@ mod tests {
             ("/$defs/capability/properties", &CAPABILITY_KEYS[..]),
             ("/$defs/profile/properties", &PROFILE_KEYS[..]),
             ("/$defs/ready/properties", &READY_KEYS[..]),
+            ("/$defs/variant/properties", &VARIANT_KEYS[..]),
+            (
+                "/$defs/variant_service/properties",
+                &VARIANT_SERVICE_KEYS[..],
+            ),
             (
                 "/$defs/without/additionalProperties/properties",
                 &TOGGLE_KEYS[..],

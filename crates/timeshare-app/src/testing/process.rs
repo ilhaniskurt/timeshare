@@ -181,7 +181,9 @@ struct ProcState {
     terminated: Vec<(u32, StopSignal)>,
     killed: Vec<u32>,
     notified: Vec<ProcessIdentity>,
+    supervisors_terminated: Vec<ProcessIdentity>,
     notify_failure: Option<SignalError>,
+    terminate_failure: Option<SignalError>,
     adopted_failure: Option<SignalError>,
     adopted_kills: usize,
     own: Option<ProcessIdentity>,
@@ -326,6 +328,10 @@ impl FakeProcesses {
     pub fn fail_notify_next(&self, e: SignalError) {
         lock_of(&self.state).notify_failure = Some(e);
     }
+    /// The next `terminate_supervisor` of a proven supervisor returns `e` and signals nothing.
+    pub fn fail_terminate_supervisor_next(&self, e: SignalError) {
+        lock_of(&self.state).terminate_failure = Some(e);
+    }
     /// The next `kill_adopted` returns `e` and kills nothing, like the real one when
     /// adopted processes stay alive (`Io`) or one is not proven (`Unproven`).
     pub fn fail_adopted_next(&self, e: SignalError) {
@@ -334,6 +340,10 @@ impl FakeProcesses {
     /// Supervisors notified, in order.
     pub fn notified(&self) -> Vec<ProcessIdentity> {
         lock_of(&self.state).notified.clone()
+    }
+    /// Supervisors sent `terminate_supervisor`, in order. Only a proven one is recorded.
+    pub fn supervisors_terminated(&self) -> Vec<ProcessIdentity> {
+        lock_of(&self.state).supervisors_terminated.clone()
     }
     /// How often `kill_adopted` ran.
     pub fn adopted_kills(&self) -> usize {
@@ -457,6 +467,15 @@ impl ProcessSignaller for FakeProcesses {
             return Err(e);
         }
         st.notified.push(s.clone());
+        Ok(())
+    }
+    fn terminate_supervisor(&self, s: &ProcessIdentity) -> Result<(), SignalError> {
+        let mut st = lock_of(&self.state);
+        st.require_same(s)?;
+        if let Some(e) = st.terminate_failure.take() {
+            return Err(e);
+        }
+        st.supervisors_terminated.push(s.clone());
         Ok(())
     }
 }

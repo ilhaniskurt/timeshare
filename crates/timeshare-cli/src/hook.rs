@@ -22,7 +22,10 @@ use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::activity::{ActivityKind, record_activity, track_activity};
 use timeshare_app::usecases::events::{events, events_text};
 use timeshare_app::usecases::guard::guard_command;
-use timeshare_app::usecases::session_hooks::{EndReason, session_end, session_start};
+use timeshare_app::usecases::session_hooks::{
+    EndReason, StartContext, session_end, session_start, subagent_start,
+};
+use timeshare_domain::guard::is_timeshare_up;
 use timeshare_domain::session::HolderKind;
 use timeshare_domain::telemetry::Fact;
 
@@ -43,6 +46,31 @@ struct HookPayload {
     source: Option<String>,
     tool_name: Option<String>,
     tool_input: Option<Value>,
+    /// Set when the hook runs for a subagent.
+    agent_id: Option<String>,
+    #[expect(dead_code, reason = "no counter or text reads the agent type yet")]
+    agent_type: Option<String>,
+}
+
+impl HookPayload {
+    /// Whether the hook fired inside a subagent.
+    fn in_subagent(&self) -> bool {
+        self.agent_id.as_deref().is_some_and(|id| !id.is_empty())
+    }
+
+    /// Whether the tool call is `up`: the MCP tool of a timeshare server, or a Bash command
+    /// with a `timeshare up` call.
+    fn is_up_call(&self) -> bool {
+        let Some(tool) = self.tool_name.as_deref() else {
+            return false;
+        };
+        if tool == "Bash" {
+            return bash_command(self).is_some_and(is_timeshare_up);
+        }
+        tool.strip_prefix("mcp__")
+            .and_then(|rest| rest.strip_suffix("__up"))
+            .is_some_and(|server| server.contains("timeshare"))
+    }
 }
 
 /// The hook events timeshare acts on.
@@ -52,18 +80,23 @@ enum HookEvent {
     UserPromptSubmit,
     PreToolUse,
     PostToolUse,
+    /// A tool call that failed: an MCP error result, or a Bash exit code other than 0.
+    PostToolUseFailure,
     Stop,
     SessionEnd,
+    SubagentStart,
 }
 
 impl HookEvent {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::SessionStart,
         Self::UserPromptSubmit,
         Self::PreToolUse,
         Self::PostToolUse,
+        Self::PostToolUseFailure,
         Self::Stop,
         Self::SessionEnd,
+        Self::SubagentStart,
     ];
 
     /// The event with this Claude Code name; `None` for an event timeshare ignores.
@@ -78,8 +111,10 @@ impl HookEvent {
             Self::UserPromptSubmit => "UserPromptSubmit",
             Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
+            Self::PostToolUseFailure => "PostToolUseFailure",
             Self::Stop => "Stop",
             Self::SessionEnd => "SessionEnd",
+            Self::SubagentStart => "SubagentStart",
         }
     }
 }
@@ -182,20 +217,35 @@ fn dispatch(
                         caller: HolderKind::Agent,
                     });
                 }
-                Ok(started.map(|c| context(event, &c)))
+                Ok(start_context(event, started))
             }
             None => news(ActivityKind::Start),
         },
-        HookEvent::UserPromptSubmit | HookEvent::PostToolUse => news(ActivityKind::Active),
+        HookEvent::SubagentStart => match project {
+            Some(cwd) => Ok(start_context(event, subagent_start(&deps, cwd, &hint)?)),
+            None => Ok(None),
+        },
+        HookEvent::UserPromptSubmit => news(ActivityKind::Active),
+        // A failed `up` is still an `up` that the subagent called.
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure => {
+            // Counted before the activity, so that a failure there loses nothing.
+            if input.in_subagent() && input.is_up_call() {
+                count(Fact::SubagentUp);
+            }
+            news(ActivityKind::Active)
+        }
         HookEvent::PreToolUse => {
             if input.tool_name.as_deref() == Some("Bash")
                 && let Some(command) = bash_command(input)
                 && let Some(cwd) = project
             {
                 match guard_command(&deps, cwd, command) {
-                    Ok(Some(reason)) => {
-                        count(Fact::GuardDenied);
-                        return Ok(Some(deny(&reason)));
+                    Ok(Some(denial)) => {
+                        count(Fact::GuardDenied {
+                            shape: denial.shape,
+                            subagent: input.in_subagent(),
+                        });
+                        return Ok(Some(deny(&denial.reason)));
                     }
                     Ok(None) => {}
                     // A guard that fails never denies; the activity still counts.
@@ -239,10 +289,26 @@ fn bash_command(input: &HookPayload) -> Option<&str> {
 }
 
 fn context(event: HookEvent, text: &str) -> String {
+    context_json(event, &cap(text, CONTEXT_CAP))
+}
+
+/// The context of a start hook, or `None` when it is empty. `CONTEXT_CAP` cuts the instance
+/// lines only: the intro is static and always complete.
+fn start_context(event: HookEvent, parts: StartContext) -> Option<String> {
+    let instances = parts.instances.map(|text| cap(&text, CONTEXT_CAP));
+    let text = [parts.intro, instances]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then(|| context_json(event, &text))
+}
+
+fn context_json(event: HookEvent, text: &str) -> String {
     json!({
         "hookSpecificOutput": {
             "hookEventName": event.name(),
-            "additionalContext": cap(text, CONTEXT_CAP),
+            "additionalContext": text,
         }
     })
     .to_string()
@@ -302,6 +368,7 @@ fn log_error(state: &Path, event: &str, why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use timeshare_app::testing::TestResult;
 
     #[test]
     fn every_event_parses_from_its_name_and_others_do_not() {
@@ -333,5 +400,54 @@ mod tests {
         assert_eq!(cap("abcd", 3), "ab…");
         assert_eq!(cap("日本語です", 4), "日本語…");
         assert_eq!(cap("", 3), "");
+    }
+
+    fn additional_context(out: Option<String>) -> TestResult<String> {
+        let json: Value = serde_json::from_str(&out.ok_or("no output")?)?;
+        Ok(json["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .ok_or("no additionalContext")?
+            .to_owned())
+    }
+
+    #[test]
+    fn the_cap_of_a_start_hook_cuts_the_instance_block_only() -> TestResult {
+        let intro = format!("[timeshare] intro\n{}", "i".repeat(CONTEXT_CAP));
+        let parts = StartContext {
+            intro: Some(intro.clone()),
+            instances: Some(format!("head\n{}", "x".repeat(CONTEXT_CAP))),
+        };
+
+        let out = additional_context(start_context(HookEvent::SessionStart, parts))?;
+
+        assert!(
+            out.starts_with(&format!("{intro}\nhead\n")),
+            "the intro is complete"
+        );
+        assert_eq!(out.chars().count() - intro.chars().count() - 1, CONTEXT_CAP);
+        assert!(out.ends_with('…'));
+        Ok(())
+    }
+
+    #[test]
+    fn an_intro_over_the_cap_without_instances_is_not_cut() -> TestResult {
+        let intro = "i".repeat(CONTEXT_CAP + 500);
+        let parts = StartContext {
+            intro: Some(intro.clone()),
+            instances: None,
+        };
+
+        let out = additional_context(start_context(HookEvent::SessionStart, parts))?;
+
+        assert_eq!(out, intro);
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_start_context_prints_nothing() {
+        assert_eq!(
+            start_context(HookEvent::SessionStart, StartContext::default()),
+            None
+        );
     }
 }

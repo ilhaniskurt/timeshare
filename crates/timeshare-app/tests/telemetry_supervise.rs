@@ -19,8 +19,8 @@ use timeshare_app::usecases::leave::{Target, leave};
 use timeshare_app::usecases::supervise::{Next, Supervisor};
 use timeshare_app::usecases::sweep::sweep;
 use timeshare_domain::claim::Claim;
-use timeshare_domain::ids::SessionId;
-use timeshare_domain::instance::{Instance, InstanceState, StopReason};
+use timeshare_domain::ids::{InstanceId, ServiceName, SessionId};
+use timeshare_domain::instance::{Blocker, Hold, Instance, InstanceState, StopReason};
 use timeshare_domain::session::{Activity, HolderKind, Session, SessionKey};
 use timeshare_domain::telemetry::{Tallies, Tally};
 use timeshare_domain::time::Timestamp;
@@ -255,6 +255,57 @@ fn stop_records_uptime_and_usage() -> TestResult {
     Ok(())
 }
 
+/// A Starting instance of `service` that waits for an api instance until `wait` is over.
+#[track_caller]
+fn held(world: &World, service: &str, wait: Duration) -> TestResult<Instance> {
+    let mut inst = starting(world, service)?;
+    inst.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: inst.generation.clone(),
+            service: ServiceName("api".into()),
+        }],
+        until: world.deps().clock.now().plus(wait),
+    });
+    world.store().put_instance(&inst)?;
+    Ok(inst)
+}
+
+#[test]
+fn a_stop_before_the_first_launch_records_no_uptime() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let inst = held(&world, "web", Duration::from_secs(600))?;
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &inst.id)?;
+    world.clock().advance(Duration::from_secs(40));
+
+    request(&world, &inst, &stop_req(&inst))?;
+    assert_eq!(sup.on_request(), Next::Exit);
+    drop(sup);
+
+    assert_eq!(hist_count(&demo(&world), "stop.uptime_ms"), 1);
+    assert_eq!(hist_sum(&demo(&world), "stop.uptime_ms"), 0);
+    Ok(())
+}
+
+#[test]
+fn the_uptime_of_a_released_instance_counts_from_the_launch() -> TestResult {
+    let world = world(&[svc("web")], &[]).with_telemetry();
+    let inst = held(&world, "web", Duration::from_secs(30))?;
+    let deps = world.deps();
+    let mut sup = Supervisor::boot(&deps, &inst.id)?;
+    world.clock().advance(Duration::from_secs(30));
+    assert_eq!(sup.poll_readiness(), Next::Continue);
+    world.clock().advance(Duration::from_secs(10));
+
+    request(&world, &inst, &stop_req(&inst))?;
+    assert_eq!(sup.on_request(), Next::Exit);
+    drop(sup);
+
+    assert_eq!(hist_sum(&demo(&world), "stop.uptime_ms"), 10_000);
+    Ok(())
+}
+
 #[test]
 fn signal_and_linger_stops_record_usage() -> TestResult {
     let world = world(&[svc("web")], &[]).with_telemetry();
@@ -362,7 +413,10 @@ fn leave_web(world: &World) -> TestResult {
         &world.deps(),
         MAIN.as_ref(),
         &CallerHint::default(),
-        Target::Services(vec![timeshare_domain::ids::ServiceName("web".into())]),
+        Target::Services {
+            names: vec![ServiceName("web".into())],
+            variant: None,
+        },
     )?;
     Ok(())
 }

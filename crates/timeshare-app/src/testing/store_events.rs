@@ -28,6 +28,7 @@ pub struct MemStore {
     unreadable_sessions: Mutex<BTreeSet<SessionKey>>,
     unreadable_files: Mutex<Vec<(PathBuf, String)>>,
     other_schema: Mutex<Vec<(PathBuf, u32)>>,
+    older_records: Mutex<BTreeSet<InstanceId>>,
     required_lock: Mutex<Option<FakeLock>>,
     on_put: Mutex<Option<PutHook>>,
     on_session_read: Mutex<Option<(SessionKey, SessionHook)>>,
@@ -46,6 +47,7 @@ impl Default for MemStore {
             unreadable_sessions: Mutex::default(),
             unreadable_files: Mutex::default(),
             other_schema: Mutex::default(),
+            older_records: Mutex::default(),
             required_lock: Mutex::default(),
             on_put: Mutex::default(),
             on_session_read: Mutex::default(),
@@ -102,6 +104,20 @@ impl MemStore {
     /// From now on, `other_schema_instances` lists `path` with `schema`.
     pub fn mark_other_schema_instance(&self, path: impl Into<PathBuf>, schema: u32) {
         lock_of(&self.other_schema).push((path.into(), schema));
+    }
+
+    /// From now on the record of `id` is of an older schema, as the real store sees one: a
+    /// `put_instance` or a `put_request` for it writes nothing and returns `Schema`. A delete
+    /// still works.
+    pub fn mark_older_schema_record(&self, id: &InstanceId) {
+        lock_of(&self.older_records).insert(id.clone());
+    }
+
+    fn refuse_older(&self, id: &InstanceId) -> Result<(), StoreError> {
+        if lock_of(&self.older_records).contains(id) {
+            return Err(StoreError::Schema { found: 1, ours: 2 });
+        }
+        Ok(())
     }
 
     /// From now on, instance and request writes panic unless the thread holds a project lock
@@ -166,6 +182,7 @@ impl StateStore for MemStore {
     }
     fn put_instance(&self, i: &Instance) -> Result<(), StoreError> {
         self.check_write("put_instance")?;
+        self.refuse_older(&i.id)?;
         let failure = lock_of(&self.fail_put).take();
         if let Some(e) = failure {
             return Err(e);
@@ -181,6 +198,7 @@ impl StateStore for MemStore {
     }
     fn delete_instance(&self, id: &InstanceId) -> Result<(), StoreError> {
         self.check_write("delete_instance")?;
+        lock_of(&self.older_records).remove(id);
         lock_of(&self.state).instances.remove(id);
         Ok(())
     }
@@ -229,6 +247,7 @@ impl StateStore for MemStore {
     }
     fn put_request(&self, id: &InstanceId, r: &SupervisorRequest) -> Result<(), StoreError> {
         self.check_write("put_request")?;
+        self.refuse_older(id)?;
         let mut st = lock_of(&self.state);
         let stop_pending = matches!(st.requests.get(id), Some(SupervisorRequest::Stop { .. }));
         if !stop_pending || matches!(r, SupervisorRequest::Stop { .. }) {

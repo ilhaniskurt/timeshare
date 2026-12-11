@@ -61,6 +61,8 @@ mod tests {
                 }],
             }],
             requested: vec![ServiceName("api".into())],
+            variant: None,
+            with_env: false,
         };
 
         let failure = failure_of(&e);

@@ -3,10 +3,11 @@
 use crate::deps::Deps;
 use crate::error::AppError;
 use crate::ports::session::CallerHint;
+use crate::ports::store::StoreError;
 use crate::usecases::TAG;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use timeshare_domain::event::{Event, EventKind};
-use timeshare_domain::ids::{InstanceId, ProjectId};
+use timeshare_domain::ids::{InstanceId, ProjectId, VariantName};
 use timeshare_domain::instance::{Instance, ReadinessOutcome, StopReason};
 use timeshare_domain::session::SessionKey;
 use timeshare_domain::time::Timestamp;
@@ -161,30 +162,41 @@ fn read_project(
                 changed = true;
             }
         }
-        if changed {
-            deps.store.put_instance(inst)?;
+        if !changed {
+            continue;
+        }
+        // The record of an older timeshare takes no write: its cursor stays where it was.
+        match deps.store.put_instance(inst) {
+            Err(StoreError::Schema { found, ours }) if found < ours => {}
+            written => written?,
         }
     }
     Ok(read.into_iter().filter(|e| !is_own(e, key)).collect())
 }
 
-/// [`events_context`] with the URL of each instance in the store. An unreadable store
-/// gives the text without URLs.
+/// [`events_context`] with the URL and the variant of each instance in the store. An unreadable
+/// store gives the text without them.
 pub fn events_text(deps: &Deps, evs: &[Event]) -> Option<String> {
-    let urls = deps
-        .store
-        .instances()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|i| (i.id, i.url))
+    let instances = deps.store.instances().unwrap_or_default();
+    let urls = instances
+        .iter()
+        .map(|i| (i.id.clone(), i.url.clone()))
         .collect();
-    events_context(evs, &urls)
+    let variants = instances
+        .into_iter()
+        .filter_map(|i| Some((i.id, i.key.variant?)))
+        .collect();
+    events_context(evs, &urls, &variants)
 }
 
 /// The hook text for `evs`: one line per event, `None` when there are none. When there
 /// are more than 20, it shows the 20 most recent after a line that counts the earlier
-/// ones. `urls` gives the URL of each instance that is known.
-pub fn events_context(evs: &[Event], urls: &BTreeMap<InstanceId, String>) -> Option<String> {
+/// ones. `urls` gives the URL and `variants` the variant of each instance that is known.
+pub fn events_context(
+    evs: &[Event],
+    urls: &BTreeMap<InstanceId, String>,
+    variants: &BTreeMap<InstanceId, VariantName>,
+) -> Option<String> {
     if evs.is_empty() {
         return None;
     }
@@ -196,12 +208,12 @@ pub fn events_context(evs: &[Event], urls: &BTreeMap<InstanceId, String>) -> Opt
     lines.extend(
         evs[skipped..]
             .iter()
-            .map(|e| event_line(e, urls.get(&e.instance))),
+            .map(|e| event_line(e, urls.get(&e.instance), variants.get(&e.instance))),
     );
     Some(lines.join("\n"))
 }
 
-fn event_line(e: &Event, url: Option<&String>) -> String {
+fn event_line(e: &Event, url: Option<&String>, variant: Option<&VariantName>) -> String {
     let svc = &e.service.0;
     let who = e.actor.as_ref().map_or("a session", |(_, label)| label);
     let head = match url {
@@ -211,7 +223,13 @@ fn event_line(e: &Event, url: Option<&String>) -> String {
     let text = match &e.kind {
         EventKind::Crashed { code } => {
             let exit = code.map_or(String::new(), |c| format!(" (exit {c})"));
-            return format!("{TAG} {svc} crashed{exit}. Log tail: timeshare logs {svc} -n 50");
+            return match variant {
+                Some(v) => format!(
+                    "{TAG} {svc} (variant {0}) crashed{exit}. Log tail: timeshare logs {svc} --variant {0} -n 50",
+                    v.0
+                ),
+                None => format!("{TAG} {svc} crashed{exit}. Log tail: timeshare logs {svc} -n 50"),
+            };
         }
         EventKind::Started => "started.".to_owned(),
         EventKind::Ready { outcome } => match outcome {
@@ -258,7 +276,7 @@ pub fn reason_text(reason: StopReason) -> &'static str {
 }
 
 /// The time of day in UTC, as `HH:MM UTC`.
-fn clock_text(at: Timestamp) -> String {
+pub(crate) fn clock_text(at: Timestamp) -> String {
     let minutes = at.0 / 60_000 % (24 * 60);
     format!("{:02}:{:02} UTC", minutes / 60, minutes % 60)
 }

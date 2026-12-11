@@ -140,7 +140,7 @@ impl WorktreeCache {
             .load_for_guard(dir, &deps.runtimes)
             .ok()
             .flatten()
-            .is_some_and(|config| config.name == project_name);
+            .is_some_and(|loaded| loaded.config.name == project_name);
         if !named_so {
             put_for(&mut self.places, dir.to_path_buf(), now, NOT_HERE_TTL, None);
             return None;

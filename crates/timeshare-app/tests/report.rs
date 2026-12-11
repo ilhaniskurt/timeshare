@@ -202,7 +202,7 @@ fn rates_and_savings() -> TestResult {
     assert_eq!(s.reaped_orphans, 1);
     assert_eq!(s.guard_denials, 14);
     assert_eq!(s.sessions_agent, 5);
-    assert_eq!(s.sessions_human, 2);
+    assert_eq!(s.sessions_human, 0);
     assert_eq!(
         s.commands,
         vec![("up".to_owned(), 12), ("ls".to_owned(), 10)]
@@ -215,6 +215,163 @@ fn rates_and_savings() -> TestResult {
     assert_eq!(s.raw.get("up.joined"), 5);
     assert_eq!(r.projects.len(), 1);
     assert_eq!(r.projects[0].summary.resolutions, 16);
+    Ok(())
+}
+
+#[test]
+fn commands_count_the_counters_with_and_without_a_caller_kind() -> TestResult {
+    let (_w, deps) = setup();
+    let t = tally(&[
+        ("cmd.cli.ls", 1),
+        ("cmd.agent.cli.ls", 2),
+        ("cmd.human.cli.ls", 4),
+        ("cmd.human.cli.view", 32),
+        ("cmd.mcp.ls", 8),
+        ("cmd.agent.mcp.ls", 16),
+    ]);
+    seed(&deps, today(), &web("aaaa1111"), &t)?;
+
+    let r = full(report(&deps, &req(Since::Lifetime, None))?)?;
+    assert_eq!(r.total.commands_cli, 1 + 2 + 4 + 32);
+    assert_eq!(r.total.commands_mcp, 8 + 16);
+    assert_eq!(
+        r.total.commands,
+        [
+            ("view".to_owned(), 32),
+            ("ls".to_owned(), 1 + 2 + 4 + 8 + 16)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn summary_divides_commands_by_caller() -> TestResult {
+    let (_w, deps) = setup();
+    let t = tally(&[
+        ("cmd.agent.mcp.up", 8),
+        ("cmd.agent.cli.up", 2),
+        ("cmd.human.cli.view", 5),
+        ("cmd.cli.ls", 7),
+    ]);
+    seed(&deps, today(), &web("aaaa1111"), &t)?;
+
+    let s = full(report(&deps, &req(Since::Lifetime, None))?)?.total;
+    assert_eq!(s.agent_commands, [("up".to_owned(), 10)]);
+    assert_eq!(s.agent_mcp_share, 0.8);
+    assert_eq!(s.human_commands, [("view".to_owned(), 5)]);
+    assert_eq!(s.unclassified_commands, [("ls".to_owned(), 7)]);
+    Ok(())
+}
+
+#[test]
+fn no_command_is_in_two_sections() -> TestResult {
+    let (_w, deps) = setup();
+    let t = tally(&[
+        ("cmd.agent.mcp.up", 8),
+        ("cmd.agent.cli.up", 2),
+        ("cmd.agent.cli.ls", 3),
+        ("cmd.human.cli.view", 5),
+        ("cmd.human.cli.up", 11),
+        ("cmd.cli.ls", 7),
+        ("cmd.mcp.up", 13),
+    ]);
+    seed(&deps, today(), &web("aaaa1111"), &t)?;
+
+    let s = full(report(&deps, &req(Since::Lifetime, None))?)?.total;
+    let total = |list: &[(String, u64)]| list.iter().map(|(_, n)| n).sum::<u64>();
+    let all: u64 = t
+        .counters
+        .iter()
+        .filter(|(name, _)| name.starts_with("cmd."))
+        .map(|(_, n)| n)
+        .sum();
+    assert_eq!(all, 49);
+    assert_eq!(
+        total(&s.agent_commands) + total(&s.human_commands) + total(&s.unclassified_commands),
+        all
+    );
+    assert_eq!(total(&s.commands), all);
+    Ok(())
+}
+
+#[test]
+fn the_mcp_share_is_the_agent_share_when_a_counter_has_a_caller_kind() -> TestResult {
+    let (_w, deps) = setup();
+    let t = tally(&[
+        ("cmd.agent.mcp.up", 1),
+        ("cmd.agent.cli.up", 3),
+        ("cmd.human.cli.view", 40),
+        ("cmd.mcp.up", 100),
+    ]);
+    seed(&deps, today(), &web("aaaa1111"), &t)?;
+    let s = full(report(&deps, &req(Since::Lifetime, None))?)?.total;
+    assert_eq!(s.agent_mcp_share, 0.25);
+    assert_eq!(s.mcp_share, Some(0.25));
+    Ok(())
+}
+
+#[test]
+fn the_agent_mcp_share_is_zero_without_agent_commands() -> TestResult {
+    let (_w, deps) = setup();
+    seed(
+        &deps,
+        today(),
+        &web("aaaa1111"),
+        &tally(&[("cmd.human.cli.view", 4)]),
+    )?;
+    let s = full(report(&deps, &req(Since::Lifetime, None))?)?.total;
+    assert_eq!(s.agent_commands, Vec::<(String, u64)>::new());
+    assert_eq!(s.agent_mcp_share, 0.0);
+    assert_eq!(s.mcp_share, Some(0.0));
+    Ok(())
+}
+
+#[test]
+fn sessions_and_guard_denials_are_split_for_the_report() -> TestResult {
+    let (_w, deps) = setup();
+    let t = tally(&[
+        ("sessions.agent", 44),
+        ("sessions.agent.up", 14),
+        ("up.calls.subagent", 9),
+        ("guard.denied", 9),
+        ("guard.denied.direct", 3),
+        ("guard.denied.script", 4),
+        ("guard.denied.wrapper", 1),
+        ("guard.denied.dll", 1),
+        ("guard.denied.subagent", 8),
+    ]);
+    seed(&deps, today(), &web("aaaa1111"), &t)?;
+    let s = full(report(&deps, &req(Since::Lifetime, None))?)?.total;
+    assert_eq!(s.sessions_agent, 44);
+    assert_eq!(s.sessions_human, 0);
+    assert_eq!(s.sessions_called_up, 14);
+    assert_eq!(s.subagent_ups, 9);
+    assert_eq!(s.guard_denials, 9);
+    assert_eq!(s.guard_denied_subagent, 8);
+    // The counter `guard.denied.subagent` is not a shape; shapes at 0 are left out.
+    assert_eq!(
+        s.guard_denied_by_shape,
+        [
+            ("direct".to_owned(), 3),
+            ("script".to_owned(), 4),
+            ("wrapper".to_owned(), 1),
+            ("dll".to_owned(), 1),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn variant_ups_are_counted_for_the_report() -> TestResult {
+    let (_w, deps) = setup();
+    seed(
+        &deps,
+        today(),
+        &web("aaaa1111"),
+        &tally(&[("up.variant", 6)]),
+    )?;
+    let s = full(report(&deps, &req(Since::Lifetime, None))?)?.total;
+    assert_eq!(s.variant_ups, 6);
     Ok(())
 }
 

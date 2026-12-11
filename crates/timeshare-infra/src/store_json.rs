@@ -1,12 +1,14 @@
 //! The state store as JSON files under one root directory.
 //!
-//! Every file is the envelope `{"schema": 1, "value": <domain value>}`. The store takes no
-//! locks: callers hold the project or sessions lock. A write goes to a temp file in the same
+//! Every file is the envelope `{"schema": <SCHEMA>, "value": <domain value>}`. The store reads a
+//! file of any schema up to `SCHEMA`, refuses one above it, and writes `SCHEMA`; it never
+//! overwrites an instance file of an older schema (a build of that schema may still run the
+//! instance). The store takes no locks: callers hold the project or sessions lock. A write goes to a temp file in the same
 //! directory, is synced, and is renamed over the target, so a crash leaves no partial file.
 
 use crate::fsx::{
-    PROJECTS_DIR, ReadError, ReadFailure, io_err, read_file, remove_file, safe_id, scan_dir,
-    write_file, write_guarded,
+    PROJECTS_DIR, ReadError, ReadFailure, guard_older_schema, io_err, read_file, remove_file,
+    safe_id, scan_dir, write_current_only, write_file, write_guarded,
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -27,7 +29,7 @@ const REQUESTS_DIR: &str = "requests";
 
 type Scan<T> = (Vec<T>, Vec<ReadError>);
 
-/// What `instances` and `sessions` do with a file that has another schema.
+/// What `instances` and `sessions` do with a file whose schema is above ours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaPolicy {
     /// Fail with `StoreError::Schema`: a user command must not act on state it reads in part.
@@ -44,7 +46,7 @@ pub struct JsonStateStore {
 }
 
 impl JsonStateStore {
-    /// A store that refuses another schema. Directories are created when first written.
+    /// A store that refuses a schema above ours. Directories are created when first written.
     pub fn new(root: PathBuf) -> Self {
         Self::with_policy(root, SchemaPolicy::Refuse)
     }
@@ -79,8 +81,8 @@ impl JsonStateStore {
         Ok((found.into_iter().map(|(_, value)| value).collect(), skipped))
     }
 
-    /// The readable values of `dir`. Under `SchemaPolicy::Refuse`, a file with another
-    /// schema is the error.
+    /// The readable values of `dir`. Under `SchemaPolicy::Refuse`, a file with a schema
+    /// above ours is the error.
     fn values<T: DeserializeOwned>(&self, dir: &str) -> Result<Vec<T>, StoreError> {
         let (values, skipped) = self.scan(dir)?;
         if self.policy == SchemaPolicy::Refuse
@@ -144,7 +146,7 @@ impl StateStore for JsonStateStore {
     }
 
     fn put_instance(&self, i: &Instance) -> Result<(), StoreError> {
-        write_guarded(&self.id_path(INSTANCES_DIR, &i.id)?, i)
+        write_current_only(&self.id_path(INSTANCES_DIR, &i.id)?, i)
     }
 
     fn delete_instance(&self, id: &InstanceId) -> Result<(), StoreError> {
@@ -192,6 +194,8 @@ impl StateStore for JsonStateStore {
 
     fn put_request(&self, id: &InstanceId, r: &SupervisorRequest) -> Result<(), StoreError> {
         let path = self.id_path(REQUESTS_DIR, id)?;
+        // The supervisor of an instance of an older schema could not read the request.
+        guard_older_schema(&self.id_path(INSTANCES_DIR, id)?)?;
         // A corrupt pending file holds no Stop that could be kept.
         if matches!(r, SupervisorRequest::Restart { .. })
             && matches!(read_file(&path), Ok(Some(SupervisorRequest::Stop { .. })))

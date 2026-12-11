@@ -66,6 +66,12 @@ if piped:
     with open(d + "/stdout", "wb") as f:
         f.write(captured)
 rc = p.wait()
+# The end mark reaches the terminal after every byte the binary wrote; see END_MARK.
+try:
+    os.write(0, b"\x1b]7799;timeshare-pty-end\x07")
+    open(d + "/mark", "w").close()
+except OSError:
+    pass
 usage = resource.getrusage(resource.RUSAGE_CHILDREN)
 with open(d + "/cpu", "w") as f:
     f.write(str(int((usage.ru_utime + usage.ru_stime) * 1000)))
@@ -73,6 +79,11 @@ with open(d + "/code.tmp", "w") as f:
     f.write(str(rc))
 os.rename(d + "/code.tmp", d + "/code")
 "#;
+
+/// What [`SCRIPT`] writes to the terminal when the binary has ended, before `<dir>/code`
+/// (and `<dir>/mark` when the write worked). An OSC that the screen ignores. The reader sees
+/// it after every byte of the binary, so a screen that has it is complete.
+const END_MARK: &[u8] = b"\x1b]7799;timeshare-pty-end\x07";
 
 nix::ioctl_write_ptr_bad!(set_window_size, libc::TIOCSWINSZ, libc::winsize);
 nix::ioctl_read_bad!(bytes_waiting, libc::FIONREAD, libc::c_int);
@@ -241,7 +252,11 @@ impl Pty {
 
     /// Everything the binary wrote, as bytes.
     pub(crate) fn raw(&self) -> Vec<u8> {
-        self.term().raw.clone()
+        let raw = self.term().raw.clone();
+        match rfind(&raw, END_MARK) {
+            Some(at) => [&raw[..at], &raw[at + END_MARK.len()..]].concat(),
+            None => raw,
+        }
     }
 
     /// What the emulation says of the modes: (alternate screen, cursor hidden, mouse
@@ -372,12 +387,17 @@ impl Pty {
         Ok(())
     }
 
-    /// Waits for the end of the binary and returns its exit code (negative: a signal).
+    /// Waits for the end of the binary and returns its exit code (negative: a signal). Then
+    /// the screen has everything the binary wrote, unless the terminal was hung up.
     #[track_caller]
     pub(crate) fn exit_code(&self, limit: Duration) -> TestResult<i32> {
         let file = self.dir.path().join("code");
         if !wait_for(limit, || file.exists()) {
             return Err(format!("the binary did not end\n{}", self.screen()).into());
+        }
+        let marked = self.dir.path().join("mark").exists() && self.reader.is_some();
+        if marked && !wait_for(limit, || rfind(&self.term().raw, END_MARK).is_some()) {
+            return Err(format!("the end mark did not reach the screen\n{}", self.screen()).into());
         }
         Ok(fs::read_to_string(file)?.trim().parse()?)
     }

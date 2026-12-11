@@ -1,8 +1,17 @@
 //! Names of the telemetry counters and histograms. They are the format on disk.
 
-/// Prefix of the per-command counters of the cli channel; the command name follows.
+/// Prefix of the per-command counters of an agent on the cli channel; the command name follows.
+pub const CMD_AGENT_CLI_PREFIX: &str = "cmd.agent.cli.";
+/// Prefix of the per-command counters of the MCP channel (always an agent); the command name
+/// follows.
+pub const CMD_AGENT_MCP_PREFIX: &str = "cmd.agent.mcp.";
+/// Prefix of the per-command counters of a human on the cli channel; the command name follows.
+pub const CMD_HUMAN_CLI_PREFIX: &str = "cmd.human.cli.";
+/// Prefix of the per-command counters of the cli channel before the caller kind was recorded.
+/// Nothing writes it any more; old day files still hold it.
 pub const CMD_CLI_PREFIX: &str = "cmd.cli.";
-/// Prefix of the per-command counters of the MCP channel; the command name follows.
+/// Prefix of the per-command counters of the MCP channel before the caller kind was recorded.
+/// Nothing writes it any more; old day files still hold it.
 pub const CMD_MCP_PREFIX: &str = "cmd.mcp.";
 /// Prefix of the per-error counters; the error code follows.
 pub const ERR_PREFIX: &str = "err.";
@@ -59,5 +68,15 @@ pub const PORT_REASSIGNED: &str = "port.reassigned";
 pub const REAP_DEAD: &str = "reap.dead";
 pub const REAP_ORPHAN: &str = "reap.orphan";
 pub const GUARD_DENIED: &str = "guard.denied";
+/// Prefix of the guard denial counters by shape; the shape name follows.
+pub const GUARD_DENIED_SHAPE_PREFIX: &str = "guard.denied.";
+/// Guard denials of a command that a subagent ran.
+pub const GUARD_DENIED_SUBAGENT: &str = "guard.denied.subagent";
 pub const SESSIONS_AGENT: &str = "sessions.agent";
+/// Agent sessions that called `up` at least once.
+pub const SESSIONS_AGENT_UP: &str = "sessions.agent.up";
+/// `up` calls (MCP tool or `timeshare up` in Bash) made inside a subagent.
+pub const UP_CALLS_SUBAGENT: &str = "up.calls.subagent";
+/// `up` calls that name a variant, one for each call.
+pub const UP_VARIANT: &str = "up.variant";
 pub const SESSIONS_HUMAN: &str = "sessions.human";

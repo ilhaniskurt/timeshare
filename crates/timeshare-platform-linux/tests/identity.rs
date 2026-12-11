@@ -291,6 +291,40 @@ fn notify_supervisor_sends_sigusr1() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn terminate_supervisor_sends_sigterm() -> TestResult {
+    let probe = LinuxIdentityProbe::new();
+    let s = signaller();
+    let mut child = spawn_sleep()?;
+    s.terminate_supervisor(&identity_of(&probe, &child)?)?;
+    let status = child.0.wait()?;
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    Ok(())
+}
+
+#[test]
+fn terminate_supervisor_sends_nothing_to_an_identity_that_is_not_proven() -> TestResult {
+    let probe = LinuxIdentityProbe::new();
+    let s = signaller();
+    let mut child = spawn_sleep()?;
+    let proven = identity_of(&probe, &child)?;
+    let mut wrong_start = proven.clone();
+    wrong_start.start_ticks += 1;
+    let mut wrong_boot = proven;
+    wrong_boot.boot_id = "another-boot".into();
+
+    assert_eq!(
+        s.terminate_supervisor(&wrong_start),
+        Err(SignalError::Unproven)
+    );
+    assert_eq!(
+        s.terminate_supervisor(&wrong_boot),
+        Err(SignalError::Unproven)
+    );
+    assert!(still_running(&mut child)?);
+    Ok(())
+}
+
 /// Takes the lock on another thread, then takes it here, and checks that this second
 /// holder gets it only after the first guard drops.
 #[track_caller]

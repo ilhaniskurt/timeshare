@@ -1,15 +1,16 @@
 //! The event log as JSON lines: `events.jsonl`, and `events.1.jsonl` as the one rotated copy.
 //!
-//! Each line is the envelope `{"schema": 1, "value": <event>}`. The `seq` file holds the
+//! Each line is the envelope `{"schema": <SCHEMA>, "value": <event>}`. The `seq` file holds the
 //! last seq, so `last_seq` normally never reads the log. Appends take the write flock on
 //! `events.lock`; `after` and `last_seq` take the shared one.
 //!
-//! A line that is not valid UTF-8 or JSON, has the wrong shape or an unknown schema is
-//! skipped: a crash can tear the last line, and one bad line must not hide the others.
+//! A line that is not valid UTF-8 or JSON, has the wrong shape or a schema above ours is
+//! skipped: a crash can tear the last line, and one bad line must not hide the others. A line of
+//! an older schema is read.
 
 use crate::fsx::{
-    ReadError, ReadFailure, SCHEMA, envelope_bytes, io_err, lock_file, open_or_none, read_file,
-    write_file,
+    ReadError, ReadFailure, envelope_bytes, io_err, lock_file, open_or_none, read_file,
+    reads_schema, write_file,
 };
 use crate::store_json::SEQ_FILE;
 use fd_lock::RwLock;
@@ -32,7 +33,7 @@ struct Line {
 
 fn parse_line(bytes: &[u8]) -> Option<Event> {
     let line: Line = serde_json::from_slice(bytes).ok()?;
-    (line.schema == SCHEMA).then_some(line.value)
+    reads_schema(line.schema).then_some(line.value)
 }
 
 /// The event log of one root directory.
@@ -63,8 +64,8 @@ impl JsonlEventLog {
     }
 
     /// The last seq. A missing or corrupt `seq` file is rebuilt from the tails of the log
-    /// files, so that a lost counter never makes a seq repeat. A `seq` file of an unknown
-    /// schema is an error. The caller holds the lock.
+    /// files, so that a lost counter never makes a seq repeat. A `seq` file of a schema
+    /// above ours is an error; one of an older schema is read. The caller holds the lock.
     fn read_seq(&self) -> Result<u64, StoreError> {
         match read_file::<u64>(&self.seq_path()) {
             Ok(Some(seq)) => Ok(seq),
@@ -239,6 +240,7 @@ impl EventLog for JsonlEventLog {
 #[cfg(test)]
 mod properties {
     use super::*;
+    use crate::fsx::SCHEMA;
     use proptest::prelude::*;
     use timeshare_domain::event::EventKind;
     use timeshare_domain::ids::{InstanceId, ProjectId, ServiceName};

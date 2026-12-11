@@ -15,6 +15,7 @@ const CONFIG: &str = r#"name = "demo"
 [services.web]
 runtime = "command"
 cmd = ["sleep", "600"]
+guard = ["scripts/dev.sh"]
 "#;
 
 /// A state dir, a git repo with a `timeshare.toml`, and a temp HOME.
@@ -109,9 +110,35 @@ fn cli_command_is_counted() -> TestResult {
     let world = World::new()?;
     let out = world.cli(&["ls"], None)?;
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(world.counter("cmd.cli.ls")?, 1);
+    assert_eq!(world.counter("cmd.human.cli.ls")?, 1);
     world.cli(&["ls"], None)?;
-    assert_eq!(world.counter("cmd.cli.ls")?, 2);
+    assert_eq!(world.counter("cmd.human.cli.ls")?, 2);
+    Ok(())
+}
+
+#[test]
+fn a_human_command_counts_as_human() -> TestResult {
+    let world = World::new()?;
+    let out = world.cli(&["ls"], None)?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(world.counter("cmd.human.cli.ls")?, 1);
+    assert_eq!(world.counter("cmd.agent.cli.ls")?, 0);
+    assert_eq!(world.counter("cmd.cli.ls")?, 0);
+    Ok(())
+}
+
+#[test]
+fn an_agent_command_counts_as_agent() -> TestResult {
+    let world = World::new()?;
+    let out = world
+        .command(world.repo.path(), None)
+        .env("CLAUDECODE", "1")
+        .arg("ls")
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(world.counter("cmd.agent.cli.ls")?, 1);
+    assert_eq!(world.counter("cmd.human.cli.ls")?, 0);
+    assert_eq!(world.counter("cmd.cli.ls")?, 0);
     Ok(())
 }
 
@@ -120,7 +147,7 @@ fn cli_error_is_counted() -> TestResult {
     let world = World::new()?;
     let out = world.cli(&["logs", "nope"], None)?;
     assert!(!out.status.success());
-    assert_eq!(world.counter("cmd.cli.logs")?, 1);
+    assert_eq!(world.counter("cmd.human.cli.logs")?, 1);
     assert_eq!(world.counter("err.not_found")?, 1);
     Ok(())
 }
@@ -141,7 +168,8 @@ fn hook_session_start_counts_session() -> TestResult {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(world.counter("sessions.agent")?, 1);
     // The hook is not a command.
-    assert_eq!(world.counter("cmd.cli.__hook")?, 0);
+    assert_eq!(world.counter("cmd.agent.cli.__hook")?, 0);
+    assert_eq!(world.counter("cmd.human.cli.__hook")?, 0);
     Ok(())
 }
 
@@ -180,11 +208,128 @@ fn hook_guard_deny_is_counted() -> TestResult {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.contains("\"permissionDecision\":\"deny\""), "{text}");
     assert_eq!(world.counter("guard.denied")?, 1);
+    assert_eq!(world.counter("guard.denied.direct")?, 1);
     // A command the guard allows counts nothing more.
     let mut allowed = input;
     allowed["tool_input"] = json!({"command": "echo hi"});
     world.hook(&allowed, None)?;
     assert_eq!(world.counter("guard.denied")?, 1);
+    Ok(())
+}
+
+#[test]
+fn guard_denial_records_shape_and_subagent() -> TestResult {
+    let world = World::new()?;
+    let input = |command: &str, agent: Option<&str>| -> TestResult<Value> {
+        let mut input = json!({
+            "session_id": "s1",
+            "cwd": fs::canonicalize(world.repo.path())?,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+        });
+        if let Some(agent) = agent {
+            input["agent_id"] = json!(agent);
+        }
+        Ok(input)
+    };
+
+    world.hook(&input("./scripts/dev.sh", None)?, None)?;
+    assert_eq!(world.counter("guard.denied")?, 1);
+    assert_eq!(world.counter("guard.denied.script")?, 1);
+    assert_eq!(world.counter("guard.denied.direct")?, 0);
+    assert_eq!(world.counter("guard.denied.subagent")?, 0);
+
+    let out = world.hook(&input("./scripts/dev.sh", Some("agent-1"))?, None)?;
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("\"permissionDecision\":\"deny\""),
+        "{out:?}"
+    );
+    assert_eq!(world.counter("guard.denied")?, 2);
+    assert_eq!(world.counter("guard.denied.script")?, 2);
+    assert_eq!(world.counter("guard.denied.subagent")?, 1);
+
+    world.hook(&input("sleep 600", Some("agent-1"))?, None)?;
+    assert_eq!(world.counter("guard.denied")?, 3);
+    assert_eq!(world.counter("guard.denied.direct")?, 1);
+    assert_eq!(world.counter("guard.denied.subagent")?, 2);
+    Ok(())
+}
+
+#[test]
+fn post_tool_use_counts_up_in_a_subagent() -> TestResult {
+    counts_up_in_a_subagent("PostToolUse")
+}
+
+/// A failed `up` (an MCP error result, a Bash exit code other than 0) comes as this event.
+#[test]
+fn post_tool_use_failure_counts_up_in_a_subagent() -> TestResult {
+    counts_up_in_a_subagent("PostToolUseFailure")
+}
+
+#[track_caller]
+fn counts_up_in_a_subagent(event: &str) -> TestResult {
+    let world = World::new()?;
+    let hook = |cwd: &Path, tool: &str, command: Option<&str>, agent: Option<&str>| {
+        let mut input = json!({
+            "session_id": "s1",
+            "cwd": cwd,
+            "hook_event_name": event,
+            "tool_name": tool,
+            "tool_input": command.map_or_else(|| json!({}), |c| json!({"command": c})),
+        });
+        if let Some(agent) = agent {
+            input["agent_id"] = json!(agent);
+        }
+        world.hook(&input, None)
+    };
+    let repo = fs::canonicalize(world.repo.path())?;
+    let counts = [
+        (repo.as_path(), "mcp__plugin_timeshare_timeshare__up", None),
+        (repo.as_path(), "Bash", Some("timeshare up web --json")),
+        (repo.as_path(), "Bash", Some("cd x && timeshare up api")),
+        // Counted whatever the directory.
+        (world.home.path(), "Bash", Some("timeshare up web")),
+    ];
+    for (n, (cwd, tool, command)) in counts.into_iter().enumerate() {
+        let out = hook(cwd, tool, command, Some("agent-1"))?;
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, b"", "the hook prints nothing: {out:?}");
+        assert_eq!(world.counter("up.calls.subagent")?, n as u64 + 1, "{tool}");
+    }
+
+    let none = [
+        (
+            repo.as_path(),
+            "mcp__plugin_timeshare_timeshare__up",
+            None,
+            None,
+        ),
+        (repo.as_path(), "Bash", Some("timeshare up web"), None),
+        (
+            repo.as_path(),
+            "Bash",
+            Some("timeshare ls"),
+            Some("agent-1"),
+        ),
+        (
+            repo.as_path(),
+            "Bash",
+            Some("echo timeshare up"),
+            Some("agent-1"),
+        ),
+        (repo.as_path(), "mcp__other__up", None, Some("agent-1")),
+        (
+            repo.as_path(),
+            "mcp__plugin_timeshare_timeshare__ls",
+            None,
+            Some("agent-1"),
+        ),
+    ];
+    for (cwd, tool, command, agent) in none {
+        hook(cwd, tool, command, agent)?;
+        assert_eq!(world.counter("up.calls.subagent")?, 4, "{tool} {command:?}");
+    }
     Ok(())
 }
 

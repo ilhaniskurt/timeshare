@@ -17,6 +17,7 @@ fn not_ready(log: &[&str]) -> AppError {
         service: ServiceName("api".into()),
         outcome: ReadinessOutcome::TimedOut,
         log_tail: log.iter().map(|l| (*l).to_owned()).collect(),
+        released: Vec::new(),
     }
 }
 
@@ -31,6 +32,8 @@ fn mismatch() -> AppError {
             }],
         }],
         requested: vec![ServiceName("api".into())],
+        variant: None,
+        with_env: false,
     }
 }
 
@@ -142,6 +145,46 @@ fn a_recorded_failure_renders_from_its_code_message_hints_and_text() {
     assert_eq!(
         text,
         "  ✖ api did not become ready: timed out\n    │ boom\n    try  timeshare logs api\n"
+    );
+}
+
+fn released_failure() -> AppError {
+    AppError::Readiness {
+        service: ServiceName("web".into()),
+        outcome: ReadinessOutcome::TimedOut,
+        log_tail: vec!["boom".into()],
+        released: vec![timeshare_app::error::Released {
+            service: ServiceName("api".into()),
+            instance: InstanceId("demo.api.1.0".into()),
+            stops_at: None,
+            failed: false,
+        }],
+    }
+}
+
+#[test]
+fn what_a_failed_up_released_is_a_detail_row_and_not_a_second_message() {
+    let text = rich_error(&released_failure(), &look(80, false));
+    assert_eq!(
+        text,
+        "  ✖ web did not become ready: timed out\n    api stays up: other sessions hold it\n    \
+         a retry on another port may be running; check timeshare ls\n    │ boom\n"
+    );
+}
+
+#[test]
+fn a_recorded_failure_that_released_something_shows_it_once() {
+    let e = released_failure();
+    let recorded = DevRunFailure {
+        code: e.code().to_owned(),
+        exit_code: e.exit_code(),
+        message: e.to_string(),
+        hint_commands: Vec::new(),
+        text: crate::commands::up::up_error_text(&e),
+    };
+    assert_eq!(
+        rich_recorded(&recorded, &look(80, false)),
+        rich_error(&e, &look(80, false))
     );
 }
 

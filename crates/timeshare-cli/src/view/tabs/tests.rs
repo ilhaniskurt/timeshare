@@ -564,6 +564,66 @@ fn other_instances_of_this_checkout_are_tabs_before_the_split_after_the_slots() 
 }
 
 #[test]
+fn a_variant_instance_does_not_take_the_slot_of_its_service() -> TestResult {
+    let default = ready("web", HERE, Relation::ViewOnly);
+    let in_testdb = row_in_variant(
+        "web",
+        HERE,
+        "testdb",
+        Relation::ViewOnly,
+        InstanceState::Ready,
+    );
+    let mut tabs = Tabs::new();
+    tabs.sync(&view(
+        HERE,
+        &["web"],
+        vec![in_testdb.clone(), default.clone()],
+        vec![],
+    ));
+
+    let slot = tab(&tabs, "web")?;
+    assert_eq!(slot.id, TabId::Here(svc("web")));
+    assert_eq!(slot.instance, Some(id_of(&default)));
+    let own = tabs
+        .tabs()
+        .iter()
+        .find(|t| t.id == TabId::Instance(id_of(&in_testdb)))
+        .ok_or("the variant instance has no tab of its own")?;
+    assert_eq!(own.instance, Some(id_of(&in_testdb)));
+    assert!(
+        own.name.starts_with("web@") && own.name.ends_with(" (testdb)"),
+        "the tab says its variant: {:?}",
+        own.name
+    );
+    assert!(!slot.name.contains("testdb"), "{:?}", slot.name);
+    Ok(())
+}
+
+#[test]
+fn a_held_variant_instance_of_another_checkout_does_not_fill_the_slot_on_open() {
+    let in_testdb = row_in_variant(
+        "web",
+        "/work/other",
+        "testdb",
+        Relation::Joined,
+        InstanceState::Ready,
+    );
+    let mut tabs = Tabs::new();
+    tabs.sync(&view("/work/wt", &["web"], vec![in_testdb.clone()], vec![]));
+
+    assert!(
+        !tabs.tabs().iter().any(|t| t.id == TabId::Here(svc("web"))),
+        "{:?}",
+        names(&tabs)
+    );
+    assert!(
+        tabs.tabs()
+            .iter()
+            .any(|t| t.id == TabId::Instance(id_of(&in_testdb)))
+    );
+}
+
+#[test]
 fn an_ended_run_opens_no_slot_and_fills_none_for_an_instance_that_is_not_held() {
     let main = main_web(Relation::ViewOnly);
     let ended = run_with(RunState::Ended, &main);

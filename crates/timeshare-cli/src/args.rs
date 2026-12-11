@@ -3,14 +3,17 @@
 use clap::builder::Styles;
 use clap::builder::styling::{AnsiColor, Effects};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::take::Take;
 use timeshare_app::usecases::update::UpdateOptions;
-use timeshare_domain::ids::InstanceId;
+use timeshare_domain::env_file::parse_env_arg;
+use timeshare_domain::ids::{InstanceId, ServiceName, VariantName};
 use timeshare_domain::install::UpdateScope;
 use timeshare_domain::resolution::Mode;
+use timeshare_domain::start_order::parse_start_order_arg;
 use timeshare_domain::telemetry::Since;
 
 /// The log lines `logs` prints when the caller gives no number.
@@ -95,6 +98,8 @@ pub(crate) enum UserCommand {
         service: String,
         #[command(flatten)]
         take: TakeArgs,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Start or stop your profile's services as a human holder (your terminal only;
     /// agents use `up` and `leave`).
@@ -118,12 +123,23 @@ pub(crate) enum UserCommand {
         context: bool,
     },
     /// Leave services (this session no longer holds them).
+    #[command(mut_arg(
+        "variant",
+        |a| a.help("Leave only the instances in this variant (see `up --variant`). Without it, \
+leave the default instance and every variant instance of the service")
+    ))]
     Leave {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         services: Vec<String>,
         /// Leave every instance this session holds, in every project.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "variant")]
         all: bool,
+        /// Stop at once each instance this call leaves and nobody else holds, so that its
+        /// port is free. An instance that another session holds keeps running.
+        #[arg(long)]
+        now: bool,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Keep this session live while it is idle, for a while.
     Hold {
@@ -132,6 +148,11 @@ pub(crate) enum UserCommand {
         duration: Duration,
     },
     /// Set or clear this session's note on the services it holds.
+    #[command(mut_arg(
+        "variant",
+        |a| a.help("Note only the instance in this variant (see `up --variant`). Without it, \
+note every instance of the service that you hold")
+    ))]
     Note {
         /// Service names first, then the note text as the last argument
         /// (`note web api "fixing login"`). A single argument is the note text for every
@@ -141,6 +162,8 @@ pub(crate) enum UserCommand {
         /// Clear the note instead of setting one.
         #[arg(long)]
         clear: bool,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Print the log of a service.
     Logs {
@@ -154,6 +177,8 @@ pub(crate) enum UserCommand {
         /// Keep ANSI escape sequences.
         #[arg(long)]
         raw: bool,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Leave a service and stop it when no live holder is left; or stop the lingering
     /// (`--linger`) or all (`--every`) instances of this project.
@@ -164,10 +189,10 @@ pub(crate) enum UserCommand {
         #[arg(long)]
         force: bool,
         /// Stop every instance in this project that no live holder uses (humans only).
-        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force"])]
+        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force", "variant"])]
         linger: bool,
         /// Stop every instance in this project, held or not; asks first (humans only).
-        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force"])]
+        #[arg(long, group = "bulk", conflicts_with_all = ["service", "force", "variant"])]
         every: bool,
         /// Only instances a human started.
         #[arg(long, requires = "bulk")]
@@ -175,6 +200,8 @@ pub(crate) enum UserCommand {
         /// Do not ask.
         #[arg(short = 'y', long, requires = "every", conflicts_with_all = ["linger", "service"])]
         yes: bool,
+        #[command(flatten)]
+        variant: VariantArg,
     },
     /// Release dead sessions, reap dead supervisors and delete old files.
     Sweep {
@@ -293,9 +320,60 @@ pub(crate) struct UpArgs {
     /// Your note on the services, shown to other holders.
     #[arg(long, value_name = "TEXT")]
     pub note: Option<String>,
+    /// Start or join the services in this variant of timeshare.toml: a separate instance
+    /// with other env (for example a test database). It never joins the default instance.
+    #[arg(long, value_name = "NAME")]
+    pub variant: Option<String>,
+    /// Env for the services you name, in a variant (needs --variant; repeatable; a later
+    /// KEY wins). A NAME that timeshare.toml does not have makes an ad hoc variant. The
+    /// pairs are stored in the timeshare state directory, in clear text: not for secrets.
+    /// Another call for the same service and variant must give the same pairs, or none.
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub env: Vec<String>,
+    /// Start order of a service of this run: SERVICE=N (repeatable; a later value for the
+    /// same service wins). A service with an N waits for a service of the checkout
+    /// with another N that still starts. A service with no N never waits and is never waited
+    /// for. It replaces `start_order` of timeshare.toml for this call.
+    #[arg(long, value_name = "SERVICE=N", value_parser = start_order_value)]
+    pub start_order: Vec<String>,
+    /// Run only the services you name: their dependencies are not started or waited for,
+    /// and a missing dependency gets a null address. Needs a service name.
+    #[arg(long, conflicts_with = "shared_deps")]
+    pub no_deps: bool,
+}
+
+/// The value parser of `--start-order`: a malformed value is a clap error that names the flag.
+fn start_order_value(text: &str) -> Result<String, String> {
+    parse_start_order_arg(text).map(|_| text.to_owned())
 }
 
 impl UpArgs {
+    /// The orders of the `--start-order` flags; a later value for a service wins.
+    pub(crate) fn start_order(&self) -> Result<BTreeMap<ServiceName, u16>, AppError> {
+        self.start_order
+            .iter()
+            .map(|arg| parse_start_order_arg(arg).map_err(AppError::Usage))
+            .collect()
+    }
+
+    /// The variant the flag names. A name that cannot be a variant name is a usage error.
+    pub(crate) fn variant(&self) -> Result<Option<VariantName>, AppError> {
+        Ok(self
+            .variant
+            .as_deref()
+            .map(VariantName::parse)
+            .transpose()?)
+    }
+
+    /// The pairs of the `--env` flags. A flag that is not `KEY=VALUE` is a usage error that
+    /// does not repeat the flag, because its value may be a secret.
+    pub(crate) fn env(&self) -> Result<BTreeMap<String, String>, AppError> {
+        self.env
+            .iter()
+            .map(|arg| parse_env_arg(arg).map_err(|e| AppError::Usage(e.to_string())))
+            .collect()
+    }
+
     /// The resolution mode the flags ask for.
     pub(crate) const fn mode(&self) -> Mode {
         match (self.auto, self.shared, self.here) {
@@ -416,6 +494,26 @@ pub(crate) enum DevAction {
     },
 }
 
+/// The `--variant` flag of the commands that pick an instance by its service.
+#[derive(Debug, Args)]
+pub(crate) struct VariantArg {
+    /// Act on the instance of the service in this variant (see `up --variant`). Without it,
+    /// the instance you hold, else this checkout's default instance.
+    #[arg(long, value_name = "NAME")]
+    pub variant: Option<String>,
+}
+
+impl VariantArg {
+    /// The variant the flag names. A name that cannot be a variant name is a usage error.
+    pub(crate) fn name(&self) -> Result<Option<VariantName>, AppError> {
+        Ok(self
+            .variant
+            .as_deref()
+            .map(VariantName::parse)
+            .transpose()?)
+    }
+}
+
 /// Capability takes, shared by `up` and `restart`.
 #[derive(Debug, Args)]
 pub(crate) struct TakeArgs {
@@ -449,7 +547,7 @@ fn parse_since(text: &str) -> Result<Since, String> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-    use timeshare_app::testing::TestResult;
+    use timeshare_app::testing::{TestResult, expect_err};
 
     #[test]
     fn cli_definition_is_valid() {
@@ -517,7 +615,7 @@ mod tests {
     #[test]
     fn note_splits_into_services_and_text() -> TestResult {
         let cli = Cli::parse_from(["timeshare", "note", "web", "api", "on it"]);
-        let Command::User(UserCommand::Note { words, clear }) = cli.command else {
+        let Command::User(UserCommand::Note { words, clear, .. }) = cli.command else {
             return Err("not note".into());
         };
         assert_eq!(words, ["web", "api", "on it"]);
@@ -608,6 +706,156 @@ mod tests {
         assert_eq!(up.note.as_deref(), Some("hi"));
         assert!(Cli::try_parse_from(["timeshare", "up", "--new"]).is_err());
         assert!(Cli::try_parse_from(["timeshare", "restart"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_commands_that_pick_an_instance_take_a_variant() -> TestResult {
+        let variant_of = |argv: &[&str]| -> TestResult<Option<VariantName>> {
+            let full: Vec<&str> = ["timeshare"].iter().chain(argv).copied().collect();
+            match Cli::try_parse_from(full)?.command {
+                Command::User(
+                    UserCommand::Restart { variant, .. }
+                    | UserCommand::Leave { variant, .. }
+                    | UserCommand::Note { variant, .. }
+                    | UserCommand::Logs { variant, .. }
+                    | UserCommand::Stop { variant, .. },
+                ) => Ok(variant.name()?),
+                Command::User(_) | Command::Edge(_) => Err("not a command with a variant".into()),
+            }
+        };
+        let testdb = Some(VariantName("testdb".into()));
+        for argv in [
+            &["restart", "web", "--variant", "testdb"][..],
+            &["leave", "web", "--variant", "testdb"],
+            &["note", "web", "--variant", "testdb", "text"],
+            &["note", "web", "--clear", "--variant", "testdb"],
+            &["logs", "web", "--variant", "testdb"],
+            &["stop", "web", "--variant", "testdb"],
+        ] {
+            assert_eq!(variant_of(argv)?, testdb, "{argv:?}");
+        }
+        assert_eq!(variant_of(&["stop", "web"])?, None);
+        let bad = expect_err(variant_of(&["logs", "web", "--variant", "a/b"]))?;
+        assert!(format!("{bad:?}").contains("variant name"), "{bad:?}");
+        // The bulk commands and `leave --all` never take a variant.
+        for argv in [
+            &["stop", "--linger", "--variant", "testdb"][..],
+            &["stop", "--every", "--variant", "testdb"],
+            &["leave", "--all", "--variant", "testdb"],
+            &["leave", "--variant", "testdb"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["timeshare"].iter().chain(argv)).is_err(),
+                "{argv:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn up_takes_a_variant_name_that_is_checked_as_a_name() -> TestResult {
+        let up = |argv: &[&str]| -> TestResult<UpArgs> {
+            let full: Vec<&str> = ["timeshare", "up"].iter().chain(argv).copied().collect();
+            match Cli::try_parse_from(full)?.command {
+                Command::User(UserCommand::Up(up)) => Ok(up),
+                Command::User(_) | Command::Edge(_) => Err("not up".into()),
+            }
+        };
+        assert_eq!(up(&["web"])?.variant()?, None);
+        assert_eq!(
+            up(&["web", "--variant", "testdb"])?.variant()?,
+            Some(VariantName("testdb".into()))
+        );
+        let bad = expect_err(up(&["web", "--variant", "a/b"])?.variant())?;
+        assert!(matches!(bad, AppError::Usage(_)), "{bad:?}");
+        assert_eq!(bad.exit_code(), 2);
+        assert!(Cli::try_parse_from(["timeshare", "up", "web", "--variant"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn up_takes_env_pairs_that_divide_at_the_first_equals() -> TestResult {
+        let up = |argv: &[&str]| -> TestResult<UpArgs> {
+            let full: Vec<&str> = ["timeshare", "up"].iter().chain(argv).copied().collect();
+            match Cli::try_parse_from(full)?.command {
+                Command::User(UserCommand::Up(up)) => Ok(up),
+                Command::User(_) | Command::Edge(_) => Err("not up".into()),
+            }
+        };
+        assert_eq!(up(&["web"])?.env()?, BTreeMap::new());
+        let pairs = up(&[
+            "web",
+            "--variant",
+            "v",
+            "--env",
+            "A=1",
+            "--env",
+            "Conn=Server=db",
+            "--env",
+            "E=",
+            "--env",
+            "A=2",
+        ])?
+        .env()?;
+        assert_eq!(
+            pairs,
+            BTreeMap::from([
+                ("A".to_owned(), "2".to_owned()),
+                ("Conn".to_owned(), "Server=db".to_owned()),
+                ("E".to_owned(), String::new()),
+            ]),
+            "a later key wins"
+        );
+        for bad in ["NOEQUALS", "1A=x", "=x", "A B=x"] {
+            let err = expect_err(up(&["web", "--env", bad])?.env())?;
+            assert!(matches!(err, AppError::Usage(_)), "{bad}: {err:?}");
+            assert_eq!(err.exit_code(), 2);
+            assert!(!err.to_string().contains(bad), "{err}");
+        }
+        let secret = expect_err(up(&["web", "--env", "NOEQUALS-s3cret"])?.env())?;
+        assert!(!secret.to_string().contains("s3cret"), "{secret}");
+        Ok(())
+    }
+
+    #[test]
+    fn up_takes_start_order_values_and_no_deps() -> TestResult {
+        let parse = |argv: &[&str]| {
+            let full: Vec<&str> = ["timeshare", "up"].iter().chain(argv).copied().collect();
+            Cli::try_parse_from(full)
+        };
+        let up = |argv: &[&str]| -> TestResult<UpArgs> {
+            match parse(argv)?.command {
+                Command::User(UserCommand::Up(up)) => Ok(up),
+                Command::User(_) | Command::Edge(_) => Err("not up".into()),
+            }
+        };
+        assert_eq!(up(&["web"])?.start_order()?, BTreeMap::new());
+        let given = up(&[
+            "--start-order",
+            "web=0",
+            "--start-order",
+            "api=3",
+            "--start-order",
+            "web=7",
+        ])?;
+        assert_eq!(
+            given.start_order()?,
+            BTreeMap::from([
+                (ServiceName("web".into()), 7),
+                (ServiceName("api".into()), 3)
+            ]),
+            "a later value for the same service wins"
+        );
+        for bad in ["web", "web=", "web=-1", "web=65536", "=1", "web=1=2"] {
+            let err = expect_err(parse(&["--start-order", bad]))?;
+            assert_eq!(err.exit_code(), 2, "{bad}");
+            assert!(err.to_string().contains("--start-order"), "{bad}: {err}");
+        }
+        assert!(!up(&["web"])?.no_deps);
+        assert!(up(&["web", "--no-deps"])?.no_deps);
+        let both = expect_err(parse(&["web", "--no-deps", "--shared-deps"]))?;
+        assert_eq!(both.kind(), clap::error::ErrorKind::ArgumentConflict);
         Ok(())
     }
 }

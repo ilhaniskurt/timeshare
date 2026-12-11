@@ -7,10 +7,10 @@ use crate::ports::config::LoadedConfig;
 use crate::ports::fingerprint::InputSpec;
 use crate::ports::lock::LockGuard;
 use crate::ports::session::CallerIdentity;
-use crate::usecases::caller::{parse_note, touch_session};
+use crate::usecases::caller::{parse_note, project_instances, update_session};
 use crate::usecases::claims_view::{Holder, waiting_for_group};
 use crate::usecases::config_error;
-use crate::usecases::launch::runtime_of;
+use crate::usecases::launch::{env_file_pairs, runtime_of, service_in};
 use crate::usecases::scene::Scene;
 use crate::usecases::take::Take;
 use crate::usecases::up::UpRequest;
@@ -23,15 +23,19 @@ use timeshare_domain::capability::{
 };
 use timeshare_domain::capacity::{CapacityScope, CapacityView, plan_capacity};
 use timeshare_domain::claim::Note;
+use timeshare_domain::env_file::is_shell_name;
 use timeshare_domain::fingerprint::{
     Comparison, Fingerprint, ReloadMode, RunningPrint, compare, stale_groups, with_config,
 };
-use timeshare_domain::ids::{CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName};
+use timeshare_domain::ids::{
+    CapabilityName, InstanceId, InstanceKey, ProjectId, ServiceName, VariantName,
+};
 use timeshare_domain::instance::{Instance, InstanceState};
 use timeshare_domain::resolution::{
     Candidate, MismatchReport, Mode, Resolution, dependency_layers, resolve,
 };
 use timeshare_domain::session::HolderKind;
+use timeshare_domain::start_order::order_conflict;
 use timeshare_domain::telemetry::{Fact, UpOutcome};
 use timeshare_domain::time::Timestamp;
 
@@ -43,6 +47,9 @@ pub(super) struct UpPlan {
     pub(super) note: Option<Note>,
     pub(super) layers: Vec<Vec<PlannedService>>,
     pub(super) takes: Vec<PlannedTake>,
+    /// The start order of each service of the config that has one: the config value, replaced
+    /// by the request value.
+    pub(super) orders: BTreeMap<ServiceName, u16>,
     /// Instances in any project, with their project, to stop so that the starts fit
     /// under the global `max_instances`. Written with the first layer.
     pub(super) global_evictions: Vec<(ProjectId, InstanceId)>,
@@ -66,9 +73,13 @@ pub(super) enum PlannedAction {
         lingering: bool,
         /// The caller already holds the instance.
         already_holding: bool,
+        /// The instance runs without dependencies and this call has them: relaunch it.
+        reconnect: bool,
     },
     RestartCrashed {
         instance: InstanceId,
+        /// The flag of this call: the relaunch follows it, in both directions.
+        no_deps: bool,
     },
     Start {
         key: InstanceKey,
@@ -79,6 +90,10 @@ pub(super) enum PlannedAction {
         grants: BTreeMap<CapabilityName, bool>,
         /// Mode `Here` although an instance that is not crashed could have been joined.
         forced_here: bool,
+        /// The `--env` pairs of the instance: those of the call for a named service.
+        env: BTreeMap<String, String>,
+        /// Started by `up --no-deps`: a missing dependency gets the null address.
+        no_deps: bool,
     },
 }
 
@@ -86,15 +101,20 @@ impl PlannedService {
     /// The instance the caller will hold for this service.
     pub(super) fn target(&self) -> InstanceId {
         match &self.action {
-            PlannedAction::Join { instance, .. } | PlannedAction::RestartCrashed { instance } => {
-                instance.clone()
-            }
+            PlannedAction::Join { instance, .. }
+            | PlannedAction::RestartCrashed { instance, .. } => instance.clone(),
             PlannedAction::Start { key, .. } => key.id(),
         }
     }
 
     pub(super) const fn is_start(&self) -> bool {
         matches!(self.action, PlannedAction::Start { .. })
+    }
+
+    /// Whether this service starts a new instance in a variant. An instance in a variant
+    /// never gets a capability.
+    fn starts_in_variant(&self) -> bool {
+        matches!(&self.action, PlannedAction::Start { key, .. } if key.variant.is_some())
     }
 
     /// The instances to stop so that this service's start fits under `max_instances`.
@@ -157,12 +177,23 @@ pub(super) struct PlannedTake {
 }
 
 impl Scene<'_> {
-    /// Instances of `service` that can be joined and that count against `max_instances`.
+    /// Instances of `service`, in every variant, that count against `max_instances`.
     /// Stopping and unsettled instances are excluded.
-    fn available(&self, service: &ServiceName) -> impl Iterator<Item = &Instance> {
+    fn counted(&self, service: &ServiceName) -> impl Iterator<Item = &Instance> {
         self.instances
             .iter()
             .filter(move |i| i.key.service == *service && !self.blocked(i))
+    }
+
+    /// Instances of `service` in `variant` that can be joined. An instance in another
+    /// variant is never a candidate.
+    fn available(
+        &self,
+        service: &ServiceName,
+        variant: Option<&VariantName>,
+    ) -> impl Iterator<Item = &Instance> {
+        self.counted(service)
+            .filter(move |i| i.key.variant.as_ref() == variant)
     }
 
     fn blocked(&self, inst: &Instance) -> bool {
@@ -182,9 +213,9 @@ impl Scene<'_> {
 }
 
 /// Whether a new instance at `key` is the primary instance: only ordinal 0 in the
-/// primary checkout.
+/// primary checkout, and never one in a variant.
 pub(super) fn primary_slot(loaded: &LoadedConfig, key: &InstanceKey) -> bool {
-    loaded.checkout.is_primary && key.ordinal == 0
+    loaded.checkout.is_primary && key.ordinal == 0 && key.variant.is_none()
 }
 
 /// The project of the loaded config.
@@ -205,16 +236,30 @@ pub(super) fn plan_up(
     _locked: &LockGuard,
 ) -> Result<UpPlan, AppError> {
     let cfg = &cx.loaded.config;
+    if cx.req.no_deps && cx.req.services.is_empty() {
+        return Err(AppError::Usage(
+            "--no-deps needs the name of a service".into(),
+        ));
+    }
     let requested = requested_services(cfg, &cx.req.services)?;
+    check_variant(cx)?;
+    if cx.req.variant.is_some() {
+        cx.deps.record(&project_of(cx.loaded), &[Fact::VariantUp]);
+    }
     let note = parse_note(cx.req.note.as_deref())?;
     upsert_session(cx.deps, cx.caller, now)?;
 
     let depends: BTreeMap<ServiceName, Vec<ServiceName>> = cfg
         .services
         .iter()
-        .map(|(name, s)| (name.clone(), s.depends_on.clone()))
+        .map(|(name, s)| {
+            let wanted = |dep: &&ServiceName| !cx.req.no_deps || requested.contains(dep);
+            let deps = s.depends_on.iter().filter(wanted).cloned().collect();
+            (name.clone(), deps)
+        })
         .collect();
     let order = dependency_layers(&requested, &depends).map_err(|e| config_error(e.to_string()))?;
+    let orders = effective_orders(cfg, &cx.req.start_order, &order, &depends)?;
     let scene = Scene::load(cx.deps, cx.loaded, cx.caller, now)?;
     let (layers, takes) = recorded(&scene, plan_layers(&scene, cx.req, &requested, order))?;
     let global_evictions = recorded(&scene, plan_global_evictions(cx.deps, &scene, &layers))?;
@@ -236,8 +281,109 @@ pub(super) fn plan_up(
         note,
         layers,
         takes,
+        orders,
         global_evictions,
     })
+}
+
+/// The start order of every service of the config that has one, with the `--start-order`
+/// values of the request in place of the config values.
+fn effective_orders(
+    cfg: &ProjectConfig,
+    given: &BTreeMap<ServiceName, u16>,
+    layers: &[Vec<ServiceName>],
+    depends: &BTreeMap<ServiceName, Vec<ServiceName>>,
+) -> Result<BTreeMap<ServiceName, u16>, AppError> {
+    if let Some(unknown) = given
+        .keys()
+        .find(|service| !layers.iter().flatten().any(|s| s == *service))
+    {
+        return Err(AppError::Usage(format!(
+            "--start-order names '{}', which is not a service of this run",
+            unknown.0
+        )));
+    }
+    let mut orders: BTreeMap<ServiceName, u16> = cfg
+        .services
+        .iter()
+        .filter_map(|(name, s)| s.start_order.map(|o| (name.clone(), o)))
+        .collect();
+    orders.extend(given.iter().map(|(name, order)| (name.clone(), *order)));
+    if let Some((dependent, dependency)) = order_conflict(&orders, depends) {
+        return Err(AppError::Usage(format!(
+            "--start-order: '{}' depends on '{}', so '{}' cannot start later",
+            dependent.0, dependency.0, dependency.0
+        )));
+    }
+    Ok(orders)
+}
+
+/// The request's `--env` needs a variant and names shell keys. The variant must be one of
+/// the config, or ad hoc: a call with `--env`, or one that joins a running ad hoc instance
+/// of that name. An instance in a variant takes no capability.
+fn check_variant(cx: &UpCtx<'_>) -> Result<(), AppError> {
+    let (cfg, req) = (&cx.loaded.config, cx.req);
+    for key in req.env.keys() {
+        if !is_shell_name(key) {
+            return Err(AppError::Usage(
+                "an --env key is a name: letters, digits and `_`, not starting with a digit"
+                    .to_owned(),
+            ));
+        }
+    }
+    if let Some(key) = req
+        .env
+        .iter()
+        .find_map(|(k, v)| v.contains('\0').then_some(k))
+    {
+        return Err(AppError::Usage(format!(
+            "the value of --env {key} has a NUL byte, which an environment variable cannot hold"
+        )));
+    }
+    let Some(variant) = &req.variant else {
+        if req.env.is_empty() {
+            return Ok(());
+        }
+        return Err(AppError::Usage(
+            "--env needs --variant: the values are for an instance in a variant".to_owned(),
+        ));
+    };
+    if !cfg.variants.contains_key(variant) && req.env.is_empty() && !runs_adhoc(cx, variant)? {
+        return Err(unknown_variant(cfg, variant));
+    }
+    if !req.take.is_empty() {
+        return Err(AppError::Usage(format!(
+            "--take cannot go with --variant '{}': an instance in a variant never holds a capability",
+            variant.0
+        )));
+    }
+    Ok(())
+}
+
+/// The usage error of a variant that the config does not have, for a call without `--env`.
+fn unknown_variant(cfg: &ProjectConfig, variant: &VariantName) -> AppError {
+    let known: Vec<&str> = cfg.variants.keys().map(|v| v.0.as_str()).collect();
+    let listed = if known.is_empty() {
+        "this project has no variants".to_owned()
+    } else {
+        format!("the variants of this project are: {}", known.join(", "))
+    };
+    AppError::Usage(format!(
+        "unknown variant '{}'; {listed}; --env makes an ad hoc variant",
+        variant.0
+    ))
+}
+
+/// A cheap early check, before anything is written: whether an ad hoc instance of `variant`
+/// is recorded and not stopped, so that a call without `--env` can join it. `plan_service`
+/// makes the real check, after the reap, for each service the call names.
+fn runs_adhoc(cx: &UpCtx<'_>, variant: &VariantName) -> Result<bool, AppError> {
+    let project = project_of(cx.loaded);
+    Ok(project_instances(cx.deps, &project)?.iter().any(|i| {
+        i.variant_origin.is_adhoc()
+            && i.key.variant.as_ref() == Some(variant)
+            && !i.state.is_stopped()
+    }))
 }
 
 /// Plans one later layer again against fresh state, with the same rules as [`plan_up`].
@@ -319,7 +465,9 @@ fn plan_layers(
         for service in layer {
             let svc = enabled_service(cfg, &service)?;
             let mode = service_mode(req, requested, &service);
-            match plan_service(scene, svc, mode)? {
+            // The pairs go to the services the call names, not to their dependencies.
+            let env = requested.contains(&service).then_some(&req.env);
+            match plan_service(scene, svc, mode, req, env)? {
                 Planned::Action(action) => planned.push(PlannedService { service, action }),
                 Planned::Unresolved(report) => reports.push(report),
             }
@@ -330,6 +478,8 @@ fn plan_layers(
         return Err(AppError::Unresolved {
             reports,
             requested: requested.to_vec(),
+            variant: req.variant.clone(),
+            with_env: !req.env.is_empty(),
         });
     }
     for p in layers.iter_mut().flatten() {
@@ -370,8 +520,20 @@ fn enabled_service<'a>(
         .ok_or_else(|| AppError::NotFound(format!("service '{}'", name.0)))
 }
 
+/// Touches the caller's session. The first `up` of an agent session sets `called_up` in the
+/// same write and counts the session once, whatever project it calls `up` in.
 fn upsert_session(deps: &Deps, caller: &CallerIdentity, now: Timestamp) -> Result<(), AppError> {
-    touch_session(deps, caller, now)?;
+    let mut first_up = false;
+    update_session(deps, caller, now, |s| {
+        s.touch(now);
+        if s.kind == HolderKind::Agent && !s.called_up {
+            s.called_up = true;
+            first_up = true;
+        }
+    })?;
+    if first_up {
+        deps.record_outside_project(&[Fact::SessionCalledUp]);
+    }
     Ok(())
 }
 
@@ -392,19 +554,49 @@ pub(super) fn input_spec(
     })
 }
 
-fn plan_service(scene: &Scene<'_>, svc: &ServiceConfig, mode: Mode) -> Result<Planned, AppError> {
+/// `env` are the `--env` pairs of a service that the call names (`None`: a dependency). When
+/// the call has pairs, only an instance with the same pairs can be joined, in any checkout;
+/// with instances and none of them the same, nothing is planned. A named service of an ad hoc
+/// variant (not in the config) with no pairs can only be joined, never started: that is the
+/// usage error of an unknown variant.
+fn plan_service(
+    scene: &Scene<'_>,
+    svc: &ServiceConfig,
+    mode: Mode,
+    req: &UpRequest,
+    env: Option<&BTreeMap<String, String>>,
+) -> Result<Planned, AppError> {
+    let variant = req.variant.as_ref();
     let deps = scene.deps;
+    let cfg = &scene.loaded.config;
     let root = &scene.loaded.checkout.root;
-    let spec = input_spec(deps, svc, &scene.loaded.config.root)?;
+    let spec = input_spec(deps, svc, &cfg.root)?;
     let caller_fp = deps.fingerprinter.fingerprint(root, &spec)?;
-    let caller_hash = svc.launch_hash();
-    let candidates = scene
-        .available(&svc.name)
+    let adhoc = variant.is_some_and(|v| !cfg.variants.contains_key(v));
+    let caller_hash = service_in(cfg, svc, variant, adhoc)?.0.launch_hash();
+    let named = env.is_some();
+    let pairs = env.cloned().unwrap_or_default();
+    let env = &pairs;
+    let mut live: Vec<&Instance> = scene.available(&svc.name, variant).collect();
+    if !env.is_empty() && !live.is_empty() {
+        live.retain(|i| i.env_overrides == *env);
+        if let (true, Some(variant)) = (live.is_empty(), variant) {
+            return Err(AppError::EnvMismatch {
+                service: svc.name.clone(),
+                variant: variant.clone(),
+            });
+        }
+    }
+    let candidates = live
+        .into_iter()
         .map(|i| candidate(scene, i, &caller_fp, &spec, &caller_hash))
         .collect::<Result<Vec<_>, _>>()?;
     let action = match resolve(&svc.name, mode, root, &candidates) {
         Resolution::Unresolved(report) => return Ok(Planned::Unresolved(report)),
-        Resolution::RestartCrashed { instance } => PlannedAction::RestartCrashed { instance },
+        Resolution::RestartCrashed { instance } => PlannedAction::RestartCrashed {
+            instance,
+            no_deps: req.no_deps,
+        },
         Resolution::Join { instance, despite } => {
             let stale = candidates
                 .iter()
@@ -415,15 +607,28 @@ fn plan_service(scene: &Scene<'_>, svc: &ServiceConfig, mode: Mode) -> Result<Pl
             PlannedAction::Join {
                 lingering: joined.is_some_and(|i| i.linger_since.is_some()),
                 already_holding: joined.is_some_and(|i| i.held_by(&caller)),
+                reconnect: !req.no_deps && joined.is_some_and(|i| !i.missing_deps.is_empty()),
                 instance,
                 despite,
                 stale,
             }
         }
         Resolution::StartHere => {
-            let key = InstanceKey::new(scene.project.clone(), svc.name.clone(), root.clone(), 0);
+            if let Some(v) = variant
+                && adhoc
+                && named
+                && env.is_empty()
+            {
+                return Err(unknown_variant(cfg, v));
+            }
+            let key = InstanceKey::new(scene.project.clone(), svc.name.clone(), root.clone(), 0)
+                .in_variant(variant.cloned());
             if let Some(busy) = own_slot_busy(scene, &key.id()) {
                 return Err(busy);
+            }
+            // Before anything is committed: a start in a variant needs a readable env file.
+            if let Some(v) = variant.filter(|_| !adhoc) {
+                env_file_pairs(deps, cfg, v, &svc.name)?;
             }
             PlannedAction::Start {
                 key,
@@ -431,6 +636,8 @@ fn plan_service(scene: &Scene<'_>, svc: &ServiceConfig, mode: Mode) -> Result<Pl
                 evictions: Vec::new(),
                 grants: BTreeMap::new(),
                 forced_here: mode == Mode::Here && candidates.iter().any(|c| !c.crashed),
+                env: env.clone(),
+                no_deps: req.no_deps,
             }
         }
     };
@@ -550,7 +757,7 @@ fn candidate(
 /// The instances to evict so that a start of `service` fits under `max_instances`.
 fn plan_evictions(scene: &Scene<'_>, service: &ServiceName) -> Result<Vec<InstanceId>, AppError> {
     let running: Vec<CapacityView> = scene
-        .available(service)
+        .counted(service)
         .map(|i| capacity_view(scene, i))
         .collect();
     let max = scene.loaded.config.services[service].max_instances;
@@ -689,7 +896,8 @@ fn plan_capabilities(
                 plan,
             });
         } else if p.is_start() {
-            let granted = auto_grant(&decl.decl, planned.is_primary, current);
+            let granted =
+                !p.starts_in_variant() && auto_grant(&decl.decl, planned.is_primary, current);
             if granted {
                 current.push(planned);
             }
@@ -796,6 +1004,7 @@ mod tests {
                     .map(|s| (s.name.clone(), s.clone()))
                     .collect(),
                 profiles: BTreeMap::new(),
+                variants: BTreeMap::new(),
             };
             let checkout = CheckoutInfo {
                 root: root.into(),
@@ -870,6 +1079,10 @@ mod tests {
             shared_deps: false,
             take: Take::parse(&words, None, false),
             note: None,
+            variant: None,
+            env: BTreeMap::new(),
+            start_order: BTreeMap::new(),
+            no_deps: false,
             hint: CallerHint::default(),
         };
         let caller = deps.sessions.resolve(&req.hint)?;
@@ -902,6 +1115,10 @@ mod tests {
             shared_deps: false,
             take: Take::default(),
             note: None,
+            variant: None,
+            env: BTreeMap::new(),
+            start_order: BTreeMap::new(),
+            no_deps: false,
             hint: CallerHint::default(),
         };
         let requested = [name("web")];
@@ -920,7 +1137,7 @@ mod tests {
                 instance: instance.clone(),
                 despite: despite.clone(),
             },
-            PlannedAction::RestartCrashed { instance } => Resolution::RestartCrashed {
+            PlannedAction::RestartCrashed { instance, .. } => Resolution::RestartCrashed {
                 instance: instance.clone(),
             },
             PlannedAction::Start { .. } => Resolution::StartHere,

@@ -80,6 +80,7 @@ impl World {
             service: ServiceName("web".into()),
             checkout: root,
             ordinal: 0,
+            variant: None,
         };
         let id = key.id();
         let fp = Fingerprint {
@@ -578,6 +579,42 @@ fn full_stdout_is_reported_and_fails() -> TestResult {
 }
 
 #[test]
+fn init_template_sets_no_linger_and_shows_the_key_with_both_defaults() -> TestResult {
+    let world = World::new()?;
+    let dir = TempDir::new()?;
+    world.cmd_in(dir.path()).arg("init").assert().success();
+    let text = fs::read_to_string(dir.path().join("timeshare.toml"))?;
+    let parsed: toml::Table = text.parse()?;
+    let services = parsed
+        .get("services")
+        .and_then(toml::Value::as_table)
+        .ok_or("no services table")?;
+    for (name, service) in services {
+        assert!(
+            service.get("linger").is_none(),
+            "service {name} sets a linger, which cancels the agent default"
+        );
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let key = lines
+        .iter()
+        .position(|l| l.starts_with("# linger = "))
+        .ok_or("no commented linger key")?;
+    let comment: Vec<&str> = lines[..key]
+        .iter()
+        .rev()
+        .take_while(|l| l.starts_with('#'))
+        .copied()
+        .collect();
+    let comment = comment.join("\n");
+    assert!(
+        comment.contains("10m") && comment.contains("2m"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
 fn init_then_doctor_loads_template() -> TestResult {
     let world = World::new()?;
     let dir = TempDir::new()?;
@@ -698,7 +735,7 @@ fn doctor_json_has_install_and_binary() -> TestResult {
             .ends_with("timeshare"),
         "{v}"
     );
-    assert_eq!(data["state_schema"], 1);
+    assert_eq!(data["state_schema"], 2);
 
     let text = stdout_of(world.cmd().arg("doctor"))?;
     assert!(text.contains("install: "), "{text}");
@@ -707,18 +744,39 @@ fn doctor_json_has_install_and_binary() -> TestResult {
 }
 
 #[test]
+fn a_dead_instance_of_schema_1_is_listed_and_the_sweep_removes_it() -> TestResult {
+    let world = World::new()?;
+    let inst = world.put_web(InstanceState::Ready, None)?;
+    let path = world
+        .state
+        .path()
+        .join(format!("instances/{}.json", inst.id.0));
+    let raw: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let older = serde_json::json!({"schema": 1, "value": raw["value"]}).to_string();
+    fs::write(&path, &older)?;
+
+    let out = stdout_of(world.cmd().args(["--json", "ls"]))?;
+    assert!(out.contains(&inst.id.0), "{out}");
+
+    // Nothing runs it: a delete is allowed, though a rewrite is not.
+    world.cmd().arg("sweep").assert().success();
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
 fn another_state_schema_refuses_commands_but_not_doctor() -> TestResult {
     let world = World::new()?;
     let dir = world.state.path().join("instances");
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("future.json"), r#"{"schema":2,"value":{}}"#)?;
+    fs::write(dir.join("future.json"), r#"{"schema":3,"value":{}}"#)?;
 
     let out = world.cmd().arg("ls").assert().code(19);
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(
         err.contains(
-            "state files have schema 2, this timeshare uses schema 1; stop the running \
-             instances with the binary that started them, or run timeshare update"
+            "state files have schema 3, written by a newer timeshare; this one uses schema 2; \
+             run timeshare update, or restart the session that runs this older binary"
         ),
         "{err}"
     );
@@ -730,7 +788,7 @@ fn another_state_schema_refuses_commands_but_not_doctor() -> TestResult {
     // One warning per mismatched file, and no second one about the instance list.
     let mentions: Vec<&str> = text
         .lines()
-        .filter(|l| l.contains("schema version 2"))
+        .filter(|l| l.contains("schema version 3"))
         .collect();
     assert_eq!(mentions.len(), 1, "{text}");
     assert!(
@@ -740,6 +798,6 @@ fn another_state_schema_refuses_commands_but_not_doctor() -> TestResult {
     let out = world.cmd().args(["doctor", "--json"]).assert().success();
     let v = json_of(&out.get_output().stdout)?;
     let warnings = v["data"]["warnings"].to_string();
-    assert!(warnings.contains("unknown schema version 2"), "{v}");
+    assert!(warnings.contains("unknown schema version 3"), "{v}");
     Ok(())
 }

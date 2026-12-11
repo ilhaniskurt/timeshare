@@ -3,14 +3,15 @@
 use super::confirm::confirm;
 use super::dev_text::{down_text, down_view};
 use super::{Ctx, HolderView, holders_text, id_strings, rich, warning_lines};
+use crate::args::VariantArg;
 use crate::output::Done;
 use crate::term::live::wait;
 use serde::Serialize;
 use timeshare_app::error::AppError;
 use timeshare_app::usecases::dev::DownReport;
-use timeshare_app::usecases::stop::{StopReport, stop};
+use timeshare_app::usecases::stop::{StopReport, StopRequest, stop};
 use timeshare_app::usecases::stop_many::{Pick, Preview, StopMany, stop_many, stop_many_preview};
-use timeshare_domain::ids::ServiceName;
+use timeshare_domain::ids::{ServiceName, VariantName};
 
 #[derive(Serialize)]
 pub(super) struct StopView {
@@ -51,10 +52,19 @@ pub(super) struct Bulk {
 }
 
 /// Stops `service`, or the instances that `bulk` selects. Clap gives one of them.
-pub(super) fn run(ctx: &Ctx, service: Option<&str>, force: bool, bulk: Option<&Bulk>) -> Done {
+pub(super) fn run(
+    ctx: &Ctx,
+    service: Option<&str>,
+    force: bool,
+    bulk: Option<&Bulk>,
+    variant: &VariantArg,
+) -> Done {
     match (bulk, service) {
         (Some(b), _) => many(ctx, b),
-        (None, Some(service)) => one(ctx, service, force),
+        (None, Some(service)) => match variant.name() {
+            Ok(variant) => one(ctx, service, variant, force),
+            Err(e) => ctx.emit_error(e),
+        },
         (None, None) => ctx.emit_error(AppError::Usage(
             "name a service, or pass --linger or --every".into(),
         )),
@@ -72,12 +82,15 @@ pub(super) const fn pick(linger: bool, every: bool) -> Option<Pick> {
     }
 }
 
-fn one(ctx: &Ctx, service: &str, force: bool) -> Done {
-    let service = ServiceName(service.to_owned());
-    let result = wait(&ctx.screen.err, "Stopping", || {
-        stop(&ctx.deps, &ctx.cwd, &ctx.hint, &service, force)
-    })
-    .map(StopView::from);
+fn one(ctx: &Ctx, service: &str, variant: Option<VariantName>, force: bool) -> Done {
+    let req = StopRequest {
+        cwd: ctx.cwd.clone(),
+        hint: ctx.hint.clone(),
+        service: ServiceName(service.to_owned()),
+        variant,
+        force,
+    };
+    let result = wait(&ctx.screen.err, "Stopping", || stop(&ctx.deps, &req)).map(StopView::from);
     ctx.emit_rich(&result, human, |v, look| rich::stop::one(v).render(look))
 }
 

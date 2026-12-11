@@ -68,6 +68,20 @@ impl LinuxSignaller {
         }
     }
 
+    /// Opens a pidfd before the probe, so a pid reused after the probe cannot receive
+    /// the signal. Falls back to `kill` only when pidfd is missing (ENOSYS) or blocked
+    /// (EPERM from seccomp). The one path of `notify_supervisor` and `terminate_supervisor`.
+    fn signal_supervisor(&self, s: &ProcessIdentity, sig: Signal) -> Result<(), SignalError> {
+        let pid = target(s.pid)?;
+        let fd = match open_pidfd(pid) {
+            Ok(fd) => fd,
+            Err(Errno::ESRCH) => return Err(SignalError::Unproven),
+            Err(e) => return Err(SignalError::Io(format!("pidfd_open {}: {e}", s.pid))),
+        };
+        self.require_same(s)?;
+        sent(send(fd.as_ref(), pid, sig))
+    }
+
     /// SIGKILL to our child `pid`. `Ok(false)` when it ended first.
     fn kill_child(&self, pid: u32, me: u32) -> Result<bool, SignalError> {
         let Some(identity) = self.probe.current(pid) else {
@@ -286,18 +300,12 @@ impl ProcessSignaller for LinuxSignaller {
         )
     }
 
-    /// Opens a pidfd before the probe, so a pid reused after the probe cannot receive
-    /// the signal. Falls back to `kill` only when pidfd is missing (ENOSYS) or blocked
-    /// (EPERM from seccomp).
     fn notify_supervisor(&self, s: &ProcessIdentity) -> Result<(), SignalError> {
-        let pid = target(s.pid)?;
-        let fd = match open_pidfd(pid) {
-            Ok(fd) => fd,
-            Err(Errno::ESRCH) => return Err(SignalError::Unproven),
-            Err(e) => return Err(SignalError::Io(format!("pidfd_open {}: {e}", s.pid))),
-        };
-        self.require_same(s)?;
-        sent(send(fd.as_ref(), pid, Signal::SIGUSR1))
+        self.signal_supervisor(s, Signal::SIGUSR1)
+    }
+
+    fn terminate_supervisor(&self, s: &ProcessIdentity) -> Result<(), SignalError> {
+        self.signal_supervisor(s, Signal::SIGTERM)
     }
 }
 

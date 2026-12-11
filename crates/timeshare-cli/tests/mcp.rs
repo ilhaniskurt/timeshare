@@ -51,11 +51,16 @@ struct World {
 impl World {
     #[track_caller]
     fn new() -> TestResult<Self> {
+        Self::with_config(CONFIG)
+    }
+
+    #[track_caller]
+    fn with_config(config: &str) -> TestResult<Self> {
         let test = std::thread::current().name().unwrap_or("main").to_owned();
         Ok(Self {
             ports: support::port_range(&test)?,
             state: TempDir::new()?,
-            repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), CONFIG)?))?,
+            repo: support::git_repo(|repo| Ok(fs::write(repo.join("timeshare.toml"), config)?))?,
             home: TempDir::new()?,
         })
     }
@@ -104,6 +109,7 @@ impl World {
             service: ServiceName("web".into()),
             checkout: root,
             ordinal: 0,
+            variant: None,
         };
         let id = key.id();
         let fp = Fingerprint {
@@ -187,6 +193,432 @@ async fn lists_exactly_nine_tools() -> TestResult {
 }
 
 #[tokio::test]
+async fn every_tool_has_annotations() -> TestResult {
+    // (tool, readOnlyHint, destructiveHint, idempotentHint); openWorldHint is false for all.
+    let expected = [
+        ("ls", Some(true), None, None),
+        ("logs", Some(true), None, None),
+        ("doctor", Some(true), None, None),
+        ("events", Some(false), Some(false), None),
+        ("up", Some(false), Some(false), Some(true)),
+        ("hold", Some(false), Some(false), Some(true)),
+        ("leave", Some(false), Some(false), Some(false)),
+        ("note", Some(false), Some(false), Some(false)),
+        ("restart", Some(false), Some(false), Some(false)),
+    ];
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    assert_eq!(tools.len(), expected.len());
+    for (name, read_only, destructive, idempotent) in expected {
+        let tool = tools
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| format!("no {name} tool"))?;
+        let a = tool
+            .annotations
+            .as_ref()
+            .ok_or_else(|| format!("{name} has no annotations"))?;
+        assert_eq!(a.read_only_hint, read_only, "{name} read_only_hint");
+        assert_eq!(a.destructive_hint, destructive, "{name} destructive_hint");
+        assert_eq!(a.idempotent_hint, idempotent, "{name} idempotent_hint");
+        assert_eq!(a.open_world_hint, Some(false), "{name} open_world_hint");
+    }
+    let restart = tools
+        .iter()
+        .find(|t| t.name == "restart")
+        .ok_or("no restart tool")?;
+    let description = restart.description.as_deref().ok_or("no description")?;
+    assert!(
+        description.contains(
+            "The call returns when the service is ready, which can take as long as its readiness timeout."
+        ),
+        "{description}"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_has_a_variant_parameter_that_says_when_to_use_it() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    let up = tools.iter().find(|t| t.name == "up").ok_or("no up tool")?;
+    let schema = Value::Object((*up.input_schema).clone());
+    let help = schema["properties"]["variant"]["description"]
+        .as_str()
+        .ok_or("variant has no description")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("test database"), "{help}");
+    assert!(help.contains("never joins the default instance"), "{help}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_has_start_order_and_no_deps_parameters() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    let up = tools.iter().find(|t| t.name == "up").ok_or("no up tool")?;
+    let schema = Value::Object((*up.input_schema).clone());
+    for parameter in ["start_order", "no_deps"] {
+        assert!(
+            schema["properties"][parameter]["description"].is_string(),
+            "{parameter}: {schema}"
+        );
+    }
+    let description = up.description.as_deref().ok_or("up has no description")?;
+    assert!(description.contains("start_order"), "{description}");
+    assert!(description.contains("no_deps"), "{description}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_refuses_no_deps_without_a_name_and_with_shared_deps_and_a_start_order_for_nobody()
+-> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    for args in [
+        json!({"no_deps": true}),
+        json!({"services": ["web"], "no_deps": true, "shared_deps": true}),
+        json!({"services": ["web"], "start_order": {"nope": 1}}),
+    ] {
+        let (is_error, env) = call(&client, "up", args.clone()).await?;
+        assert!(is_error, "{args}: {env}");
+        assert_eq!(env["code"], "usage", "{args}: {env}");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+const VARIANT_CONFIG: &str = r#"
+[variants.testdb]
+
+[variants.testdb.services.web.env]
+DB_NAME = "testdb"
+"#;
+
+#[tokio::test]
+async fn up_with_a_variant_starts_an_instance_in_it_and_a_bad_one_is_a_usage_error() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let web = &env["data"]["services"][0];
+    assert_eq!(web["variant"], "testdb");
+    assert_eq!(web["action"], "started");
+    assert!(
+        web["instance"]
+            .as_str()
+            .is_some_and(|id| id.ends_with(".0.testdb")),
+        "{web}"
+    );
+
+    for (variant, wants) in [("nope", "testdb"), ("a/b", "variant name")] {
+        let (is_error, env) = call(
+            &client,
+            "up",
+            json!({"services": ["web"], "variant": variant}),
+        )
+        .await?;
+        assert!(is_error, "{env}");
+        assert_eq!(env["code"], "usage", "{variant}");
+        let message = env["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(wants), "{variant}: {message}");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_logs_leave_and_note_have_a_variant_parameter_and_hold_has_none() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    for tool in ["restart", "logs", "leave", "note"] {
+        let t = tools
+            .iter()
+            .find(|t| t.name == tool)
+            .ok_or_else(|| format!("no {tool} tool"))?;
+        let schema = Value::Object((*t.input_schema).clone());
+        let help = schema["properties"]["variant"]["description"]
+            .as_str()
+            .ok_or_else(|| format!("{tool} has no variant parameter"))?;
+        assert!(help.contains("variant"), "{tool}: {help}");
+    }
+    let hold = tools
+        .iter()
+        .find(|t| t.name == "hold")
+        .ok_or("no hold tool")?;
+    assert!(
+        hold.input_schema["properties"].get("variant").is_none(),
+        "hold names no service, so no variant"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn leave_has_a_now_parameter_and_says_what_it_does() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    let leave = tools
+        .iter()
+        .find(|t| t.name == "leave")
+        .ok_or("no leave tool")?;
+    let schema = Value::Object((*leave.input_schema).clone());
+    let kinds = schema["properties"]["now"]["type"].to_string();
+    assert!(kinds.contains("boolean"), "{schema}");
+    let description = leave.description.as_deref().ok_or("no description")?;
+    assert!(
+        description.contains(
+            "With now: true, each instance that this call leaves and that nobody else holds \
+stops at once, and its port is free. Use it before a command that starts its own servers \
+in this checkout."
+        ),
+        "{description}"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn leave_with_now_stops_what_it_left_and_without_it_lists_what_lingers() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+    let id = env["data"]["services"][0]["instance"].clone();
+    let port = env["data"]["services"][0]["port"].clone();
+
+    let (is_error, env) = call(&client, "leave", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+    let data = &env["data"];
+    assert_eq!(data["left"], json!([id]), "{env}");
+    assert_eq!(data["stopped"], json!([]), "{env}");
+    assert_eq!(data["kept"], json!([]), "{env}");
+    assert_eq!(data["lingering"][0]["instance"], id, "{env}");
+    assert_eq!(data["lingering"][0]["port"], port, "{env}");
+    assert!(data["lingering"][0]["until"].is_u64(), "{env}");
+
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+    let (is_error, env) = call(&client, "leave", json!({"services": ["web"], "now": true})).await?;
+    assert!(!is_error, "{env}");
+    let data = &env["data"];
+    assert_eq!(data["left"], json!([id]), "{env}");
+    assert_eq!(data["stopped"], json!([id]), "{env}");
+    assert_eq!(data["lingering"], json!([]), "{env}");
+    let store = world.store();
+    assert!(
+        support::wait_for(std::time::Duration::from_secs(20), || store
+            .instances()
+            .is_ok_and(|all| all.is_empty())),
+        "the instance is gone"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_logs_note_and_leave_act_on_the_variant_they_name() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+    let (is_error, env) = call(&client, "up", json!({"services": ["web"]})).await?;
+    assert!(!is_error, "{env}");
+    let default_id = env["data"]["services"][0]["instance"].clone();
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let variant_id = env["data"]["services"][0]["instance"].clone();
+    assert_ne!(default_id, variant_id);
+
+    let (is_error, env) = call(
+        &client,
+        "restart",
+        json!({"service": "web", "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(env["data"]["instance"], variant_id, "{env}");
+    assert_eq!(env["data"]["variant"], "testdb");
+
+    let (is_error, env) = call(
+        &client,
+        "logs",
+        json!({"service": "web", "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    assert!(env["data"]["lines"].is_array(), "{env}");
+
+    let (is_error, env) = call(
+        &client,
+        "note",
+        json!({"services": ["web"], "variant": "testdb", "text": "on testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let notes: Vec<_> = world
+        .store()
+        .instances()?
+        .into_iter()
+        .map(|i| {
+            (
+                i.key.variant.map(|v| v.0),
+                i.holders.first().and_then(|c| c.note.clone()).is_some(),
+            )
+        })
+        .collect();
+    assert!(notes.contains(&(Some("testdb".into()), true)), "{notes:?}");
+    assert!(notes.contains(&(None, false)), "{notes:?}");
+
+    let (is_error, env) = call(
+        &client,
+        "leave",
+        json!({"services": ["web"], "variant": "testdb"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(env["data"]["left"], json!([variant_id]));
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bad_variant_or_a_variant_without_a_service_is_a_usage_error() -> TestResult {
+    let world = World::with_config(&format!("{CONFIG}{VARIANT_CONFIG}"))?;
+    let client = world.client().await?;
+    for (tool, args) in [
+        ("restart", json!({"service": "web", "variant": "a/b"})),
+        ("logs", json!({"service": "web", "variant": "a/b"})),
+        ("leave", json!({"services": ["web"], "variant": "a/b"})),
+        ("leave", json!({"all": true, "variant": "testdb"})),
+        ("note", json!({"variant": "testdb", "text": "x"})),
+    ] {
+        let (is_error, env) = call(&client, tool, args).await?;
+        assert!(is_error, "{tool}: {env}");
+        assert_eq!(env["code"], "usage", "{tool}: {env}");
+    }
+    let (is_error, env) = call(
+        &client,
+        "logs",
+        json!({"service": "web", "variant": "nope"}),
+    )
+    .await?;
+    assert!(is_error, "{env}");
+    assert_eq!(env["code"], "not_found");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_has_an_env_parameter_that_says_where_the_values_are_kept() -> TestResult {
+    let world = World::new()?;
+    let client = world.client().await?;
+    let tools = client.list_all_tools().await?;
+    let up = tools.iter().find(|t| t.name == "up").ok_or("no up tool")?;
+    let schema = Value::Object((*up.input_schema).clone());
+    let help = schema["properties"]["env"]["description"]
+        .as_str()
+        .ok_or("env has no description")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("state directory"), "{help}");
+    assert!(help.contains("never pass a secret"), "{help}");
+    assert!(help.contains("ad hoc"), "{help}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn up_with_env_makes_an_adhoc_variant_and_other_values_are_a_mismatch() -> TestResult {
+    let world = World::with_config(CONFIG)?;
+    let client = world.client().await?;
+    let _cleanup = KillStarted(&world);
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "load", "env": {"LoadTest__Enabled": "true"}}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    let web = &env["data"]["services"][0];
+    assert_eq!(web["variant"], "load");
+    assert_eq!(web["action"], "started");
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "load"}),
+    )
+    .await?;
+    assert!(!is_error, "{env}");
+    assert_eq!(env["data"]["services"][0]["action"], "joined");
+
+    let (is_error, env) = call(
+        &client,
+        "up",
+        json!({"services": ["web"], "variant": "load", "env": {"LoadTest__Enabled": "s3cret"}}),
+    )
+    .await?;
+    assert!(is_error, "{env}");
+    assert_eq!(env["code"], "mismatch");
+    assert_eq!(env["exit_code"], 10);
+    assert_eq!(
+        env["error"]["message"],
+        "variant load of web runs with other --env values"
+    );
+    assert_eq!(
+        env["error"]["hint_commands"][0],
+        "timeshare stop web --variant load"
+    );
+    assert!(!env.to_string().contains("s3cret"), "{env}");
+
+    for (args, wants) in [
+        (
+            json!({"services": ["web"], "env": {"A": "s3cret"}}),
+            "--variant",
+        ),
+        (
+            json!({"services": ["web"], "variant": "v", "env": {"1A": "s3cret"}}),
+            "name",
+        ),
+    ] {
+        let (is_error, env) = call(&client, "up", args).await?;
+        assert!(is_error, "{env}");
+        assert_eq!(env["code"], "usage");
+        let message = env["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(wants), "{message}");
+        assert!(!message.contains("s3cret"), "{message}");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn doctor_tool_has_install_field() -> TestResult {
     let world = World::new()?;
     let client = world.client().await?;
@@ -204,7 +636,7 @@ async fn doctor_tool_has_install_field() -> TestResult {
             .ends_with("timeshare"),
         "{env}"
     );
-    assert_eq!(data["state_schema"], 1);
+    assert_eq!(data["state_schema"], 2);
     client.cancel().await?;
     Ok(())
 }
@@ -234,7 +666,7 @@ async fn doctor_tool_reports_another_schema_once_and_ls_refuses() -> TestResult 
     let world = World::new()?;
     let dir = world.state.path().join("instances");
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("future.json"), r#"{"schema":2,"value":{}}"#)?;
+    fs::write(dir.join("future.json"), r#"{"schema":3,"value":{}}"#)?;
     let client = world.client().await?;
 
     let (is_error, env) = call(&client, "doctor", json!({})).await?;
@@ -244,7 +676,7 @@ async fn doctor_tool_reports_another_schema_once_and_ls_refuses() -> TestResult 
         .ok_or("warnings is not an array")?
         .iter()
         .filter_map(Value::as_str)
-        .filter(|w| w.contains("schema version 2"))
+        .filter(|w| w.contains("schema version 3"))
         .collect();
     assert_eq!(warnings.len(), 1, "{env}");
     assert!(warnings[0].contains("future.json"), "{env}");

@@ -14,7 +14,7 @@ use crate::usecases::dev_run_observer::RunObserver;
 use crate::usecases::take::Take;
 use crate::usecases::up::{UpRequest, up_with};
 use crate::usecases::up_observer::{UpObserver, UpOptions};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 use timeshare_domain::dev_run::{
@@ -338,6 +338,10 @@ fn drive(
         shared_deps: false,
         take: Take::default(),
         note: None,
+        variant: None,
+        env: BTreeMap::new(),
+        start_order: BTreeMap::new(),
+        no_deps: false,
         hint,
     };
     let options = UpOptions {
@@ -353,6 +357,7 @@ fn drive(
 const fn step_word(step: &DevRunStep) -> &'static str {
     match step {
         DevRunStep::Planned { .. } => "planned",
+        DevRunStep::Waiting { .. } => "waiting",
         DevRunStep::Committed { .. } => "committed",
         DevRunStep::Ready { .. } => "ready",
     }

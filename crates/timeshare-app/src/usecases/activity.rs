@@ -7,9 +7,10 @@ use crate::ports::session::CallerIdentity;
 use crate::usecases::TAG;
 use crate::usecases::caller::{rename, update_session};
 use crate::usecases::claims_view::session_liveness;
+use crate::usecases::list::up_command_of;
 use std::path::Path;
 use std::time::Duration;
-use timeshare_domain::instance::InstanceState;
+use timeshare_domain::instance::{Instance, InstanceState};
 use timeshare_domain::session::{Activity, Liveness, Session, SessionKey};
 use timeshare_domain::time::Timestamp;
 
@@ -126,21 +127,22 @@ pub fn track_activity(
         .into_iter()
         .filter(|i| i.held_by(&key))
         .map(|i| {
-            let service = &i.key.service.0;
+            let name = instance_name(&i);
             match i.state {
                 InstanceState::Starting | InstanceState::Ready | InstanceState::Restarting => {
-                    format!("instance {service} revived")
+                    format!("instance {name} revived")
                 }
                 InstanceState::Crashed => {
-                    format!("instance {service} crashed; run: timeshare up {service}")
+                    format!("instance {name} crashed; run: {}", start_command(&i))
                 }
                 InstanceState::Stopping { .. } => {
                     format!(
-                        "instance {service} is stopping; run: timeshare up {service} in a moment"
+                        "instance {name} is stopping; run: {} in a moment",
+                        start_command(&i)
                     )
                 }
                 InstanceState::Stopped { .. } => {
-                    format!("instance {service} stopped; run: timeshare up {service}")
+                    format!("instance {name} stopped; run: {}", start_command(&i))
                 }
             }
         })
@@ -149,6 +151,24 @@ pub fn track_activity(
     Ok(Some(Tracked {
         revived: (!lines.is_empty()).then(|| format!("{TAG} {}", lines.join("\n"))),
     }))
+}
+
+fn instance_name(i: &Instance) -> String {
+    match &i.key.variant {
+        Some(variant) => format!("{} (variant {})", i.key.service.0, variant.0),
+        None => i.key.service.0.clone(),
+    }
+}
+
+/// The command that starts `i` again. An ad hoc variant needs its env, so the text has `--env …`
+/// and never a value.
+fn start_command(i: &Instance) -> String {
+    let command = up_command_of(&i.key);
+    if i.variant_origin.is_adhoc() {
+        format!("{command} --env …")
+    } else {
+        command
+    }
 }
 
 /// Whether marking `s` Active at `now` would only move `since` and `last_command_at` of a

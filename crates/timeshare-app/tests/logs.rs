@@ -3,11 +3,12 @@
 
 mod common;
 
-use common::{MAIN, WT, hold, name, running, svc, world};
+use common::{MAIN, WT, hold, name, running, running_variant, svc, world};
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::testing::TestResult;
 use timeshare_app::usecases::logs::{LogsRequest, log_target, logs};
+use timeshare_domain::ids::VariantName;
 use timeshare_domain::session::HolderKind;
 
 fn request(cwd: &str, service: &str, lines: usize, raw: bool) -> LogsRequest {
@@ -15,6 +16,7 @@ fn request(cwd: &str, service: &str, lines: usize, raw: bool) -> LogsRequest {
         cwd: cwd.into(),
         hint: CallerHint::default(),
         service: name(service),
+        variant: None,
         lines,
         raw,
     }
@@ -72,8 +74,60 @@ fn log_target_is_the_held_instance() -> TestResult {
         WT.as_ref(),
         &CallerHint::default(),
         &name("web"),
+        None,
     );
 
     assert_eq!(got, Ok(held.id));
+    Ok(())
+}
+
+fn in_variant(cwd: &str, service: &str, variant: &str) -> LogsRequest {
+    LogsRequest {
+        variant: Some(VariantName(variant.into())),
+        ..request(cwd, service, 10, false)
+    }
+}
+
+#[test]
+fn logs_with_variant_reads_that_instance() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let mut default = running(&world, "web", MAIN, 1000)?;
+    hold(&world, &mut default, "sess-test", HolderKind::Agent)?;
+    let in_testdb = running_variant(&world, "web", MAIN, 2000, "testdb")?;
+    world.logs().append(&default.id, "from the default");
+    world.logs().append(&in_testdb.id, "from testdb");
+
+    let got = logs(&world.deps(), &in_variant(MAIN, "web", "testdb"))?;
+
+    assert_eq!(got, vec!["from testdb"]);
+    let plain = logs(&world.deps(), &request(MAIN, "web", 10, false))?;
+    assert_eq!(plain, vec!["from the default"]);
+    Ok(())
+}
+
+#[test]
+fn logs_without_flag_read_the_held_variant_instance() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = running(&world, "web", MAIN, 1000)?;
+    let mut in_testdb = running_variant(&world, "web", MAIN, 2000, "testdb")?;
+    hold(&world, &mut in_testdb, "sess-test", HolderKind::Agent)?;
+    world.logs().append(&default.id, "from the default");
+    world.logs().append(&in_testdb.id, "from testdb");
+
+    let got = logs(&world.deps(), &request(MAIN, "web", 10, false))?;
+
+    assert_eq!(got, vec!["from testdb"]);
+    Ok(())
+}
+
+#[test]
+fn logs_with_a_variant_that_no_instance_has_is_not_found() -> TestResult {
+    let world = world(&[svc("web")], &[]);
+    let default = running(&world, "web", MAIN, 1000)?;
+    world.logs().append(&default.id, "from the default");
+
+    let got = logs(&world.deps(), &in_variant(MAIN, "web", "testdb"));
+
+    assert!(matches!(got, Err(AppError::NotFound(_))), "{got:?}");
     Ok(())
 }

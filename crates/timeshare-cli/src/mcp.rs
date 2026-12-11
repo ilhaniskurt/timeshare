@@ -16,6 +16,7 @@ use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler,
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -24,11 +25,12 @@ use timeshare_app::deps::Deps;
 use timeshare_app::error::AppError;
 use timeshare_app::ports::session::CallerHint;
 use timeshare_app::usecases::logs::LogsRequest;
-use timeshare_app::usecases::note::note;
+use timeshare_app::usecases::note::{NoteRequest, note};
 use timeshare_app::usecases::restart::RestartRequest;
 use timeshare_app::usecases::take::Take;
-use timeshare_domain::ids::{InstanceId, ServiceName};
+use timeshare_domain::ids::{InstanceId, ServiceName, VariantName};
 use timeshare_domain::resolution::Mode;
+use timeshare_domain::session::HolderKind;
 use timeshare_domain::telemetry::Channel;
 
 const LOG_LINES_MAX: usize = 1000;
@@ -201,6 +203,28 @@ pub(crate) struct UpParams {
     /// Go ahead although others hold the instance.
     #[serde(default)]
     force: bool,
+    /// A variant of timeshare.toml, for an instance with other env (for example a test
+    /// database). Every service of the call, and the services it depends on, run in that
+    /// variant. It never joins the default instance, and the default instance never joins
+    /// it. An unknown name is a usage error that lists the variants. Not with `take`.
+    variant: Option<String>,
+    /// Env values (KEY: VALUE) for the services you name, in a variant: `variant` is then
+    /// required, and a name that timeshare.toml does not have makes an ad hoc variant. Another
+    /// call for the same service and variant must give the same values, or none (code
+    /// "mismatch"). Not for the services they depend on. The values are stored in the timeshare
+    /// state directory in clear text: never pass a secret.
+    env: Option<BTreeMap<String, String>>,
+    /// Start order of the services of this call (service name to number 0 to 65535). A lower
+    /// number starts first, and an instance waits for any service of the checkout with
+    /// another number that is still building. It replaces `start_order` of timeshare.toml
+    /// for this call and has no effect on a service that `up` joins. A name that is not a
+    /// service of the call is a usage error.
+    start_order: Option<BTreeMap<String, u16>>,
+    /// Run only the services you name: their dependencies are not started or waited for, and
+    /// a missing dependency gets a null address (port 1). Needs `services`. Not with
+    /// `shared_deps`.
+    #[serde(default)]
+    no_deps: bool,
     /// A note for the other holders (at most 120 characters).
     note: Option<String>,
     #[serde(flatten)]
@@ -216,6 +240,12 @@ pub(crate) struct LeaveParams {
     /// Leave every claim of this session instead.
     #[serde(default)]
     all: bool,
+    /// Leave only the instances in this variant of the services. Without it, the default
+    /// instance and every variant instance of them. Not with `all`.
+    variant: Option<String>,
+    /// Stop at once each instance this call leaves and nobody else holds, so that its port
+    /// is free.
+    now: Option<bool>,
     #[serde(flatten)]
     at: Cwd,
 }
@@ -226,6 +256,9 @@ pub(crate) struct NoteParams {
     /// Services the note is for; every claim of this session in this project when empty.
     #[serde(default)]
     services: Vec<String>,
+    /// Set the note only on the instances in this variant of the services (needs
+    /// services). Without it, on every instance of them.
+    variant: Option<String>,
     /// The note (at most 120 characters). Required unless `clear` is true.
     text: Option<String>,
     /// Remove the note instead.
@@ -272,6 +305,9 @@ pub(crate) struct LsParams {
 pub(crate) struct LogsParams {
     /// The service whose log to read.
     service: String,
+    /// The variant of the instance whose log to read (as in `up`). Without it, the instance
+    /// you hold, else this checkout's default instance.
+    variant: Option<String>,
     /// Number of last lines (default 100, at most 1000).
     lines: Option<usize>,
     /// Keep ANSI escape codes.
@@ -293,6 +329,9 @@ pub(crate) struct DoctorParams {
 pub(crate) struct RestartParams {
     /// The service to restart.
     service: String,
+    /// The variant of the instance to restart (as in `up`). Without it, the instance you
+    /// hold, else this checkout's default instance.
+    variant: Option<String>,
     /// Capabilities to take on the restart ("all" takes every one the service lists).
     #[serde(default)]
     take: Vec<String>,
@@ -312,10 +351,16 @@ impl RestartParams {
             cwd: cwd.to_path_buf(),
             hint: hint.clone(),
             service: ServiceName(self.service),
+            variant: parse_variant(self.variant.as_deref())?,
             take: Take::parse(&self.take, from_id(self.from.as_deref())?, self.force),
             instance: None,
         })
     }
+}
+
+/// The variant of a `variant` parameter; a text that cannot be a variant name is a usage error.
+fn parse_variant(variant: Option<&str>) -> Result<Option<VariantName>, AppError> {
+    Ok(variant.map(VariantName::parse).transpose()?)
 }
 
 /// The instance id of a `from` parameter; a text that cannot be an id is a usage error.
@@ -325,7 +370,12 @@ fn from_id(from: Option<&str>) -> Result<Option<InstanceId>, AppError> {
 
 /// With telemetry on, counts one call of MCP tool `tool`, with the error code of a failure.
 fn count(deps: &Deps, tool: &'static str, done: Done) {
-    deps.record_outside_project(&[command_fact(tool, Channel::Mcp, done.error)]);
+    deps.record_outside_project(&[command_fact(
+        tool,
+        Channel::Mcp,
+        HolderKind::Agent,
+        done.error,
+    )]);
 }
 
 #[tool_router(router = tool_router)]
@@ -392,15 +442,30 @@ impl TimeshareMcp {
 
     #[tool(
         name = "up",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Get a dev service running and its URL: joins a matching running \
 instance or starts one. data.services[] has url, port, action, readiness and holders. \
 code \"mismatch\": nothing was started, because the running instances differ from this \
 checkout; error.hint_commands are the choices (mode \"shared\" joins anyway, mode \"here\" \
-starts one for this checkout). A mismatch hint that offers `--shared-deps` maps to \
+starts one for this checkout; when the mismatch is about env pairs that differ from the running \
+instance of that variant, mode \"shared\" does not help: use the same pairs, or another variant \
+name). variant starts or joins an instance with other env, for example \
+a test database, next to the default one (the project's timeshare.toml names the variants; \
+data.services[].variant says which one an instance runs in). start_order (service name to \
+number) starts the services of the call in that order: an instance waits for any service of the \
+checkout with another number that is still building, and data.services[].waited_for lists what it waited for. no_deps (needs \
+services) runs only the named services: a dependency that is not running gets a null address \
+(port 1), and data.services[].without lists the dependencies an instance runs without; a later \
+up of that service without no_deps relaunches it with them (action \"reconnected\"). A mismatch hint that offers `--shared-deps` maps to \
 shared_deps: true. \
 ls is read-only; up is idempotent and is how you get a URL. Other codes: \
-capacity_refused, take_refused, forbidden, readiness_failed (see logs), busy (try again \
-in a few seconds), state_schema (a state file has another schema version: tell the user), \
+capacity_refused, take_refused, forbidden, readiness_failed (see logs; error.released lists the claims that this up added on services it did not name, and that no named service that came up needs, and gave up again: the instances keep running, and one that no other session holds stops after its linger, stops_at null when another session holds it, or when the instance failed itself and so is not up; the failed service keeps its claim), busy (try again \
+in a few seconds), state_schema (a state file is from a newer timeshare, or an instance of an older one is still recorded: tell the user), \
 external_failed, unknown_install, needs_yes, source_conflict (the last four come from \
 `timeshare setup` and `timeshare update`, which you run only when the user asks). Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
@@ -411,6 +476,11 @@ worktree)."
     ) -> Result<CallToolResult, McpError> {
         let (cwd, explicit_cwd) = p.at.take_explicit();
         self.blocking("up", cwd, move |call| {
+            if p.no_deps && p.shared_deps {
+                return Err(AppError::Usage(
+                    "no_deps and shared_deps cannot be used together".into(),
+                ));
+            }
             let options = up::UpOptions {
                 mode: match p.mode {
                     UpMode::Auto => Mode::Auto,
@@ -420,6 +490,15 @@ worktree)."
                 shared_deps: p.shared_deps,
                 take: Take::parse(&p.take, from_id(p.from.as_deref())?, p.force),
                 note: p.note,
+                variant: parse_variant(p.variant.as_deref())?,
+                env: p.env.unwrap_or_default(),
+                start_order: p
+                    .start_order
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(service, order)| (ServiceName(service), order))
+                    .collect(),
+                no_deps: p.no_deps,
             };
             let result = up::view(call.deps, &up::request(call, &p.services, options));
             noting_work_dir(explicit_cwd, call, result)
@@ -429,10 +508,23 @@ worktree)."
 
     #[tool(
         name = "leave",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Release services this session no longer needs (or all of them); an \
 instance with no holders left stops after its linger time. data.left lists the instance \
-ids. code \"usage\": give services or all, not both. Pass cwd when you work outside the session's project dir (e.g. a \
-worktree)."
+ids, and data.lingering lists, for each left instance that now lingers, its id, port and \
+until (milliseconds since the epoch); to free the port and the process now, call leave \
+with now. With now: true, each instance that this call leaves \
+and that nobody else holds stops at once, and its port is free. Use it before a command \
+that starts its own servers in this checkout. data.stopped lists the ids that stop, and \
+data.kept the left instances that stay up: holders has the labels of their live holders, and reason says why an instance did not stop when no live holder keeps it. variant \
+limits it to the instances in that variant of the services (without it the default \
+instance and every variant instance). code \"usage\": give services or all, not both. \
+Pass cwd when you work outside the session's project dir (e.g. a worktree)."
     )]
     async fn leave(
         &self,
@@ -446,15 +538,25 @@ worktree)."
                 }
                 _ => {}
             }
-            leave::view(call, &p.services, p.all)
+            let variant = parse_variant(p.variant.as_deref())?;
+            if variant.is_some() && p.all {
+                return Err(AppError::Usage("variant needs services, not all".into()));
+            }
+            leave::view(call, &p.services, p.all, p.now.unwrap_or(false), variant)
         })
         .await
     }
 
     #[tool(
         name = "note",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Tell other sessions what you are doing with a shared service (text), \
-or remove your note (clear). code \"usage\": text is missing or over 120 characters. Pass cwd when you work outside the session's project dir (e.g. a \
+or remove your note (clear). code \"usage\": text is missing or over 120 characters, or variant without services. variant sets it only on the instances in that variant. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
     )]
     async fn note(
@@ -470,14 +572,28 @@ worktree)."
                     return Err(AppError::Usage("give text or clear, not both".into()));
                 }
             };
-            let services = names(&p.services);
-            note(call.deps, call.cwd, call.hint, &services, text.as_deref())
+            note(
+                call.deps,
+                &NoteRequest {
+                    cwd: call.cwd.to_path_buf(),
+                    hint: call.hint.clone(),
+                    services: names(&p.services),
+                    variant: parse_variant(p.variant.as_deref())?,
+                    text,
+                },
+            )
         })
         .await
     }
 
     #[tool(
         name = "hold",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Keep this session counted as live for some minutes without activity, \
 so its services are not released (for example during a long build). data.until is the \
 end, in milliseconds since the epoch. code \"usage\": more than 60 minutes. Pass cwd when you work outside the session's project dir (e.g. a \
@@ -494,6 +610,11 @@ worktree)."
 
     #[tool(
         name = "events",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "What happened to the instances this session holds (restarts, crashes, \
 takes, stops). unseen returns only new events. data.events is the list. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
@@ -510,6 +631,7 @@ worktree)."
 
     #[tool(
         name = "ls",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "List the running instances of this project (or of all projects) with \
 state, url, holders and notes. Use it before up to see what runs, or to find who holds a \
 service. data.instances is the list; data.foreign lists ports used by other programs. Pass cwd when you work outside the session's project dir (e.g. a \
@@ -527,9 +649,10 @@ worktree)."
 
     #[tool(
         name = "logs",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Read the last lines of a service's log (default 100, at most 1000), \
 with ANSI codes removed unless raw. Use it when a service fails or misbehaves. \
-data.lines is the list. code \"not_found\": no such service or instance. Pass cwd when you work outside the session's project dir (e.g. a \
+data.lines is the list. variant reads the log of the instance in that variant. code \"not_found\": no such service or instance. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
     )]
     async fn logs(
@@ -542,6 +665,7 @@ worktree)."
                 cwd: call.cwd.to_path_buf(),
                 hint: call.hint.clone(),
                 service: ServiceName(p.service),
+                variant: parse_variant(p.variant.as_deref())?,
                 lines,
                 raw: p.raw,
             };
@@ -552,9 +676,15 @@ worktree)."
 
     #[tool(
         name = "restart",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        ),
         description = "Restart a service this session holds, in place on the same port (for \
 example after a change it does not reload). code \"forbidden\": others hold it and force \
-is false; \"readiness_failed\": it did not come up (see logs). Pass cwd when you work outside the session's project dir (e.g. a \
+is false; \"readiness_failed\": it did not come up (see logs). variant restarts the instance in that variant. The call returns when the service is ready, which can take as long as its readiness timeout. Pass cwd when you work outside the session's project dir (e.g. a \
 worktree)."
     )]
     async fn restart(
@@ -571,6 +701,7 @@ worktree)."
 
     #[tool(
         name = "doctor",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Show what timeshare sees: the session identity and its source, the \
 state dir, the config and the ports. Use it when other tools fail unexpectedly \
 (code \"config_error\" or \"no_identity\"). Pass cwd when you work outside the session's project dir (e.g. a \

@@ -1,7 +1,7 @@
 use crate::capability::Grant;
 use crate::claim::Claim;
 use crate::fingerprint::{Fingerprint, ReloadMode};
-use crate::ids::{CapabilityName, Generation, InstanceId, InstanceKey};
+use crate::ids::{CapabilityName, Generation, InstanceId, InstanceKey, ServiceName};
 use crate::process::ProcessIdentity;
 use crate::session::SessionKey;
 use crate::time::Timestamp;
@@ -123,6 +123,10 @@ impl fmt::Display for TransitionError {
 impl std::error::Error for TransitionError {}
 
 /// One running (or recently run) service process group and its bookkeeping.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a stored record: each flag is one separate fact that the state file keeps as a field of its own"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
     pub key: InstanceKey,
@@ -171,6 +175,85 @@ pub struct Instance {
     /// CPU milliseconds the service used until the first Ready. Set only when telemetry is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cold_cpu_ms: Option<u64>,
+    /// The `--env` pairs of the `up` that started this instance, applied at every launch.
+    /// Kept on purpose in the state directory, so a value is not for secrets; shown nowhere.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
+    /// Where the variant of the key came from. An ad hoc variant takes no settings from the
+    /// config, also when the config gets a variant of that name later.
+    #[serde(default, skip_serializing_if = "VariantOrigin::is_config")]
+    pub variant_origin: VariantOrigin,
+    /// Set while the instance waits for other builds before its first launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<Hold>,
+    /// The `up` that started this instance had `--no-deps`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_deps: bool,
+    /// Dependencies that `--no-deps` left out and that were not running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_deps: Vec<ServiceName>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// An instance that another one waits for, as it was at the commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub instance: InstanceId,
+    pub generation: Generation,
+    /// For display only.
+    pub service: ServiceName,
+}
+
+/// The wait of an instance that has not launched yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    pub waits_for: Vec<Blocker>,
+    /// The supervisor launches at this time at the latest.
+    pub until: Timestamp,
+}
+
+impl Hold {
+    /// The services of the blockers, deduplicated and in name order.
+    pub fn services(&self) -> Vec<ServiceName> {
+        let services: std::collections::BTreeSet<&ServiceName> =
+            self.waits_for.iter().map(|b| &b.service).collect();
+        services.into_iter().cloned().collect()
+    }
+}
+
+/// Whether the variant of an instance is in the config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VariantOrigin {
+    /// `[variants.<name>]` of `timeshare.toml` (and every instance with no variant).
+    #[default]
+    Config,
+    /// Not in the config when the instance started: made by `up --variant NAME --env ...`.
+    AdHoc,
+}
+
+impl VariantOrigin {
+    pub const fn of(adhoc: bool) -> Self {
+        if adhoc { Self::AdHoc } else { Self::Config }
+    }
+
+    pub const fn is_adhoc(self) -> bool {
+        matches!(self, Self::AdHoc)
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's skip_serializing_if passes a reference"
+    )]
+    const fn is_config(&self) -> bool {
+        !self.is_adhoc()
+    }
 }
 
 impl Instance {
@@ -237,6 +320,36 @@ impl Instance {
         self.holders.iter().any(|c| &c.session == session)
     }
 
+    /// The hold of an instance that waits for its first launch: only while it is Starting or
+    /// Restarting. In any other state a stored hold is stale and nothing shows it.
+    pub fn active_hold(&self) -> Option<&Hold> {
+        self.hold.as_ref().filter(|_| {
+            matches!(
+                self.state,
+                InstanceState::Starting | InstanceState::Restarting
+            )
+        })
+    }
+
+    /// Starting or Restarting with no readiness outcome.
+    pub const fn is_building(&self) -> bool {
+        matches!(
+            self.state,
+            InstanceState::Starting | InstanceState::Restarting
+        ) && self.readiness.is_none()
+    }
+
+    /// How long the instance has run: from `started_at`, the commit time (a stored child
+    /// carries no launch time, only a start time in ticks since boot); zero while a hold
+    /// keeps the child back. After the hold ends it includes the time held. The stop fact
+    /// of the supervisor counts from the launch instead.
+    pub fn uptime(&self, now: Timestamp) -> Duration {
+        if self.hold.is_some() {
+            return Duration::ZERO;
+        }
+        now.since(self.started_at)
+    }
+
     /// Drops the readiness of the previous child, before a new child starts.
     pub fn forget_readiness(&mut self) {
         self.readiness = None;
@@ -252,7 +365,7 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{ProjectId, ServiceName};
+    use crate::ids::ProjectId;
     use crate::session::SessionKey;
     use crate::testing::{TestResult, expect_err};
 
@@ -263,6 +376,7 @@ mod tests {
                 service: ServiceName("web".into()),
                 checkout: PathBuf::from("/work/app"),
                 ordinal: 0,
+                variant: None,
             };
             Self {
                 state: InstanceState::Starting,
@@ -686,6 +800,31 @@ mod tests {
     }"#;
 
     #[test]
+    fn stored_instance_without_env_overrides_loads() -> TestResult {
+        let read: Instance = serde_json::from_str(OLD_INSTANCE)?;
+        assert!(read.env_overrides.is_empty());
+        assert_eq!(read.variant_origin, VariantOrigin::Config);
+        let json = serde_json::to_value(&read)?;
+        for field in ["env_overrides", "variant_origin"] {
+            assert!(
+                json.get(field).is_none(),
+                "{field} is not written when empty"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn env_overrides_and_the_adhoc_flag_are_stored() -> TestResult {
+        let mut inst = Instance::sample();
+        inst.env_overrides.insert("A".into(), "1".into());
+        inst.variant_origin = VariantOrigin::AdHoc;
+        let read: Instance = serde_json::from_value(serde_json::to_value(&inst)?)?;
+        assert_eq!(read, inst);
+        Ok(())
+    }
+
+    #[test]
     fn instance_without_starter_label_still_reads() -> TestResult {
         let read: Instance = serde_json::from_str(OLD_INSTANCE)?;
         assert_eq!(read.starter, None);
@@ -701,6 +840,26 @@ mod tests {
     }
 
     #[test]
+    fn stored_instance_without_variant_loads() -> TestResult {
+        let read: Instance = serde_json::from_str(OLD_INSTANCE)?;
+        assert_eq!(read.key.variant, None);
+        assert_eq!(read.key.id(), read.id);
+        Ok(())
+    }
+
+    #[test]
+    fn the_instance_builder_gives_a_variant_instance_no_primary_flag() {
+        let plain = crate::testing::instance(Instance::sample().key, Timestamp(1));
+        assert!(plain.is_primary);
+        let key = plain
+            .key
+            .in_variant(Some(crate::ids::VariantName("testdb".into())));
+        let variant = crate::testing::instance(key.clone(), Timestamp(1));
+        assert!(!variant.is_primary);
+        assert_eq!(variant.id, key.id());
+    }
+
+    #[test]
     fn starter_and_label_round_trip() -> TestResult {
         let starter = SessionKey::Human { uid: 1 };
         let set = Instance {
@@ -713,6 +872,70 @@ mod tests {
         assert_eq!(read.starter_label.as_deref(), Some("a"));
         assert_eq!(read, set);
         Ok(())
+    }
+
+    #[test]
+    fn old_instance_json_loads_without_the_new_fields() -> TestResult {
+        let read: Instance = serde_json::from_str(OLD_INSTANCE)?;
+        assert_eq!(read.hold, None);
+        assert!(!read.no_deps);
+        assert_eq!(read.missing_deps, Vec::<ServiceName>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn new_fields_are_left_out_when_empty() -> TestResult {
+        let json = serde_json::to_value(Instance::sample())?;
+        for key in ["hold", "no_deps", "missing_deps"] {
+            assert!(json.get(key).is_none(), "{key} is written: {json}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn new_fields_round_trip_when_set() -> TestResult {
+        let set = Instance {
+            hold: Some(Hold {
+                waits_for: vec![Blocker {
+                    instance: InstanceId("app.api.0.0".into()),
+                    generation: Generation("g1".into()),
+                    service: ServiceName("api".into()),
+                }],
+                until: Timestamp(9),
+            }),
+            no_deps: true,
+            missing_deps: vec![ServiceName("db".into())],
+            ..Instance::sample()
+        };
+        let read: Instance = serde_json::from_value(serde_json::to_value(&set)?)?;
+        assert_eq!(read, set);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_starting_or_restarting_instance_without_readiness_is_building() {
+        let settled = Some(ReadinessOutcome::TimedOut);
+        for (state, readiness, building) in [
+            (InstanceState::Starting, None, true),
+            (InstanceState::Restarting, None, true),
+            (InstanceState::Starting, settled, false),
+            (InstanceState::Restarting, settled, false),
+            (InstanceState::Ready, None, false),
+            (InstanceState::Crashed, None, false),
+            (
+                InstanceState::Stopping {
+                    reason: StopReason::Requested,
+                },
+                None,
+                false,
+            ),
+        ] {
+            let inst = Instance {
+                readiness,
+                ..in_state(state)
+            };
+            assert_eq!(inst.is_building(), building, "{state:?} {readiness:?}");
+        }
     }
 
     #[test]

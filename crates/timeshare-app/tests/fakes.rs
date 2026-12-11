@@ -389,6 +389,7 @@ fn config_and_git_use_longest_prefix() -> TestResult {
             capabilities: BTreeMap::new(),
             services: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            variants: BTreeMap::new(),
         },
         checkout: checkout(root),
     };

@@ -14,8 +14,8 @@ use timeshare_app::telemetry::Telemetry;
 use timeshare_infra::{
     CargoGitUpdater, CargoPathUpdater, CargoProbe, ClaudeCodeHarness, CratesIoUpdater, FileLogSink,
     GitCli, GitFingerprinter, HttpReadiness, JsonDevRunStore, JsonStateStore, JsonTelemetryStore,
-    JsonlEventLog, SchemaPolicy, SelectingFingerprinter, StdFiles, SystemClock, TomlConfigLoader,
-    UuidIds, WalkFingerprinter, load_settings,
+    JsonlEventLog, SchemaPolicy, SelectingFingerprinter, StdEnvFiles, StdFiles, SystemClock,
+    TomlConfigLoader, UuidIds, WalkFingerprinter, load_settings,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -23,12 +23,12 @@ compile_error!("timeshare supports Linux (WSL2) only");
 
 /// Every port wired to its real adapter, for a caller of `mode` running `command` (a
 /// CLI command; `None` for the hook and the MCP server), in the environment of this
-/// process. The state store reads other schemas as [`schema_policy`] decides.
+/// process. The state store treats a schema above ours as [`schema_policy`] decides.
 pub(crate) fn deps_for(mode: CallerMode, command: Option<&UserCommand>) -> Deps {
     deps_with(&EnvSnapshot::capture(), mode, schema_policy(mode, command))
 }
 
-/// How a caller of `mode` running `command` treats state files with another schema.
+/// How a caller of `mode` running `command` treats state files with a schema above ours.
 /// The hook reads state leniently and the MCP server refuses. Of the CLI commands, the
 /// supervisor keeps running, `doctor` reports them and `update` must still work; every
 /// other command, also a new one, refuses.
@@ -74,6 +74,9 @@ pub(crate) fn deps_with(env: &EnvSnapshot, mode: CallerMode, policy: SchemaPolic
         git,
         store,
         dev_runs: Arc::new(JsonDevRunStore::new(root.clone())),
+        env_files: Arc::new(StdEnvFiles::new(
+            env.get("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
+        )),
         events: Arc::new(JsonlEventLog::new(root.clone())),
         lock: platform.lock,
         spawner: platform.spawner,
@@ -385,7 +388,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("instances"))?;
         std::fs::write(
             dir.path().join("instances/future.json"),
-            r#"{"schema":2,"value":{}}"#,
+            r#"{"schema":3,"value":{}}"#,
         )?;
         let state_dir = dir.path().to_str().ok_or("the temp path is not UTF-8")?;
         let e = env(&[("TIMESHARE_STATE_DIR", state_dir)]);
@@ -396,7 +399,7 @@ mod tests {
                 .instances(),
             Ok(vec![])
         );
-        let refused = Err(timeshare_app::ports::store::StoreError::Schema { found: 2, ours: 1 });
+        let refused = Err(timeshare_app::ports::store::StoreError::Schema { found: 3, ours: 2 });
         assert_eq!(deps(&e, CallerMode::Cli).store.instances(), refused);
         assert_eq!(deps(&e, CallerMode::Mcp).store.instances(), refused);
         Ok(())

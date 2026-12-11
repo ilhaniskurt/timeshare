@@ -1,5 +1,6 @@
 //! `timeshare up [service…]`, and the service lines and errors that `restart` shares.
 
+use super::dev_text::waiting_line;
 use super::rich::up::Took;
 use super::{Call, Ctx, HolderView, holders_text, names, rich};
 use crate::args::UpArgs;
@@ -9,13 +10,18 @@ use crate::term::up_live::{Area, Board, Row, Stage, took_of};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use timeshare_app::deps::Deps;
-use timeshare_app::error::AppError;
+use timeshare_app::error::{AppError, Released};
 use timeshare_app::usecases::activity::record_work_dir;
 use timeshare_app::usecases::take::Take;
 use timeshare_app::usecases::up::{ServiceReport, UpAction, UpReport, UpRequest, up, up_with};
-use timeshare_app::usecases::up_observer::{LISTENING_WARNING, UpOptions as Watch};
+use timeshare_app::usecases::up_observer::{
+    CommittedStep, LISTENING_WARNING, UpObserver, UpOptions as Watch,
+};
+use timeshare_domain::dev_run::DevRunFailure;
+use timeshare_domain::ids::{ServiceName, VariantName};
 use timeshare_domain::instance::ReadinessOutcome;
 use timeshare_domain::resolution::{MismatchReport, Mode};
+use timeshare_domain::start_order::name_without;
 
 /// `up` as JSON.
 #[derive(Serialize)]
@@ -31,6 +37,8 @@ pub(crate) struct ServiceView {
     pub(super) url: String,
     port: u16,
     pub(super) action: &'static str,
+    /// The variant the instance runs in; `null` for a default instance.
+    pub(super) variant: Option<String>,
     /// The groups that differ, for `joined_despite_mismatch`.
     pub(super) mismatch: Option<Vec<String>>,
     pub(super) readiness: Option<&'static str>,
@@ -38,6 +46,12 @@ pub(crate) struct ServiceView {
     pub(super) capabilities: BTreeMap<String, bool>,
     pub(super) stale: Option<Vec<String>>,
     pub(super) warnings: Vec<String>,
+    /// The services the instance was held for before it launched.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) waited_for: Vec<String>,
+    /// The dependencies the instance runs without.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) without: Vec<String>,
     /// Who started the instance, or its branch: for the summary of a dev run.
     #[serde(skip)]
     pub(super) note: Option<String>,
@@ -52,6 +66,7 @@ impl From<&ServiceReport> for ServiceView {
             }
             UpAction::Started => ("started", None),
             UpAction::RestartedCrashed | UpAction::Restarted => ("restarted", None),
+            UpAction::Reconnected { despite } => ("reconnected", despite.clone()),
         };
         Self {
             service: r.service.0.clone(),
@@ -59,6 +74,7 @@ impl From<&ServiceReport> for ServiceView {
             url: r.url.clone(),
             port: r.port,
             action,
+            variant: r.variant.as_ref().map(|v| v.0.clone()),
             mismatch,
             readiness: r.readiness.map(ReadinessOutcome::word),
             holders: r.holders.iter().map(HolderView::from).collect(),
@@ -69,6 +85,8 @@ impl From<&ServiceReport> for ServiceView {
                 .collect(),
             stale: r.stale.clone(),
             warnings: r.warnings.clone(),
+            waited_for: r.waited_for.iter().map(|s| s.0.clone()).collect(),
+            without: r.without.iter().map(|s| s.0.clone()).collect(),
             note: None,
         }
     }
@@ -93,12 +111,15 @@ impl ServiceView {
             url: url.to_owned(),
             port: 0,
             action,
+            variant: None,
             mismatch: None,
             readiness: Some(outcome.word()),
             holders: Vec::new(),
             capabilities: BTreeMap::new(),
             stale: None,
             warnings,
+            waited_for: Vec::new(),
+            without: Vec::new(),
             note: row.note.clone(),
         }
     }
@@ -150,11 +171,18 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
     let mode = args.mode();
     let mut took = Took::new();
     let result = args.take.take().and_then(|take| {
+        let variant = args.variant()?;
+        let env = args.env()?;
+        let start_order = args.start_order()?;
         let options = UpOptions {
             mode,
             shared_deps: args.shared_deps,
             take,
             note: args.note,
+            variant,
+            env,
+            start_order,
+            no_deps: args.no_deps,
         };
         let req = request(&ctx.call(), &args.services, options);
         let (result, waited) = view_live(ctx, &req);
@@ -175,7 +203,16 @@ pub(crate) fn run(ctx: &Ctx, args: UpArgs) -> Done {
 fn view_live(ctx: &Ctx, req: &UpRequest) -> (Result<UpView, AppError>, Took) {
     let look = ctx.screen.err;
     if !look.rich {
-        return (view(&ctx.deps, req), Took::new());
+        if ctx.json {
+            return (view(&ctx.deps, req), Took::new());
+        }
+        let narrate = Narrate { write: &say };
+        let watch = Watch {
+            observer: &narrate,
+            wait_on_join: false,
+        };
+        let result = up_with(&ctx.deps, req, &watch).map(|r| to_view(&r));
+        return (result, Took::new());
     }
     let area = Area::start(look, &ctx.deps, Board::new(), "Resolving services");
     let watch = Watch {
@@ -188,6 +225,32 @@ fn view_live(ctx: &Ctx, req: &UpRequest) -> (Result<UpView, AppError>, Took) {
         say_settled(&look, &rows);
     }
     (result, took_of(&rows))
+}
+
+/// The observer of a plain `up`: one line on stderr for each service that is held, so that
+/// a long wait is not silent. The service lines on stdout are what they were.
+struct Narrate<'a> {
+    write: &'a dyn Fn(&str),
+}
+
+impl UpObserver for Narrate<'_> {
+    fn planned(&self, _: &[(ServiceName, Vec<ServiceName>)]) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn committed(&self, _: &CommittedStep) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn ready(&self, _: &ServiceName, _: ReadinessOutcome) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn waiting(&self, service: &ServiceName, waits_for: &[ServiceName]) -> Result<(), AppError> {
+        let names: Vec<String> = waits_for.iter().map(|s| s.0.clone()).collect();
+        (self.write)(&format!("{}\n", waiting_line(&service.0, &names)));
+        Ok(())
+    }
+    fn cancelled(&self) -> Result<bool, AppError> {
+        Ok(false)
+    }
 }
 
 fn to_view(r: &UpReport) -> UpView {
@@ -216,6 +279,10 @@ pub(crate) struct UpOptions {
     pub shared_deps: bool,
     pub take: Take,
     pub note: Option<String>,
+    pub variant: Option<VariantName>,
+    pub env: BTreeMap<String, String>,
+    pub start_order: BTreeMap<ServiceName, u16>,
+    pub no_deps: bool,
 }
 
 /// The `up` request of `call` for `services` (every enabled service when empty).
@@ -227,6 +294,10 @@ pub(crate) fn request(call: &Call<'_>, services: &[String], options: UpOptions) 
         shared_deps: options.shared_deps,
         take: options.take,
         note: options.note,
+        variant: options.variant,
+        env: options.env,
+        start_order: options.start_order,
+        no_deps: options.no_deps,
         hint: call.hint.clone(),
     }
 }
@@ -243,15 +314,29 @@ fn human(v: &UpView) -> String {
     lines.join("\n")
 }
 
+/// `joined despite mismatch (deps)`; a reconnect says `reconnected despite mismatch (deps)`.
+pub(super) fn despite_mismatch(s: &ServiceView, groups: &[String]) -> String {
+    let did = if s.action == "reconnected" {
+        "reconnected"
+    } else {
+        "joined"
+    };
+    format!("{did} despite mismatch ({})", groups.join(", "))
+}
+
 /// `api  https://localhost:7078  ready  joined · holders: you · pay: on`, then one
 /// `  warning: …` line per warning.
 pub(crate) fn service_text(s: &ServiceView) -> String {
     let action = match &s.mismatch {
-        Some(groups) => format!("joined despite mismatch ({})", groups.join(", ")),
+        Some(groups) => despite_mismatch(s, groups),
         None => s.action.to_owned(),
     };
     let readiness = s.readiness.unwrap_or("starting");
-    let mut parts = vec![format!("{}  {}  {readiness}  {action}", s.service, s.url)];
+    let name = name_without(&s.service, &s.without);
+    let mut parts = vec![format!("{name}  {}  {readiness}  {action}", s.url)];
+    if let Some(variant) = &s.variant {
+        parts.push(format!("variant {variant}"));
+    }
     if !s.holders.is_empty() {
         parts.push(format!("holders: {}", holders_text(&s.holders)));
     }
@@ -274,10 +359,32 @@ pub(crate) fn service_text(s: &ServiceView) -> String {
 /// `output::error_text`, plus the candidates of a mismatch and the log tail of a failed
 /// readiness. The hint commands come last.
 pub(crate) fn up_error_text(e: &AppError) -> String {
-    let mut lines = vec![format!("timeshare: {e}")];
+    let mut lines = vec![format!("timeshare: {}", headline(e))];
     lines.extend(detail_lines(e));
     lines.extend(hint_lines(e));
     lines_text(&lines)
+}
+
+/// The message of `e`. A readiness error that released dependencies has one more line for
+/// each of them in its message; they are detail lines here, so this is its first line only.
+pub(crate) fn headline(e: &AppError) -> String {
+    let text = e.to_string();
+    if let AppError::Readiness { released, .. } = e
+        && !released.is_empty()
+    {
+        return text.lines().next().unwrap_or_default().to_owned();
+    }
+    text
+}
+
+/// [`headline`] of a failure that a dev run stored: its message has a line for each
+/// released dependency, and its text has them as detail lines.
+pub(crate) fn recorded_headline(f: &DevRunFailure) -> &str {
+    if f.code == "readiness_failed" {
+        f.message.lines().next().unwrap_or_default()
+    } else {
+        &f.message
+    }
 }
 
 /// The lines of `up_error_text` between the message and the hints.
@@ -289,8 +396,11 @@ pub(crate) fn detail_lines(e: &AppError) -> Vec<String> {
     match e {
         AppError::Unresolved { reports, .. } => candidate_lines(reports),
         AppError::Readiness {
-            outcome, log_tail, ..
-        } => readiness_lines(*outcome, log_tail),
+            outcome,
+            log_tail,
+            released,
+            ..
+        } => readiness_lines(*outcome, log_tail, released),
         _ => Vec::new(),
     }
 }
@@ -313,8 +423,12 @@ fn candidate_lines(reports: &[MismatchReport]) -> Vec<String> {
     lines
 }
 
-fn readiness_lines(outcome: ReadinessOutcome, log_tail: &[String]) -> Vec<String> {
-    let mut lines = Vec::new();
+fn readiness_lines(
+    outcome: ReadinessOutcome,
+    log_tail: &[String],
+    released: &[Released],
+) -> Vec<String> {
+    let mut lines: Vec<String> = released.iter().map(|r| format!("  {}", r.line())).collect();
     if outcome == ReadinessOutcome::TimedOut {
         lines.push("  a retry on another port may be running; check timeshare ls".to_owned());
     }
@@ -329,10 +443,13 @@ fn readiness_lines(outcome: ReadinessOutcome, log_tail: &[String]) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use timeshare_app::error::Released;
+    use timeshare_app::testing::TestResult;
     use timeshare_app::usecases::claims_view::HolderLine;
-    use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName};
+    use timeshare_domain::ids::{CapabilityName, InstanceId, ServiceName, VariantName};
     use timeshare_domain::resolution::MismatchEntry;
     use timeshare_domain::session::{HolderKind, Liveness};
+    use timeshare_domain::time::Timestamp;
 
     fn holder(label: &str, note: Option<&str>, is_caller: bool) -> HolderLine {
         HolderLine {
@@ -353,6 +470,7 @@ mod tests {
             url: "https://localhost:7078".into(),
             port: 7078,
             action,
+            variant: None,
             readiness: Some(ReadinessOutcome::Answered),
             holders: vec![
                 holder("me", None, true),
@@ -361,6 +479,8 @@ mod tests {
             capabilities: BTreeMap::from([(CapabilityName("upstream".into()), true)]),
             stale: None,
             warnings: Vec::new(),
+            waited_for: Vec::new(),
+            without: Vec::new(),
         }
     }
 
@@ -371,6 +491,24 @@ mod tests {
             line,
             "api  https://localhost:7078  ready  joined · holders: you, s-ab12 \"editing map SSE\" · upstream: on"
         );
+    }
+
+    #[test]
+    fn a_variant_instance_says_its_variant_after_the_action() -> TestResult {
+        let mut r = report(UpAction::Started);
+        r.variant = Some(VariantName("testdb".into()));
+        r.holders.truncate(1);
+        r.capabilities.clear();
+        let view = ServiceView::from(&r);
+        assert_eq!(
+            service_text(&view),
+            "api  https://localhost:7078  ready  started · variant testdb · holders: you"
+        );
+        let json = serde_json::to_value(&view)?;
+        assert_eq!(json["variant"], "testdb");
+        let plain = serde_json::to_value(ServiceView::from(&report(UpAction::Started)))?;
+        assert!(plain["variant"].is_null(), "{plain}");
+        Ok(())
     }
 
     #[test]
@@ -390,6 +528,101 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_up_says_one_line_when_a_service_is_held() -> TestResult {
+        let written = std::cell::RefCell::new(Vec::new());
+        let write = |text: &str| written.borrow_mut().push(text.to_owned());
+        let narrate = Narrate { write: &write };
+        let name = |s: &str| ServiceName(s.into());
+
+        narrate.planned(&[(name("web"), vec![name("api")])])?;
+        narrate.waiting(&name("web"), &[name("api"), name("db")])?;
+        narrate.ready(&name("web"), ReadinessOutcome::Answered)?;
+
+        assert_eq!(*written.borrow(), ["web: waiting for api, db\n"]);
+        assert!(!narrate.cancelled()?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_readiness_error_lists_what_it_released_as_detail_lines() -> TestResult {
+        let released = |service: &str, stops_at| Released {
+            service: ServiceName(service.into()),
+            instance: InstanceId(format!("demo.{service}.1.0")),
+            stops_at,
+            failed: false,
+        };
+        let e = AppError::Readiness {
+            service: ServiceName("web".into()),
+            outcome: ReadinessOutcome::TimedOut,
+            log_tail: vec!["boom".into()],
+            released: vec![
+                released("api", Some(Timestamp((13 * 60 + 5) * 60_000))),
+                released("db", None),
+            ],
+        };
+        let text = up_error_text(&e);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "timeshare: web did not become ready: timed out");
+        assert!(lines[1].starts_with("  api stays up until "), "{text}");
+        assert!(lines[1].ends_with(" unless a session joins it"), "{text}");
+        assert_eq!(lines[2], "  db stays up: other sessions hold it");
+        assert_eq!(
+            lines[3],
+            "  a retry on another port may be running; check timeshare ls"
+        );
+        assert_eq!(&lines[4..], ["  log:", "    boom"]);
+        let (json, _) = crate::output::envelope::<()>(&Err(e));
+        assert_eq!(json["error"]["released"][1]["service"], "db");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .ok_or("no message")?
+                .contains("db stays up"),
+            "{json}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_service_without_a_dependency_and_a_reconnect_say_so() -> TestResult {
+        let mut r = report(UpAction::Reconnected { despite: None });
+        r.without = vec![ServiceName("db".into())];
+        r.waited_for = vec![ServiceName("api".into())];
+        r.holders.truncate(1);
+        r.capabilities.clear();
+        let view = ServiceView::from(&r);
+        assert_eq!(
+            service_text(&view),
+            "api (without db)  https://localhost:7078  ready  reconnected · holders: you"
+        );
+        let json = serde_json::to_value(&view)?;
+        assert_eq!(json["action"], "reconnected");
+        assert_eq!(json["without"], serde_json::json!(["db"]));
+        assert_eq!(json["waited_for"], serde_json::json!(["api"]));
+        let plain = serde_json::to_value(ServiceView::from(&report(UpAction::Joined)))?;
+        assert!(plain.get("without").is_none() && plain.get("waited_for").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reconnect_that_joined_despite_a_mismatch_keeps_the_groups() -> TestResult {
+        let mut r = report(UpAction::Reconnected {
+            despite: Some(vec!["deps".into()]),
+        });
+        r.holders.truncate(1);
+        r.capabilities.clear();
+        let view = ServiceView::from(&r);
+        assert_eq!(
+            service_text(&view),
+            "api  https://localhost:7078  ready  reconnected despite mismatch (deps) · holders: you"
+        );
+        let json = serde_json::to_value(&view)?;
+        assert_eq!(json["action"], "reconnected");
+        assert_eq!(json["mismatch"], serde_json::json!(["deps"]));
+        Ok(())
+    }
+
+    #[test]
     fn mismatch_error_lists_candidates_notes_then_hints() {
         let e = AppError::Unresolved {
             reports: vec![MismatchReport {
@@ -401,6 +634,8 @@ mod tests {
                 }],
             }],
             requested: vec![ServiceName("api".into())],
+            variant: None,
+            with_env: false,
         };
         assert_eq!(
             up_error_text(&e),
@@ -419,6 +654,7 @@ mod tests {
             service: ServiceName("api".into()),
             outcome: ReadinessOutcome::TimedOut,
             log_tail: vec!["\x1b[31mboom\x1b[0m".into()],
+            released: Vec::new(),
         };
         assert_eq!(
             up_error_text(&e),
@@ -431,6 +667,7 @@ mod tests {
             service: ServiceName("api".into()),
             outcome: ReadinessOutcome::Exited { code: Some(1) },
             log_tail: Vec::new(),
+            released: Vec::new(),
         };
         assert_eq!(
             up_error_text(&exited),

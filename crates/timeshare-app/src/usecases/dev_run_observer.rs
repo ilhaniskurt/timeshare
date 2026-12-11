@@ -63,7 +63,9 @@ const fn verb_of(action: &UpAction) -> DevRunVerb {
     match action {
         UpAction::Joined | UpAction::JoinedDespiteMismatch { .. } => DevRunVerb::Joined,
         UpAction::Started => DevRunVerb::Started,
-        UpAction::RestartedCrashed | UpAction::Restarted => DevRunVerb::Restarted,
+        UpAction::RestartedCrashed | UpAction::Restarted | UpAction::Reconnected { .. } => {
+            DevRunVerb::Restarted
+        }
     }
 }
 
@@ -111,6 +113,15 @@ impl UpObserver for RunObserver<'_> {
                 instance,
                 outcome,
                 after_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            },
+        }])
+    }
+
+    fn waiting(&self, service: &ServiceName, waits_for: &[ServiceName]) -> Result<(), AppError> {
+        self.push(vec![DevRunLine {
+            service: service.clone(),
+            step: DevRunStep::Waiting {
+                waits_for: waits_for.to_vec(),
             },
         }])
     }

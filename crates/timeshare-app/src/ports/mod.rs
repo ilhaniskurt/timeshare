@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod config;
 pub mod dev_runs;
+pub mod env_files;
 pub mod events;
 pub mod fingerprint;
 pub mod git;

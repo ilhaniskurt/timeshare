@@ -7,6 +7,7 @@ use timeshare_app::ports::store::StoreError;
 use timeshare_app::ports::telemetry::{Period, ResourceProbe, TelemetryStore, Usage};
 use timeshare_app::telemetry::Telemetry;
 use timeshare_app::testing::{FakeResourceProbe, TestResult, World};
+use timeshare_domain::guard::GuardShape;
 use timeshare_domain::ids::ProjectId;
 use timeshare_domain::telemetry::{Day, Fact, Tally};
 use timeshare_domain::time::Timestamp;
@@ -17,14 +18,21 @@ fn pid() -> ProjectId {
     ProjectId::derive("demo", std::path::Path::new("/w/main/.git"))
 }
 
+fn denied() -> Fact {
+    Fact::GuardDenied {
+        shape: GuardShape::Direct,
+        subagent: false,
+    }
+}
+
 #[test]
 fn record_folds_into_today() -> TestResult {
     let world = World::default().with_telemetry();
     world.clock().set(NOW);
     let deps = world.deps();
     let t = deps.telemetry.as_ref().ok_or("no telemetry")?;
-    t.record(NOW, Some(&pid()), &Fact::GuardDenied);
-    t.record(NOW, Some(&pid()), &Fact::GuardDenied);
+    t.record(NOW, Some(&pid()), &denied());
+    t.record(NOW, Some(&pid()), &denied());
     let tallies = world.telemetry();
     let project = &tallies.projects[&pid()];
     assert_eq!(project.get("guard.denied"), 2);
@@ -58,7 +66,7 @@ fn record_ignores_store_errors() {
         store: Arc::new(FailingStore),
         probe: Arc::new(FakeResourceProbe::default()),
     };
-    t.record(NOW, None, &Fact::GuardDenied);
+    t.record(NOW, None, &denied());
 }
 
 #[test]

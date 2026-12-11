@@ -22,7 +22,7 @@ use crate::ports::store::{StoreError, SupervisorRequest};
 use crate::runtime::{ReadyCheck, StopSignal};
 use crate::usecases::caller::{emit, record_left, stop_events};
 use crate::usecases::claims_view::{has_live_holder, holders};
-use crate::usecases::launch::{allocate_port, render_launch};
+use crate::usecases::launch::{allocate_port, render_launch, service_in};
 use crate::usecases::up_plan::input_spec;
 use crate::usecases::{TAG, config_error};
 use pattern::log_matches;
@@ -38,6 +38,7 @@ use timeshare_domain::instance::{
 use timeshare_domain::lifetime::{LifetimeAction, lifetime_step};
 use timeshare_domain::process::{ProcessIdentity, may_signal};
 use timeshare_domain::session::{Liveness, SessionKey};
+use timeshare_domain::start_order::blocker_done;
 use timeshare_domain::telemetry::{Fact, ReadyFailure};
 use timeshare_domain::time::Timestamp;
 
@@ -77,6 +78,12 @@ pub struct Supervisor<'a> {
     /// A finished stop whose `Stopped` fact waits for the child's reaped exit. Set only
     /// with telemetry on; [`Supervisor::finish`] or the drop records it once.
     stopped: Option<StoppedFact>,
+    /// The stored instance has a hold: no child is launched until `try_hold` ends it.
+    held: bool,
+    /// The log lines of the release are written.
+    release_noted: bool,
+    /// When the hold ended, for the cold start of a launch that follows it.
+    released_at: Option<Timestamp>,
 }
 
 /// The parts of a `Stopped` fact known when the stop finishes.
@@ -153,6 +160,9 @@ impl<'a> Supervisor<'a> {
             pending: None,
             exit_usage: None,
             stopped: None,
+            held: false,
+            release_noted: false,
+            released_at: None,
         };
         let (_guard, mut inst) = sup.lock_own()?.ok_or_else(gone)?;
         // `up` records the supervisor only after the spawn returns. A record that names
@@ -165,7 +175,8 @@ impl<'a> Supervisor<'a> {
             deps.store.put_instance(&inst)?;
         }
         sup.note_linger(&inst);
-        if inst.state == InstanceState::Starting {
+        sup.held = inst.hold.is_some();
+        if inst.state == InstanceState::Starting && !sup.held {
             // `launch` stops a child it could not record and marks the instance Crashed,
             // so an error leaves no child behind.
             sup.launch(&mut inst)?;
@@ -179,7 +190,9 @@ impl<'a> Supervisor<'a> {
         self.child.as_ref()
     }
 
-    /// Probes readiness once when a probe is due and records the outcome: Ready with
+    /// While the instance is held, checks its blockers instead and launches the child when
+    /// they are done or the time limit of the hold is over. Else probes readiness once when
+    /// a probe is due and records the outcome: Ready with
     /// `fingerprint_at_ready` on an answer; Listening or `TimedOut` at the deadline. After a
     /// `TimedOut` it probes every 5 s. A `TimedOut` with nothing listening retries once on a
     /// new port.
@@ -245,11 +258,15 @@ impl<'a> Supervisor<'a> {
         t.record(s.at, Some(&self.project), &fact);
     }
 
-    /// Time until the next step is due: the holder check, the linger end, and the
-    /// readiness poll (250 ms before the deadline, 5 s after a `TimedOut`).
+    /// Time until the next step is due: the holder check, the linger end, the poll of the
+    /// blockers of a hold (250 ms), and the readiness poll (250 ms before the deadline,
+    /// 5 s after a `TimedOut`).
     pub fn next_deadline(&self) -> Duration {
         let now = self.deps.clock.now();
         let mut d = self.next_check.since(now);
+        if self.held {
+            d = d.min(READY_POLL);
+        }
         if let Some(until) = self.linger_until {
             d = d.min(until.since(now));
         }
@@ -319,6 +336,9 @@ impl<'a> Supervisor<'a> {
     /// the instance under the lock and checks the generation, the state (unchanged since the
     /// probe) and the port.
     fn try_poll_readiness(&mut self) -> Result<Next, AppError> {
+        if self.held {
+            return self.try_hold();
+        }
         let now = self.deps.clock.now();
         let Some(due) = self.due_probe(now) else {
             return Ok(Next::Continue);
@@ -512,6 +532,10 @@ impl<'a> Supervisor<'a> {
         let Some((guard, mut inst)) = self.lock_own()? else {
             return Ok(self.abandon());
         };
+        // A held instance has no child; an exit reported now is not about it.
+        if inst.hold.is_some() {
+            return Ok(Next::Continue);
+        }
         match inst.state {
             InstanceState::Starting if !self.retried_port && self.port_conflict_logged()? => {
                 drop(guard);
@@ -651,6 +675,12 @@ impl<'a> Supervisor<'a> {
                 if inst.state.is_leaving() {
                     return Ok(Next::Continue);
                 }
+                // A stored hold keeps the new child back: the release launches it.
+                if inst.hold.is_some() && !self.held {
+                    self.held = true;
+                    self.release_noted = false;
+                    self.released_at = None;
+                }
                 // `up` and `restart` may store Restarting before they write the request.
                 if inst.state != InstanceState::Restarting {
                     inst.apply(InstanceEvent::RestartRequested, now)?;
@@ -708,10 +738,14 @@ impl<'a> Supervisor<'a> {
         let Some((guard, mut inst)) = self.lock_own()? else {
             return Ok(self.abandon());
         };
-        if !matches!(
-            inst.state,
-            InstanceState::Starting | InstanceState::Ready | InstanceState::Crashed
-        ) {
+        // A held instance may be Restarting: it has no child, and its linger still counts.
+        let held_restart = inst.state == InstanceState::Restarting && inst.hold.is_some();
+        if !held_restart
+            && !matches!(
+                inst.state,
+                InstanceState::Starting | InstanceState::Ready | InstanceState::Crashed
+            )
+        {
             return Ok(Next::Continue);
         }
         let holders = holders(self.deps, &inst, now);
@@ -759,6 +793,67 @@ impl<'a> Supervisor<'a> {
         Ok(Next::Continue)
     }
 
+    /// Launches the child of a held instance when every blocker is done or the time limit
+    /// is over, and says in the log why when that is not a plain success.
+    fn try_hold(&mut self) -> Result<Next, AppError> {
+        let Some((_guard, mut inst)) = self.lock_own()? else {
+            return Ok(self.abandon());
+        };
+        let Some(hold) = inst.hold.clone() else {
+            self.held = false;
+            return Ok(Next::Continue);
+        };
+        // A stop stored meanwhile arrives as a request.
+        if !waiting(&inst) {
+            return Ok(Next::Continue);
+        }
+        let now = self.deps.clock.now();
+        let mut open = Vec::new();
+        let mut failed = Vec::new();
+        for blocker in &hold.waits_for {
+            let current = self.deps.store.instance(&blocker.instance)?;
+            if !blocker_done(blocker, current.as_ref()) {
+                open.push(blocker.service.0.as_str());
+            } else if current.as_ref().is_some_and(|c| {
+                c.generation == blocker.generation
+                    && (c.state == InstanceState::Crashed
+                        || matches!(
+                            c.readiness,
+                            Some(ReadinessOutcome::TimedOut | ReadinessOutcome::Exited { .. })
+                        ))
+            }) {
+                failed.push(blocker.service.0.as_str());
+            }
+        }
+        let limit = now >= hold.until;
+        if !open.is_empty() && !limit {
+            return Ok(Next::Continue);
+        }
+        // A release that failed before it stored anything is tried again; its lines
+        // are written once.
+        if !self.release_noted {
+            self.release_noted = true;
+            if !failed.is_empty() {
+                self.note(&format!(
+                    "started after {} failed to become ready",
+                    failed.join(", ")
+                ));
+            }
+            if !open.is_empty() {
+                let secs = now.since(inst.started_at).as_secs();
+                self.note(&format!(
+                    "started after waiting {secs} s for {}",
+                    open.join(", ")
+                ));
+            }
+        }
+        self.released_at = Some(now);
+        inst.hold = None;
+        self.launch(&mut inst)?;
+        self.held = false;
+        Ok(Next::Continue)
+    }
+
     /// Ends the child group, then (under the lock) Stopped, the file deleted (the log is
     /// kept), `Stopped` and one `CapabilitySlotFreed` per granted capability. A group that
     /// does not empty keeps the instance Stopping until a later tick.
@@ -790,13 +885,22 @@ impl<'a> Supervisor<'a> {
             self.stopped = Some(StoppedFact {
                 at: now,
                 reason,
-                uptime_ms: now.0.saturating_sub(inst.started_at.0),
+                uptime_ms: now.0.saturating_sub(self.up_since(&inst, now).0),
             });
         }
         for kind in stop_events(&inst, reason) {
             emit(self.deps, &inst, None, kind)?;
         }
         Ok(Next::Exit)
+    }
+
+    /// Where the uptime of `inst` counts from: its start, or the end of its hold. An instance
+    /// that is still held never ran, so its uptime is empty.
+    fn up_since(&self, inst: &Instance, now: Timestamp) -> Timestamp {
+        if inst.hold.is_some() {
+            return now;
+        }
+        self.released_at.unwrap_or(inst.started_at)
     }
 
     /// Ends the child group and launches again on the same port, with the stored grants.
@@ -812,6 +916,10 @@ impl<'a> Supervisor<'a> {
         if !emptied {
             self.mark_not_empty()?;
             self.pending = Some(Pending::Relaunch);
+            return Ok(Next::Continue);
+        }
+        // The child is gone; the release of the hold launches the next one.
+        if inst.hold.is_some() {
             return Ok(Next::Continue);
         }
         self.launch(&mut inst)?;
@@ -884,19 +992,39 @@ impl<'a> Supervisor<'a> {
             Ok(loaded) => loaded,
             Err(e) => return self.launch_failed(inst, &format!("cannot render launch: {e}")),
         };
-        let rendered = peers(d, &svc, inst)
-            .and_then(|peers| render_launch(d, &cfg, &svc, inst, &peers))
-            .and_then(|(launch, plan)| Ok((launch, plan, input_spec(d, &svc, &cfg.root)?)));
-        let (launch, plan, inputs) = match rendered {
+        let rendered = peers(d, &cfg, &svc, inst)
+            .and_then(|peers| {
+                let (launch, plan) = render_launch(d, &cfg, &svc, inst, &peers.map)?;
+                Ok((launch, plan, peers.missing))
+            })
+            .and_then(|(launch, plan, missing)| {
+                let hash = service_in(
+                    &cfg,
+                    &svc,
+                    inst.key.variant.as_ref(),
+                    inst.variant_origin.is_adhoc(),
+                )?
+                .0
+                .launch_hash();
+                Ok((launch, plan, input_spec(d, &svc, &cfg.root)?, hash, missing))
+            });
+        let (launch, plan, inputs, launch_hash, missing) = match rendered {
             Ok(r) => r,
             Err(e) => return self.launch_failed(inst, &format!("cannot render launch: {e}")),
         };
         self.stop_signal = plan.stop_signal;
-        let log_offset = match d
-            .logs
-            .rotate_if_large(&self.id)
-            .and_then(|()| d.logs.end_offset(&self.id))
-        {
+        if let Err(e) = d.logs.rotate_if_large(&self.id) {
+            return self.launch_failed(inst, &format!("cannot open the log: {e}"));
+        }
+        // After the rotation, so that it stays in this launch's part of the log, and before
+        // the offset, so that the readiness patterns do not scan it.
+        for dep in &missing {
+            self.note(&format!(
+                "{} is not running; {} runs without it",
+                dep.0, svc.name.0
+            ));
+        }
+        let log_offset = match d.logs.end_offset(&self.id) {
             Ok(offset) => offset,
             Err(e) => return self.launch_failed(inst, &format!("cannot open the log: {e}")),
         };
@@ -919,7 +1047,8 @@ impl<'a> Supervisor<'a> {
         let before = inst.clone();
         // The config is read again at every launch, so a restart takes the checkout's
         // config as it is now.
-        inst.config_hash = Some(svc.launch_hash());
+        inst.config_hash = Some(launch_hash);
+        inst.missing_deps = missing;
         let recorded = inst
             .apply(ev, now)
             .map_err(AppError::from)
@@ -940,11 +1069,12 @@ impl<'a> Supervisor<'a> {
             check: plan.ready.check,
             deadline: now.plus(plan.ready.timeout),
             watch: Watch::Pending,
-            // A relaunch counts from now; the first launch and a port retry from the start.
+            // A relaunch counts from now; the first launch and a port retry from the
+            // start, or from the end of the hold.
             cold_from: if inst.state == InstanceState::Restarting {
                 now
             } else {
-                inst.started_at
+                self.released_at.unwrap_or(inst.started_at)
             },
         });
         Ok(())
@@ -953,6 +1083,7 @@ impl<'a> Supervisor<'a> {
     /// Marks the instance Crashed. A log line that cannot be written does not stop that.
     fn launch_failed(&mut self, inst: &mut Instance, why: &str) -> Result<(), AppError> {
         self.note(why);
+        inst.missing_deps.clear();
         self.crash(inst, None)
     }
 

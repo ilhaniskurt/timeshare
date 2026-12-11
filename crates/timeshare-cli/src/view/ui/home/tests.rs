@@ -10,7 +10,8 @@ use timeshare_app::usecases::dev_run::ProfileView;
 use timeshare_app::usecases::project_view::{ProjectView, Relation, RunState};
 use timeshare_domain::dev_run::{DevRunEnd, DevRunStep};
 use timeshare_domain::event::EventKind;
-use timeshare_domain::instance::{InstanceState, StopReason};
+use timeshare_domain::ids::InstanceId;
+use timeshare_domain::instance::{Blocker, Hold, InstanceState, StopReason};
 use timeshare_domain::resolution::Mode as ResolveMode;
 use timeshare_domain::session::{Activity, HolderKind, Liveness};
 use timeshare_domain::time::Timestamp;
@@ -147,6 +148,87 @@ fn the_header_has_the_project_in_bold_and_the_path_dim() -> TestResult {
         shot.style_of("you,")?.fg,
         Some(Color::Blue),
         "the caller in a held-by list"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_variant_instance_is_a_row_of_its_own_that_names_the_variant() -> TestResult {
+    let mut v = spec_view();
+    let default = v.worktrees[0].instances[1].instance.key.service.clone();
+    let mut in_testdb = row_in_variant(
+        &default.0,
+        &v.worktrees[0].root.to_string_lossy(),
+        "testdb",
+        Relation::ViewOnly,
+        InstanceState::Ready,
+    );
+    in_testdb.instance.url = "http://localhost:5999".into();
+    v.worktrees[0].instances.push(in_testdb);
+    let model = model_of(v, (124, 32));
+    let shot = render(&model, 124, 32)?;
+    let row = shot.row(body_row(&shot, "http://localhost:5999")?);
+    assert!(row.contains(&format!("{} (testdb)", default.0)), "{row}");
+    // The tab and the row; the default instance of the service shows no variant.
+    assert_eq!(shot.find_all("(testdb)").len(), 2, "{}", shot.text());
+    Ok(())
+}
+
+#[test]
+fn a_held_instance_says_waiting_and_one_without_a_dependency_says_so() -> TestResult {
+    let mut v = spec_view();
+    let held = &mut v.worktrees[0].instances[0];
+    held.instance.state = InstanceState::Starting;
+    held.instance.url = "http://localhost:5801".into();
+    held.instance.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: held.instance.generation.clone(),
+            service: svc("api"),
+        }],
+        until: Timestamp(9),
+    });
+    let lonely = &mut v.worktrees[0].instances[1];
+    lonely.instance.url = "http://localhost:5802".into();
+    lonely.instance.missing_deps = vec![svc("db")];
+    let lonely_name = lonely.instance.key.service.0.clone();
+    let model = model_of(v, (124, 32));
+    let shot = render(&model, 124, 32)?;
+    let row = shot.row(body_row(&shot, "http://localhost:5801")?);
+    assert!(
+        row.contains("waiting") && !row.contains("starting"),
+        "{row}"
+    );
+    let row = shot.row(body_row(&shot, "http://localhost:5802")?);
+    assert!(
+        row.contains(&format!("{lonely_name} (without db)")),
+        "{row}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stale_hold_of_a_stopping_instance_shows_plain_stopping() -> TestResult {
+    let mut v = spec_view();
+    let row = &mut v.worktrees[0].instances[0];
+    row.instance.state = InstanceState::Stopping {
+        reason: StopReason::Requested,
+    };
+    row.instance.url = "http://localhost:5801".into();
+    row.instance.hold = Some(Hold {
+        waits_for: vec![Blocker {
+            instance: InstanceId("demo.api.1.0".into()),
+            generation: row.instance.generation.clone(),
+            service: svc("api"),
+        }],
+        until: Timestamp(9),
+    });
+    let model = model_of(v, (124, 32));
+    let shot = render(&model, 124, 32)?;
+    let row = shot.row(body_row(&shot, "http://localhost:5801")?);
+    assert!(
+        row.contains("stopping") && !row.contains("waiting"),
+        "{row}"
     );
     Ok(())
 }
@@ -309,10 +391,34 @@ fn a_running_launch_says_where_each_service_is() -> TestResult {
     Ok(())
 }
 
-fn ready_step(
-    service: &str,
-    id: &timeshare_domain::ids::InstanceId,
-) -> timeshare_domain::dev_run::DevRunLine {
+#[test]
+fn a_held_service_of_a_launch_says_waiting_after_it_was_committed() -> TestResult {
+    let mut v = spec_view();
+    let api = id_of(&v.worktrees[0].instances[0]);
+    let waiting = timeshare_domain::dev_run::DevRunLine {
+        service: svc("db"),
+        step: DevRunStep::Waiting {
+            waits_for: vec![svc("api")],
+        },
+    };
+    v.runs = vec![run(
+        HERE,
+        &["api", "db"],
+        RunState::Running,
+        vec![plan("db"), committed("db", &api), waiting],
+    )];
+    let model = model_of(v, (124, 40));
+    let shot = render(&model, 124, 40)?;
+    let row = shot.row(body_row(&shot, "running")?);
+    assert!(row.contains("db waiting"), "{row}");
+    assert!(
+        !row.contains("db planned") && !row.contains("db starting"),
+        "{row}"
+    );
+    Ok(())
+}
+
+fn ready_step(service: &str, id: &InstanceId) -> timeshare_domain::dev_run::DevRunLine {
     timeshare_domain::dev_run::DevRunLine {
         service: svc(service),
         step: DevRunStep::Ready {

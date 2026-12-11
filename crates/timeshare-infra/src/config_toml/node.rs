@@ -101,6 +101,14 @@ impl<'a> Node<'a> {
             .ok_or_else(|| self.must_be("an integer from 1 to 65535"))
     }
 
+    pub(super) fn start_order(&self) -> Res<u16> {
+        let n = self
+            .value
+            .as_integer()
+            .ok_or_else(|| self.must_be("an integer"))?;
+        u16::try_from(n).map_err(|_| self.must_be("an integer from 0 to 65535"))
+    }
+
     /// The elements of a list; element `i` has the key `<list>.i`.
     pub(super) fn items(&self, what: &str) -> Res<Vec<Self>> {
         let items = self.value.as_array().ok_or_else(|| self.must_be(what))?;

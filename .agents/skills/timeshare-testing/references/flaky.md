@@ -49,6 +49,11 @@ it fail every time):
   - The test wrote after 20 ms but the product waits 30 ms. Fix: make the wait settable.
   - Three concurrent `dotnet watch` ran out of inotify instances (limit 128, 50 each). Fix:
     `DOTNET_USE_POLLING_FILE_WATCHER=1`.
+  - A pty test read the screen as soon as the binary ended, before the reader thread had
+    parsed its last redraw (a blank screen, or a live row instead of the final one). Fix: the
+    wrapper `SCRIPT` writes `END_MARK` to the terminal after the binary, and
+    `Pty::exit_code` waits until the reader has it.
+  - A test asserted a duration (`started  1.`) that grows under load. Fix: assert the format.
 
 Raising a timeout is a fix only when you show the limit itself is wrong and why the new value
 is right. A failure that appears only under load is not always a timeout problem.

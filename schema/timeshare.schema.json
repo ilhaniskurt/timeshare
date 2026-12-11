@@ -129,8 +129,7 @@
               "type": "array"
             },
             "linger": {
-              "default": "10m",
-              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "description": "How long an instance without holders stays up, e.g. \"10m\". Without it, an instance that a person started stays up 10m and one that an agent started 2m (user config: [defaults] linger and agent_linger). An instance in a variant does not use this key.",
               "type": "string"
             },
             "max_instances": {
@@ -157,6 +156,12 @@
                 "http",
                 "https"
               ]
+            },
+            "start_order": {
+              "description": "Launch rank within one checkout: a service with a lower number starts first and equal numbers start together. A service must not have a lower number than a service it depends on (when both have one).",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
             },
             "without": {
               "$ref": "#/$defs/without"
@@ -226,8 +231,7 @@
               "type": "string"
             },
             "linger": {
-              "default": "10m",
-              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "description": "How long an instance without holders stays up, e.g. \"10m\". Without it, an instance that a person started stays up 10m and one that an agent started 2m (user config: [defaults] linger and agent_linger). An instance in a variant does not use this key.",
               "type": "string"
             },
             "max_instances": {
@@ -257,6 +261,12 @@
                 "http",
                 "https"
               ]
+            },
+            "start_order": {
+              "description": "Launch rank within one checkout: a service with a lower number starts first and equal numbers start together. A service must not have a lower number than a service it depends on (when both have one).",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
             },
             "watch": {
               "type": "boolean"
@@ -335,8 +345,7 @@
               "type": "array"
             },
             "linger": {
-              "default": "10m",
-              "description": "How long an instance without holders stays up, e.g. \"10m\".",
+              "description": "How long an instance without holders stays up, e.g. \"10m\". Without it, an instance that a person started stays up 10m and one that an agent started 2m (user config: [defaults] linger and agent_linger). An instance in a variant does not use this key.",
               "type": "string"
             },
             "max_instances": {
@@ -380,6 +389,12 @@
             "script": {
               "type": "string"
             },
+            "start_order": {
+              "description": "Launch rank within one checkout: a service with a lower number starts first and equal numbers start together. A service must not have a lower number than a service it depends on (when both have one).",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
             "without": {
               "$ref": "#/$defs/without"
             }
@@ -391,6 +406,48 @@
           "type": "object"
         }
       ]
+    },
+    "variant": {
+      "additionalProperties": false,
+      "properties": {
+        "linger": {
+          "description": "How long an instance of this variant without holders stays up, e.g. \"1m\". Without it, 2m (the agent_linger of the user config), whoever started it.",
+          "type": "string"
+        },
+        "services": {
+          "additionalProperties": {
+            "$ref": "#/$defs/variant_service"
+          },
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "variant_service": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "env_file": {
+          "description": "A file of KEY=VALUE lines: absolute, `~/...` or relative to the project root. The place for a secret.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "type": "object"
     },
     "without": {
       "additionalProperties": {
@@ -440,6 +497,16 @@
       "additionalProperties": {
         "$ref": "#/$defs/service"
       },
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "type": "object"
+    },
+    "variants": {
+      "additionalProperties": {
+        "$ref": "#/$defs/variant"
+      },
+      "description": "Named sets of overrides for the services of the project.",
       "propertyNames": {
         "pattern": "^[A-Za-z0-9_-]+$"
       },
