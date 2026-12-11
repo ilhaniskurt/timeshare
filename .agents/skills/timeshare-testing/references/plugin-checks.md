@@ -66,6 +66,17 @@ the same rules, does better. Run the old skill from a copy:
 `claude plugin eval` with `--trust-plugin`. Before you blame the skill, read the failing and the
 passing answers side by side: if they say the same thing, the grader is at fault.
 
+The judge sees only the grader file (without its frontmatter) and the agent's final answer (the
+grader's `evidence`), never `prompt.md`. Its prompt is "You are grading the output of a coding
+agent against a criterion. Criterion: … Agent output (N chars): … Respond with exactly one word:
+PASS or FAIL." So the rules header must give every fact of the case that a rule needs (for
+example that the agent was told not to run commands, and that a command in its plan counts as
+run), and it must not claim a fact that the prompt does not give: a header that said which
+service had a refused port failed answers that left this open. To test a rewording without a
+full run, send that same prompt with a saved `evidence` to `claude -p --model sonnet --tools ""`
+a few times. To get a reason, replace the last line with "PASS or FAIL, then one sentence naming
+the exact words that decide it".
+
 The judge gives no reason, only `judge votes`. To find the rule that fails, copy the case into a
 scratch eval dir under `plugin/` with one grader file per rule (`graders/rule1.md`, ...; each
 has the header and one rule), run `claude plugin eval . --eval-dir <dir> --ablation none
