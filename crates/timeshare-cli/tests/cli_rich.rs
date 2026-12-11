@@ -36,6 +36,14 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Whether the bytes set a color or a style (an SGR sequence). A cursor move is not one.
+fn sets_a_style(raw: &str) -> bool {
+    raw.split("\x1b[").skip(1).any(|rest| {
+        rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';' || c == ':')
+            .starts_with('m')
+    })
+}
+
 #[test]
 fn ls_on_a_terminal_is_a_table_with_a_state_dot_and_a_cyan_url() -> TestResult {
     let world = with_web()?;
@@ -89,13 +97,14 @@ fn an_error_on_a_terminal_is_a_red_cross_and_its_message() -> TestResult {
 }
 
 #[test]
-fn no_color_keeps_the_layout_and_the_marks_but_writes_no_escape() -> TestResult {
+fn no_color_keeps_the_layout_and_the_marks_but_writes_no_color() -> TestResult {
     let world = with_web()?;
     for args in [&["ls"][..], &["doctor"], &["logs", "nope"]] {
         let pty = Pty::start(&world, args, &[("NO_COLOR", "1")])?;
         pty.exit_code(LIMIT)?;
         let raw = text(&pty.raw());
-        assert!(!raw.contains('\x1b'), "{args:?}: {raw:?}");
+        // A slow command draws a spinner, which moves the cursor.
+        assert!(!sets_a_style(&raw), "{args:?}: {raw:?}");
     }
     let pty = Pty::start(&world, &["ls"], &[("NO_COLOR", "1")])?;
     pty.exit_code(LIMIT)?;

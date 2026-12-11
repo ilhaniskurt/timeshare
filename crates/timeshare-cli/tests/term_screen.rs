@@ -72,18 +72,20 @@ fn bytes_of(
 #[test]
 fn a_human_on_a_terminal_gets_ls_and_doctor() -> TestResult {
     let world = world()?;
-    let (screen, raw) = bytes_of(&world, &["ls"], &[])?;
+    let (ls, _) = bytes_of(&world, &["ls"], &[])?;
     assert!(
-        screen.contains("No shared services are running here yet."),
-        "{screen}"
+        ls.contains("No shared services are running here yet."),
+        "{ls}"
     );
-    let (screen, raw_doctor) = bytes_of(&world, &["doctor"], &[])?;
-    assert!(screen.contains("✔ identity"), "{screen}");
-    for bytes in [raw, raw_doctor] {
-        let text = String::from_utf8_lossy(&bytes);
+    let (doctor, _) = bytes_of(&world, &["doctor"], &[])?;
+    assert!(doctor.contains("✔ identity"), "{doctor}");
+    // A slow command may draw a spinner, but none may stay on the screen.
+    for screen in [ls, doctor] {
         assert!(
-            !text.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
-            "{text:?}"
+            !screen
+                .chars()
+                .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
+            "{screen}"
         );
     }
     Ok(())
