@@ -2229,8 +2229,9 @@ mod shape_tests {
         #[test]
         fn a_word_without_a_slash_is_never_a_wrapper(
             program in "[a-z]{1,8}".prop_filter("not a wrapper word of the scanner", |p| {
-                !["dotnet", "sh", "env", "exec", "time", "nohup", "bash", "zsh", "dash", "setsid", "command", "timeout"]
-                    .contains(&p.as_str())
+                !COMMAND_KEYWORDS.contains(&p.as_str())
+                    && !["dotnet", "sh", "env", "exec", "nohup", "bash", "zsh", "dash", "setsid", "command", "timeout"]
+                        .contains(&p.as_str())
             }),
         ) {
             let command = format!("{program} dotnet run --project src/backend/Rota.Api");

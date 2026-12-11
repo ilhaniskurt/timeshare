@@ -55,8 +55,18 @@ use-case tests written together with the code, with no RED run.
   When you change command output, expect some `cli_short` asserts to change.
 - **Timing tests** (`*_under_20ms`, `perf_large_tree_sized`) are `#[ignore]`. A new test with a
   time limit must be `#[ignore]` too and match that name filter.
+- **The spinner on a slow machine.** A command that shows a spinner (`ls`, `doctor`) draws it
+  only after `WAIT_DELAY` in `timeshare-cli/src/term/live.rs`, so a pty test passes here and
+  fails under coverage in CI. On the raw bytes of a pty, do not assert "no ESC byte" or "no
+  spinner glyph" for a rich run: check for style codes only, or check the final screen. To find
+  such a test, add a temporary 600 ms sleep before `f()` in `wait_on` (same file), run
+  `cargo nextest run -p timeshare-cli --no-fail-fast`, and revert the sleep.
 
 ## Proptest
 
 When proptest finds a failure, it writes `proptest-regressions/<module>.txt` next to the
 source. Commit that file.
+
+A property that excludes words the code treats specially uses the code's own constant
+(`COMMAND_KEYWORDS` for the launch guard), not a copy of it. A copy that misses a word fails
+only when the random input hits it.
